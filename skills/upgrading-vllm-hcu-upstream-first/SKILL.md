@@ -15,6 +15,12 @@ reviewed metadata and test inventory together.
 
 ## Verify shared paths before reporting model coverage
 
+Gate optional transforms at the shared execution point. With
+`VLLM_HCU_USE_CUSTOM_OPS=0`, check the actual fallback inputs and outputs for
+both prefill and decode, including a previously selected graph scope. A G12
+reader must receive the original head count and untrimmed indices on rollback.
+Keep mandatory dtype conversions, validation and cleanup active.
+
 Keep one change set per repository on the requested base. Verify the installed
 wheel and PR revision before comparing a known working model with the failing
 one. Separate weight identity, frontend, parallel layout and sampling. Count

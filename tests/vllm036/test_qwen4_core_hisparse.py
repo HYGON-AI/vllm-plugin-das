@@ -125,6 +125,25 @@ def test_core_decode_fp8_preserves_reader_policy(
     assert not output[n:].any()
 
 
+@pytest.mark.parametrize("n,d,limit", [(4, 4, 17), (515, 0, 2048)])
+def test_fp8_reader_rollback_retains_original_geometry(monkeypatch, n, d, limit):
+    from hcu_vllm_das.attention import qwen4_graph_dispatch
+
+    # A stale FULL scope must not override the master switch.
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    monkeypatch.setattr(qwen4_graph_dispatch, "in_target_full_capture", lambda: d == n)
+    layer, meta, side, reqs, query = fp8_batch(n, d, 1)
+    meta.max_seq_len = side.max_seq_len = limit
+    out = torch.empty_like(query)
+    qsa.attend(layer, query, meta, out, reqs)
+    reader = layer.impl._hcu_qsa_reader
+    reader.assert_called_once()
+    args = reader.call_args.args
+    assert args[0].shape == (n, 8, 256)
+    assert args[3].shape == (n, 65)
+    torch.testing.assert_close(out[:n], query[:n], rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("resident,d,offset,spans", [
     (False, 0, None, [(515, 12)]),
     (False, 2, 2, [(2, 8), (513, 12)]),

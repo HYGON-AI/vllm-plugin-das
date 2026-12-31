@@ -89,9 +89,10 @@ def test_qwen4_hisparse_e5m2_host_misses_and_replay():
         expected = (scores.softmax(-1) @ v).transpose(0, 1)
         torch.testing.assert_close(out.cpu().double(), expected, atol=0.01, rtol=0.01)
 
-@pytest.mark.parametrize("padding", [None, 0, 1, 32])
+@pytest.mark.parametrize("padding,g12", [(None, False), (0, False), (1, False),
+                                         (32, False), (32, True)])
 @torch.inference_mode()
-def test_qwen4_hisparse_core_handle(padding):
+def test_qwen4_hisparse_core_handle(padding, g12, monkeypatch):
     from hcu_adapter.kernels.hisparse import ensure_hisparse_ops
     from hcu_vllm_das.attention.qwen4_hisparse import QsaPhysicalReader
     from vllm.v1.hisparse.runtime import (
@@ -151,6 +152,23 @@ def test_qwen4_hisparse_core_handle(padding):
             impl=SimpleNamespace(_hcu_qsa_reader=sparse_gqa_paged_attn_fp8_func),
             _k_scale=scale, _v_scale=scale,
         )
+        if g12:
+            from hcu_vllm_das.attention import qwen4_graph_dispatch
+
+            # Simulate Core's target FULL call site. Exercise the real reader,
+            # host swaps and graph replay, including a non-dense block stride.
+            monkeypatch.setattr(qwen4_graph_dispatch, "in_target_full_capture", lambda: True)
+            metadata.max_seq_len = 3 * page
+            metadata.num_prefill_tokens = 0
+            layer.indexer = SimpleNamespace(_metadata=lambda: (metadata,))
+            layer.is_draft_layer = False
+
+            def checked_reader(q, k, v, indices, *args, **kwargs):
+                assert q.shape == (1, 24, 256)
+                assert indices.shape == (1, 3 * page)
+                return sparse_gqa_paged_attn_fp8_func(q, k, v, indices, *args, **kwargs)
+
+            layer.impl._hcu_qsa_reader = checked_reader
         attend(layer, query, metadata, out, metadata.req_id_per_token)
     torch.testing.assert_close(logical, original)
     torch.testing.assert_close(out, torch.full_like(out, 0.5), rtol=0, atol=0)

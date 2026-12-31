@@ -141,10 +141,13 @@ def read_fp8(impl, layer, query, key_cache, value_cache, indices, read_table,
     # the whole batch, while requests and output are local to this span.
     n = query.shape[0]
     total = attn_metadata.num_actual_tokens
+    # FP8 storage still needs the dtype-specific reader. Gate only the
+    # optional transforms here, after either cache owner resolved addresses.
+    optimize = kv_cache_dtype in _FP8_ARCHES and optional_custom_ops_allowed()
     # Only crop when the main cache provides its own bound. Do not
     # specialize a captured decode graph to an indexer's current step.
     max_seq_len = getattr(attn_metadata, "max_seq_len", 0)
-    if kv_cache_dtype in _FP8_ARCHES and 0 < max_seq_len < indices.shape[1]:
+    if optimize and 0 < max_seq_len < indices.shape[1]:
         # The native selector packs valid tokens, including the causal
         # tail, before padding. FULL capture uses the model length bound.
         width = (max_seq_len + 15) // 16 * 16
@@ -160,12 +163,11 @@ def read_fp8(impl, layer, query, key_cache, value_cache, indices, read_table,
     start = 0
     use_mmac = False
     if (
-        kv_cache_dtype in _FP8_ARCHES
+        optimize
         and n >= MIN_QUERY_LENGTH
         and row_offset + n == total
         and getattr(attn_metadata, "max_query_len", 0) >= MIN_QUERY_LENGTH
         and target_mmac
-        and optional_custom_ops_allowed()
     ):
         if raw is None:
             raw = _prefill_metadata(layer, attn_metadata)
@@ -185,8 +187,8 @@ def read_fp8(impl, layer, query, key_cache, value_cache, indices, read_table,
                 start = offset - row_offset
                 use_mmac = True
     if (
-        qwen4_graph_dispatch.in_target_full_capture()
-        and kv_cache_dtype in _FP8_ARCHES
+        optimize
+        and qwen4_graph_dispatch.in_target_full_capture()
         and n == total
         and 1 <= n <= qwen4_graph_dispatch.TARGET_FULL_G12_MAX_TOKENS
         and target_mmac
