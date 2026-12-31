@@ -20,12 +20,15 @@ with patch.object(custom_op, "op_registry", dict(custom_op.op_registry)):
 @pytest.fixture
 def config(monkeypatch):
     text = NS(model_type="glm5_next_text", index_kpool=4, index_kpool_compress=True,
-              index_head_dim=128, index_n_heads=32, index_topk=2048)
+              index_head_dim=128, index_n_heads=32, index_topk=2048,
+              kv_lora_rank=512, qk_rope_head_dim=0, num_attention_heads=64)
     cfg = NS(model_config=NS(hf_text_config=text, dtype=torch.bfloat16, max_model_len=8192),
+             attention_config=NS(backend="FLASHMLA_SPARSE", hisparse_config=None),
+             cache_config=NS(cache_dtype="fp8_ds_mla"),
              kernel_config=NS(sparse_indexer_topk_backend="auto"),
              parallel_config=NS(tensor_parallel_size=8, pipeline_parallel_size=1,
                                 decode_context_parallel_size=1, prefill_context_parallel_size=1,
-                                data_parallel_size=1), speculative_config=None)
+                                data_parallel_size=1, nnodes=1), speculative_config=None)
     monkeypatch.setattr(owner, "current_platform", NS(device_name="hcu"))
     monkeypatch.setattr(owner, "_device_architecture", lambda: "gfx936")
     monkeypatch.setattr(owner.native.rocm_aiter_ops, "is_enabled", lambda: None)
@@ -34,8 +37,9 @@ def config(monkeypatch):
 
 
 @pytest.mark.parametrize("case", [
-    "master", "vendor", "arch", "tp", "pcp", "dcp", "pp", "dp", "mtp",
-    "model", "pool", "compress", "dim", "heads", "topk", "dtype",
+    "master", "vendor", "platform", "tp", "pcp", "dcp", "pp", "dp", "mtp", "nodes",
+    "latent", "rope", "qheads", "pool", "compress", "dim", "heads", "topk", "dtype",
+    "backend", "hisparse", "cache", "transfer",
 ])
 def test_other_profiles_retain_native(config, monkeypatch, case):
     assert owner._eligible(config)
@@ -46,17 +50,24 @@ def test_other_profiles_retain_native(config, monkeypatch, case):
         monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
     elif case == "vendor":
         monkeypatch.setattr(owner.native.rocm_aiter_ops, "is_enabled", lambda: True)
-    elif case == "arch":
-        monkeypatch.setattr(owner, "_device_architecture", lambda: "gfx938")
+    elif case == "platform":
+        monkeypatch.setattr(owner.current_platform, "device_name", "cpu")
     else:
         obj, key, value = {
-            "tp": (parallel, "tensor_parallel_size", 4),
+            "tp": (parallel, "tensor_parallel_size", 2),
+            "nodes": (parallel, "nnodes", 2),
             "pcp": (parallel, "prefill_context_parallel_size", 2),
             "dcp": (parallel, "decode_context_parallel_size", 2),
             "pp": (parallel, "pipeline_parallel_size", 2),
             "dp": (parallel, "data_parallel_size", 2),
             "mtp": (config, "speculative_config", object()),
-            "model": (text, "model_type", "deepseek_v4"),
+            "latent": (text, "kv_lora_rank", 448),
+            "rope": (text, "qk_rope_head_dim", 64),
+            "qheads": (text, "num_attention_heads", 65),
+            "backend": (config.attention_config, "backend", "TRITON_MLA"),
+            "hisparse": (config.attention_config, "hisparse_config", object()),
+            "cache": (config.cache_config, "cache_dtype", "auto"),
+            "transfer": (config, "kv_transfer_config", NS(kv_role="kv_producer")),
             "pool": (text, "index_kpool", 1),
             "compress": (text, "index_kpool_compress", False),
             "dim": (text, "index_head_dim", 64),
@@ -482,26 +493,30 @@ def test_core_shuffled_paged_logits_match_unpacked_keys(page):
     assert torch.isneginf(logits[0, length:]).all()
 
 
-def test_gfx938_fp8_pooled_tp4_keeps_pd_separate(config, monkeypatch):
-    monkeypatch.setattr(owner, '_device_architecture', lambda: 'gfx938')
-    assert not owner._eligible(config)
-    config.parallel_config.tensor_parallel_size = 4
-    assert not owner._eligible(config)
+@pytest.mark.parametrize("arch,tp,heads,weights", [
+    ("gfx936", 4, 64, None), ("gfx938", 8, 128, "slimquant_w4a8"),
+])
+def test_pooled_indexer_follows_adapter_packed_abi(config, monkeypatch, arch, tp, heads, weights):
     from hcu_adapter.kernels import vllm_sparse_flashmla_dtk as dtk
-    with monkeypatch.context() as patch:
-        patch.setattr(dtk, 'supports_glm5next_packed_nope',
-                      lambda cfg, arch: cfg is config and arch == 'gfx938', raising=False)
-        config.model_config.quantization = 'hcu_channel_w4a8'
-        assert owner._eligible(config)
-        config.kv_transfer_config = NS(kv_role='kv_producer')
-        assert not owner._eligible(config)
-        config.kv_transfer_config = None
-    config.model_config.quantization = 'fp8'
-    assert owner._eligible(config)
-    config.kv_transfer_config = NS(kv_role="kv_producer")
+
+    monkeypatch.setattr(owner, "_device_architecture", lambda: arch)
+    config.parallel_config.tensor_parallel_size = tp
+    del config.model_config.hf_text_config.model_type
+    config.model_config.hf_text_config.num_attention_heads = heads
+    config.model_config.quantization = weights
+    # Old companion wheels intentionally keep their narrower admission.
+    assert owner._eligible(config) is hasattr(dtk, "supports_packed_nope")
+
+
+def test_legacy_adapter_retains_its_own_limits(config, monkeypatch):
+    from hcu_adapter.kernels import vllm_sparse_flashmla_dtk as dtk
+
+    monkeypatch.delattr(dtk, "supports_packed_nope", raising=False)
+    legacy = Mock(return_value=False)
+    monkeypatch.setattr(dtk, "supports_glm5next_packed_nope", legacy, raising=False)
     assert not owner._eligible(config)
-    config.kv_transfer_config = None
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    legacy.assert_called_once_with(config, "gfx936")
+    monkeypatch.delattr(dtk, "supports_glm5next_packed_nope")
     assert not owner._eligible(config)
 
 

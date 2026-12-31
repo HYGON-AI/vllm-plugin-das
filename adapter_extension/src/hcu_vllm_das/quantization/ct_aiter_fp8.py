@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Explicit HCU AITER for ordinary, resident CT channel-FP8 routed experts."""
+from copy import copy
 from dataclasses import replace
 from math import isfinite
 
@@ -18,7 +19,6 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w8a8_fp8 import (
     CompressedTensorsW8A8Fp8MoEMethod,
 )
-from vllm.model_executor.layers.quantization.compressed_tensors.utils import should_ignore_layer
 from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8StaticChannelSym
 
 from ..adapter_api import adapter_module
@@ -74,38 +74,71 @@ def _validate_expert_map(moe, expert_map, device, *, check_values=True):
             raise ValueError("AITER channel FP8 EP requires the canonical linear expert map")
 
 
+def _expert_rules(config):
+    """Keep CT subclass name remapping and ignores in the same lookup."""
+    # Core can already have added RoutedExperts on an earlier layer. A real
+    # class target takes precedence even if its scheme equals Linear's.
+    targets = config.target_scheme_map
+    declared = any("RoutedExperts" in group["targets"]
+                   for group in (config.config or {}).get("config_groups", {}).values())
+    inferred = (not declared and "Linear" in targets
+                and targets.get("RoutedExperts") is targets["Linear"])
+    direct = copy(config)
+    # Core writes the default format back to the selected dict and returns it
+    # by reference. Keep both that write and the class fallback local.
+    direct.target_scheme_map = rules = {
+        key: dict(value, format=value.get("format") or config.quant_format)
+        for key, value in targets.items()
+    }
+    direct.packed_modules_mapping = {}  # never collapse shards into shard zero
+    candidate = next((s for s in rules.values() if is_channel_fp8(s)), None)
+    if candidate is None:
+        return None
+    # A distinct class default distinguishes no target from an explicit
+    # ignore (None), including after a subclass remaps MTP layer numbers.
+    missing = candidate.copy()
+    if inferred or "RoutedExperts" not in rules:
+        rules["RoutedExperts"] = missing
+    return direct, missing
+
+
 def _channel_scheme(config, layer, prefix):
-    """Use Core's projection precedence, checking all experts before packing."""
-    config._add_fused_moe_to_target_scheme_map()
+    """Numbered rules precede stacked rules, then the Linear fallback."""
     names = (layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name)
     projections = tuple(name for name in names if name is not None)
-    if not projections:
+    query = _expert_rules(config)
+    if not projections or query is None:
         return None
-    first = [config.get_scheme_dict(layer, f"{prefix}.0.{name}") for name in projections]
-    stacked = all(s is None for s in first)
-    if stacked:
-        # Explicit numbered ignores take precedence over stacked aliases.
-        if any(should_ignore_layer(f"{prefix}.0.{proj}", config.ignore, config.packed_modules_mapping)
-               for proj in projections):
-            return None
-        gate_up = {("gate_proj", "up_proj"): "gate_up_proj", ("w1", "w3"): "w13"}.get(names[:2])
-        fused = (gate_up, names[2]) if gate_up and names[2] is not None else projections
-        first = [config.get_scheme_dict(layer, f"{prefix}.{name}") for name in fused]
-    scheme = first[0]
-    if not is_channel_fp8(scheme):
-        return None
-    if any(s != scheme for s in first):
-        raise ValueError("AITER channel FP8 requires uniform expert projections")
-    for index in range(1, layer.moe_config.num_logical_experts):
+    direct, missing = query
+    fused = {("gate_proj", "up_proj"): "gate_up_proj", ("w1", "w3"): "w13"}.get(names[:2])
+    shards = config.packed_modules_mapping.get(fused) if fused else None
+    stacked = {}
+
+    def resolve(proj):
+        if fused and proj in names[:2]:
+            rule = direct.get_scheme_dict(layer, f"{prefix}.{fused}")
+            if rule is not missing:
+                return rule
+            if shards and len(shards) == 2:
+                proj = shards[names.index(proj)]
+        rule = direct.get_scheme_dict(layer, f"{prefix}.{proj}")
+        return direct.target_scheme_map.get("Linear") if rule is missing else rule
+
+    scheme = missing
+    for index in range(layer.moe_config.num_logical_experts):
         for proj in projections:
-            name = f"{prefix}.{index}.{proj}"
-            current = config.get_scheme_dict(layer, name)
-            if (stacked and current is None
-                    and not should_ignore_layer(name, config.ignore, config.packed_modules_mapping)):
-                continue
-            if current != scheme:
+            current = direct.get_scheme_dict(layer, f"{prefix}.{index}.{proj}")
+            if current is None and index == 0:
+                return None
+            if current is missing:
+                if proj not in stacked:
+                    stacked[proj] = resolve(proj)
+                current = stacked[proj]
+            if scheme is missing:
+                scheme = current
+            elif current != scheme and (is_channel_fp8(current) or is_channel_fp8(scheme)):
                 raise ValueError("AITER channel FP8 requires uniform, non-ignored expert projections")
-    return scheme
+    return scheme if scheme is not missing and is_channel_fp8(scheme) else None
 
 
 def channel_method(config, layer, prefix):

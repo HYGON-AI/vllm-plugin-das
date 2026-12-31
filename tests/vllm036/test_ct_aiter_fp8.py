@@ -200,6 +200,81 @@ def test_stacked_experts_do_not_override_numbered_rules(case, gate, up, down, fu
     assert quant.get_quant_method(case.layer, PREFIX) == "Core"
 
 
+def _expert_config(case, targets, *, int8=(), ignore=(), cls=CT):
+    group = case.checkpoint["config_groups"]["group"]
+    groups = {"fp8": dict(group, targets=targets, format="float-quantized")}
+    if int8:
+        groups["int8"] = dict(targets=int8, format="int-quantized",
+                              weights=dict(group["weights"], type="int"),
+                              input_activations=dict(group["input_activations"], type="int"))
+    return cls.from_config(dict(case.checkpoint, format="mixed-precision",
+                                config_groups=groups, ignore=list(ignore)))
+
+
+@pytest.mark.parametrize("fused,shards", [
+    ("gate_up_proj", ["gate_proj", "up_proj"]),
+    ("gate_up_proj", ["w1", "w3"]),
+    ("w13", ["w1", "w3"]),
+])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_packed_expert_checks_both_shards(case, fused, shards, mixed):
+    if fused == "w13":
+        case.layer.ckpt_gate_proj_name, case.layer.ckpt_up_proj_name = shards
+        case.layer.ckpt_down_proj_name = "w2"
+    gate, up = [f"{PREFIX}.{name}" for name in shards]
+    targets = [gate, f"{PREFIX}.{case.layer.ckpt_down_proj_name}"]
+    quant = _expert_config(case, targets if mixed else [*targets, up], int8=[up] if mixed else [])
+    quant.packed_modules_mapping = {fused: shards}
+    # Core's fused lookup returns the first matched shard even when the second differs.
+    assert quant.get_scheme_dict(case.layer, f"{PREFIX}.{fused}") == quant.get_scheme_dict(case.layer, gate)
+    if mixed:
+        with pytest.raises(ValueError, match="uniform|shards"):
+            quant.get_quant_method(case.layer, PREFIX)
+    else:
+        assert type(quant.get_quant_method(case.layer, PREFIX)) is fp8.CTChannelFp8Method
+
+
+@pytest.mark.parametrize("expert", [None, 0, 3])
+def test_stacked_mtp_respects_checkpoint_numbered_ignore(case, expert):
+    from hcu_vllm_das.qwen4.w4a8_moe import Qwen4PackedConfig
+
+    prefix, ckpt = "mtp.layers.40.mlp.experts", "mtp.layers.0.mlp.experts"
+    targets = [f"{ckpt}.gate_up_proj", f"{ckpt}.down_proj"]
+    ignore = [] if expert is None else [f"{ckpt}.{expert}.up_proj"]
+    quant = _expert_config(case, targets, ignore=ignore, cls=Qwen4PackedConfig)
+    quant._mtp_start_layer_idx = 40
+    quant._qwen4_channel_fp8 = True
+    quant._qwen4_pipeline_parallel_size = 1
+    if expert is None:
+        assert type(quant.get_quant_method(case.layer, prefix)) is fp8.CTChannelFp8Method
+    elif expert == 0:
+        assert quant.get_quant_method(case.layer, prefix) == "Core"
+    else:
+        with pytest.raises(ValueError, match="uniform"):
+            quant.get_quant_method(case.layer, prefix)
+
+
+@pytest.mark.parametrize("previous_layer", [False, True])
+@pytest.mark.parametrize("rule", ["ignore", "int8", "fp8", "partial-ignore", "partial-int8"])
+def test_stacked_rule_precedes_linear_expert_default(case, previous_layer, rule):
+    stacked = [f"{PREFIX}.gate_up_proj", f"{PREFIX}.down_proj"]
+    if rule.startswith("partial-"):
+        stacked = stacked[1:]
+    quant = _expert_config(case, ["Linear", *stacked] if rule == "fp8" else ["Linear"],
+                           int8=stacked if rule.endswith("int8") else [],
+                           ignore=stacked if rule.endswith("ignore") else [])
+    if previous_layer:
+        quant._add_fused_moe_to_target_scheme_map()
+        assert quant.target_scheme_map["RoutedExperts"] is quant.target_scheme_map["Linear"]
+    if rule.startswith("partial-"):
+        with pytest.raises(ValueError, match="uniform"):
+            quant.get_quant_method(case.layer, PREFIX)
+    elif rule == "fp8":
+        assert type(quant.get_quant_method(case.layer, PREFIX)) is fp8.CTChannelFp8Method
+    else:
+        assert quant.get_quant_method(case.layer, PREFIX) == "Core"
+
+
 def test_foreign_ct_selector_is_preserved(monkeypatch):
     def foreign(*args):
         return "foreign"

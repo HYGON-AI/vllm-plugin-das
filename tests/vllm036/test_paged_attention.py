@@ -4,6 +4,74 @@ import pytest
 import torch
 
 
+@pytest.mark.parametrize("case,expected,vendor_layout", [
+    ("single", "LBHNC", "bhsd"),
+    ("multi", "LBHNC", "bhsd"),
+    ("explicit-nhd", "LBNHC", "bshd"),
+    ("mixed", "LBNHC", "bshd"),
+])
+def test_core_layout_reaches_paged_flash_attention(
+    monkeypatch, case, expected, vendor_layout,
+):
+    import sys
+    from importlib import import_module
+    from types import SimpleNamespace
+
+    from hcu_vllm_das import attention
+    from vllm.config import CacheConfig
+    from vllm.v1.attention.backends.utils import (
+        get_supported_kv_cache_layouts,
+        record_kv_cache_layout,
+        resolve_kv_cache_layout,
+    )
+
+    # Other FA tests import the plugin against a synthetic attention API.
+    name = "hcu_vllm_das.attention.flash_attn"
+    monkeypatch.delattr(attention, "flash_attn", raising=False)
+    monkeypatch.delitem(sys.modules, name, raising=False)
+    flash = import_module(name)
+    monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+    if case == "explicit-nhd":
+        monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "NHD")
+
+    workers = [[flash.HcuFlashAttentionBackend]]
+    if case in ("multi", "mixed"):
+        workers.append([flash.HcuFlashAttentionBackend])
+    if case == "mixed":
+        from vllm.v1.attention.backends.turboquant_attn import TurboQuantAttentionBackend
+
+        workers[-1].append(TurboQuantAttentionBackend)
+
+    reports = [[m.name for m in get_supported_kv_cache_layouts(group)] for group in workers]
+    config = SimpleNamespace(cache_config=CacheConfig(), kv_transfer_config=None)
+    layout = resolve_kv_cache_layout(config, reports)
+    assert layout.name == config.cache_config.kv_cache_layout == expected
+
+    impl = flash.HcuFlashAttentionImpl(
+        num_heads=4, head_size=64, scale=0.125, num_kv_heads=2,
+    )
+    impl.cache_config = CacheConfig()
+    record_kv_cache_layout(impl.cache_config, layout.name)
+    order = layout.layer_view_order
+    logical = torch.empty((2, 2, 64, 128), dtype=torch.bfloat16)
+    packed = logical.permute(order).contiguous().permute(order)
+    key, value = impl._get_kv_cache_views(packed)
+    query = torch.empty((1, 4, 64), dtype=torch.bfloat16)
+    calls = []
+
+    def vendor(**kwargs):
+        calls.append(kwargs["layout"])
+        return kwargs["out"]
+
+    monkeypatch.setattr(flash, "_vendor_varlen_func", lambda: vendor)
+    impl._run_flash_attention(
+        q=query, k=key, v=value, out=torch.empty_like(query), max_seqlen_q=1,
+        block_table=torch.zeros((1, 1), dtype=torch.int32),
+        seqused_k=torch.ones(1, dtype=torch.int32),
+    )
+    assert calls == [vendor_layout]
+
+
 @pytest.mark.parametrize("layout", ("bhsd", "bshd"))
 @pytest.mark.parametrize("gap", (2, 3))
 def test_page_remapping_preserves_offsets_aliases_and_page_contents(layout, gap):

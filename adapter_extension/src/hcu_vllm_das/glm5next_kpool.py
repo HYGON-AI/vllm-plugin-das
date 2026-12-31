@@ -18,37 +18,24 @@ logger = init_logger(__name__)
 
 
 def _eligible(cfg):
+    # Dedicated P/D kernels own their cache layout. Core's native AITER
+    # indexer keeps precedence whenever it is enabled.
     if (cfg is None or current_platform.device_name != "hcu"
-            or not optional_custom_ops_allowed() or cfg.speculative_config is not None):
+            or not optional_custom_ops_allowed()
+            or getattr(cfg, "kv_transfer_config", None) is not None
+            or getattr(cfg.parallel_config, "nnodes", 1) != 1
+            or native.rocm_aiter_ops.is_enabled()):
         return False
-    model = cfg.model_config
-    text = model.hf_text_config
-    p = cfg.parallel_config
-    arch = _device_architecture()
-    # Dedicated P/D kernels own their cache layout. Only use the regular
-    # upstream pooled path on the matching unpartitioned TP configuration.
-    if arch == 'gfx938':
-        if p.tensor_parallel_size != 4 or getattr(cfg, 'kv_transfer_config', None) is not None:
-            return False
-        if getattr(model, 'quantization', None) != 'fp8':
-            # Share the Adapter's packed NoPE admission for channel weights.
-            from hcu_adapter.kernels import vllm_sparse_flashmla_dtk as dtk
-            supports = getattr(dtk, "supports_glm5next_packed_nope", None)
-            if supports is None or not supports(cfg, arch):
-                return False
-    elif arch != 'gfx936' or p.tensor_parallel_size != 8:
-        return False
-    return (
-        getattr(text, "model_type", None) == "glm5_next_text"
-        and text.index_kpool == 4 and text.index_kpool_compress
-        and text.index_head_dim == 128 and text.index_n_heads == 32
-        and text.index_topk == 2048 and model.dtype == torch.bfloat16
-        # Core sizes the pooled index from max_pool_len, including long
-        # contexts. The unpooled HIP entry requires global AITER even here.
-        and p.data_parallel_size == p.pipeline_parallel_size == 1
-        and p.prefill_context_parallel_size == p.decode_context_parallel_size == 1
-        and not native.rocm_aiter_ops.is_enabled()
-    )
+
+    # Match the reader's packed NoPE ABI. Older Adapters qualify a narrower
+    # set of devices and TP sizes, so let them decide without widening it.
+    from hcu_adapter.kernels import vllm_sparse_flashmla_dtk as dtk
+
+    supports = getattr(dtk, "supports_packed_nope", None)
+    if supports is not None:
+        return supports(cfg)
+    legacy = getattr(dtk, "supports_glm5next_packed_nope", None)
+    return legacy is not None and legacy(cfg, _device_architecture())
 
 
 def _tiles(chunk, heads, budget):
