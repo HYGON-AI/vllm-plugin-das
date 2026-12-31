@@ -9,6 +9,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from hcu_vllm_das import hy4_pcp_mooncake as owned
+from hcu_vllm_das.hy4_pcp_layerwise import LayerwiseSender, PrefillChunk
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_connector as native
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.stats import MooncakeKVConnectorStats
 from vllm.v1.worker.gpu import kv_connector as runner_kv
@@ -91,6 +92,60 @@ def lifecycle(monkeypatch):
 
 def schedule(data, *, sync=False):
     return NS(kv_connector_metadata=data, has_sync_kv_loads=sync, finished_req_ids=set())
+
+
+@pytest.mark.parametrize('scheduled, local', [(0, 8), (8, 0), (4, 8)])
+def test_layerwise_mismatch_rejected_before_submission(lifecycle, scheduled, local):
+    with lifecycle() as state:
+        data = metadata()
+        if scheduled:
+            data.layerwise_interval = scheduled
+        if local:
+            state.worker._layerwise = NS(interval=local)
+        with pytest.raises(ValueError, match='layerwise interval mismatch'):
+            state.connector.bind_connector_metadata(data)
+        assert not state.calls and state.connector._connector_metadata is None
+
+
+@pytest.mark.parametrize('sync', [False, True])
+@pytest.mark.parametrize('defer', [False, True])
+@pytest.mark.parametrize('abort', [False, True])
+def test_layerwise_begin_and_no_forward_retirement(lifecycle, sync, defer, abort):
+    with lifecycle() as state:
+        worker, runner = state.worker, state.runner
+        worker._registration = owned.fence.Registration()
+        sender = worker._layerwise = LayerwiseSender(
+            worker, 2, lambda tid: True, lambda: NS(synchronize=lambda: None), 60
+        )
+        sender.layers = {0, 1}
+        first = metadata()
+        first.layerwise_interval = sender.interval
+        first.prefill_chunks = (PrefillChunk('transfer', ((3,), (5,)), 1, 1),)
+        runner.pre_forward(schedule(first, sync=sync))
+        assert sender.active == first.prefill_chunks
+        sender.layer_done(0)
+        sender.layer_done(1)
+        runner.finish_forward()
+        assert not runner.post_forward(set(), defer_finalize=defer).finished_sending
+        if defer:
+            runner.finalize_step()
+        with pytest.raises(RuntimeError, match="leases are not drained"):
+            worker._close_registration()
+        assert not sender.active and not state.calls
+        transfer = sender.transfers['transfer']
+        assert set(transfer.ready) == {0, 1} and transfer.final_id is None
+
+        final = metadata(completed=not abort, cancelled=abort)
+        final.layerwise_interval = sender.interval
+        final.prefill_chunks = ()
+        final.aborted_sends = {'transfer': 'request'} if abort else {}
+        runner.no_forward(schedule(final, sync=sync))
+        assert not state.calls and state.connector._connector_metadata is None
+        if abort:
+            assert not sender.transfers
+            worker._close_registration()
+        else:
+            assert transfer.final_id == 'request' and transfer.deadline < float('inf')
 
 
 @pytest.mark.parametrize('canonical', [True, False])

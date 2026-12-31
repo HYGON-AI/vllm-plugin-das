@@ -396,8 +396,27 @@ def mooncake_pcp_request_sender_enabled() -> bool:
     return _flag(_MOONCAKE_PCP_REQUEST_SENDER_SWITCH, default=False)
 
 
+def mooncake_layerwise_interval(extra: dict) -> int:
+    """An explicit connector setting takes precedence over the P environment."""
+    mode = extra.get("transfer_mode")
+    if mode is None:
+        enabled = _flag("VLLM_HCU_MOONCAKE_LAYERWISE", default=False)
+        mode = "layerwise" if enabled else "request"
+    if mode == "request":
+        return 0
+    if mode != "layerwise":
+        raise ValueError("Mooncake transfer_mode must be request or layerwise")
+    if "layerwise_transfer_interval" in extra:
+        interval = extra["layerwise_transfer_interval"]
+    else:
+        interval = int(os.environ.get("VLLM_HCU_MOONCAKE_LAYERWISE_MAX_LAYERS", "8"))
+    if type(interval) is not int or interval < 1:
+        raise ValueError("layerwise_transfer_interval must be a positive integer")
+    return interval
+
+
 __all__ = ["custom_ops_enabled", "optional_custom_ops_allowed", "dsv41_profile_worker_enabled",
-           "mooncake_pcp_request_sender_enabled",
+           "mooncake_pcp_request_sender_enabled", "mooncake_layerwise_interval",
            "rms_norm_enabled", "gemma_rms_norm_enabled", "rms_norm_gated_enabled",
            "causal_conv1d_enabled", "gdn_master_enabled",
            "gdn_prefill_backend", "gdn_prefill_compile_identity",

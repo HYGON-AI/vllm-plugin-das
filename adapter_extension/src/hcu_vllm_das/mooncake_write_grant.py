@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""One-shot destination write grants for the Layer Split Mooncake socket."""
+"""One-shot destination write grants for Mooncake Layer Split and HY4 Layerwise."""
 from __future__ import annotations
 
 import asyncio
@@ -9,6 +9,7 @@ import hashlib
 from itertools import count
 import secrets
 import threading
+from types import SimpleNamespace
 import weakref
 
 import msgspec
@@ -255,6 +256,198 @@ class Registration:
             if self.active:
                 raise RuntimeError(f'{self.active} Mooncake write grants are not drained')
             self.open = False
+
+
+class GrantSender:
+    """Handle the grant envelope. Subclasses own dispatch and KV lifetimes."""
+
+    _grants: Grants | None = None
+
+    @property
+    def sender_worker_queue(self):
+        return self._sender_worker_queue
+
+    @sender_worker_queue.setter
+    def sender_worker_queue(self, queue):
+        # Core enqueues raw frames. Only grant senders need to stamp OPEN.
+        self._sender_worker_queue = SenderQueue(queue, self) if self._grants is not None else queue
+
+    def _grants_closed(self):
+        return not self._registration.open
+
+    def _release_transfer(self, tid, registration):
+        # Only Layer Split can retire pending releases on a closed source.
+        return False
+
+    def _abort_pull(self, meta, grant):
+        """Allow a sender to retire leases missed by per-request cleanup."""
+
+    async def _send_error(self, identity, sock, exc):
+        core.logger.exception('Error processing Mooncake pull')
+        response = core.MooncakeXferResponse(status=core.MooncakeXferResponseStatus.ERROR, err_msg=str(exc))
+        try:
+            await sock.send_multipart((identity, self._encoder.encode(response)))
+        except Exception:
+            core.logger.exception('Could not send Mooncake pull error response')
+
+    async def _grant_message(self, identity, sock, encoded, *, received_registration=...):
+        if received_registration is ...:  # Direct delivery without queuing.
+            received_registration = self._registration
+        command = msgspec.msgpack.decode(encoded, type=Command)
+        ticket = command.ticket
+
+        async def respond(frame):
+            await sock.send_multipart((identity, self._encoder.encode(frame)))
+
+        if command.engine != self.engine_id:
+            await respond(Reply('unknown', ticket))
+        elif command.operation == 'open':
+            if received_registration is None:
+                await respond(Reply('invalid', ''))
+                return
+            if self._grants_closed() and ticket != CLEANUP_OFFER:
+                await respond(Reply('refused', ''))
+                return
+            await respond(self._grants.issue(
+                command.data, received_registration, cleanup_only=ticket == CLEANUP_OFFER,
+                release_id=command.release_id, release_retry=command.release_retry))
+        elif command.operation == 'cancel':
+            reply = self._grants.cancel(ticket)
+            grant = self._grants.live.get(ticket)
+            if grant is None or grant.task is None:
+                await respond(reply)
+                return
+
+            # Even an 'unknown' reply can be provisional while a write runs.
+            # Wait on this connection: a retry may outlive the sender. After
+            # finish(), only a confirmed write can have cleared its writers.
+            transfer = grant.task
+            registration = grant.registration
+
+            async def confirm_cancel():
+                try:
+                    # Let finish() retire the grant first. Cancelling this
+                    # waiter must not propagate into the transfer's cleanup.
+                    await asyncio.wait((transfer,))
+                    await respond(self._grants.cancel(ticket))
+                except Exception:
+                    core.logger.exception('Mooncake cancel reply failed for grant %s', ticket)
+
+            # Keep the command reader available to other tickets. Release
+            # even if the reply task is cancelled before its first step.
+            task = asyncio.create_task(confirm_cancel())
+            if registration.retain_for_reply():
+                task.add_done_callback(lambda _: registration.release())
+            return task
+        elif command.operation == 'commit':
+            grant, reply = self._grants.commit(ticket, command.data)
+            if grant is None:
+                await respond(reply)
+                return
+            try:
+                meta = self._xfer_meta_decoder.decode(command.data)
+                has_pages = any(blocks for _, blocks in meta.req_blocks.values())
+                if grant.cleanup_only and has_pages:
+                    raise ValueError('Cleanup-only grant cannot address destination pages')
+            except Exception:
+                await respond(self._grants.finish(ticket, grant))
+                return
+
+            async def result(parts):
+                await respond(Reply('result', ticket, parts[1]))
+
+            async def retry_releases(req_ids):
+                # Leave the origin for the release-only retry. The write
+                # portion of this grant may finish before or after that retry.
+                grant.release_id = b''
+                await respond(Reply('retry_releases', ticket, self._encoder.encode(req_ids)))
+
+            registration = grant.registration if has_pages else None
+            if registration is not None and not registration.acquire():
+                # Retrying a mixed grant's releases under a fresh ticket would
+                # lose their original owner. Settle them here without writes.
+                releases, rejected = [], []
+                for req, (tid, blocks) in meta.req_blocks.items():
+                    if not blocks and self._release_transfer(tid, registration):
+                        releases.append(req)
+                    else:
+                        rejected.append(req)
+                closed = self._grants.finish(ticket, grant)
+                if releases:
+                    response = core.MooncakeXferResponse(
+                        status=core.MooncakeXferResponseStatus.FINISH,
+                        ok_reqs=releases, err_reqs=rejected, err_msg='Mooncake source registration closed')
+                    await respond(Reply('result', ticket, self._encoder.encode(response)))
+                else:
+                    await respond(closed)
+                return
+
+            async def transfer():
+                wire = SimpleNamespace(send_multipart=result, retry_releases=retry_releases)
+                try:
+                    await self._dispatch_pull(identity, wire, meta, grant)
+                except Exception:
+                    core.logger.exception('Mooncake pull failed for grant %s', ticket)
+                    self._abort_pull(meta, grant)
+                else:
+                    if not grant.writers:
+                        return
+                # Prompt D to cancel this ticket without claiming that writes
+                # have drained. Only finish() can retire a writer-free grant.
+                await respond(Reply('unknown', ticket))
+
+            task = grant.task = asyncio.create_task(transfer())
+
+            def finish(task):
+                self._grants.finish(ticket, grant)
+                if registration is not None and not grant.writers:
+                    registration.release()
+                if task.cancelled():
+                    # CANCEL can arrive before transfer() even starts.
+                    self._abort_pull(meta, grant)
+                elif (exc := task.exception()) is not None:
+                    core.logger.error('Mooncake grant transfer failed: %s', exc)
+
+            task.add_done_callback(finish)
+            return task
+        else:
+            await respond(Reply('invalid', ticket))
+
+    async def _sender_worker(self, sock):
+        if self._grants is None:
+            return await super()._sender_worker(sock)
+        # Only this envelope can enter the network write path. An old pull
+        # cannot carry live addresses straight into Core.
+        active = set()
+        queue = self.sender_worker_queue
+        def finished(task):
+            active.discard(task)
+            queue.task_done()
+        try:
+            while True:
+                identity, encoded, received_registration = await queue.get()
+                task = None
+                try:
+                    task = await self._grant_message(
+                        identity, sock, encoded, received_registration=received_registration)
+                    if task is not None:
+                        active.add(task)
+                        task.add_done_callback(finished)
+                except Exception as exc:
+                    await self._send_error(identity, sock, exc)
+                finally:
+                    del encoded, received_registration
+                    if task is None:
+                        queue.task_done()
+        finally:
+            for task in active:
+                task.cancel()
+            drain = asyncio.gather(*active, return_exceptions=True)
+            while not drain.done():
+                try:
+                    await asyncio.shield(drain)
+                except asyncio.CancelledError:
+                    continue
 
 
 def dealer(worker, addr):

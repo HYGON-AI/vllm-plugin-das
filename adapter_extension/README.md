@@ -379,6 +379,37 @@ native builder call. `HCU_DISABLE_OPS=hy4_mooncake_grouping_reuse` restores the
 unmodified builder. Transfer regions, byte offsets and descriptor validation
 remain native.
 
+#### HY4 VL PCP16 layerwise Mooncake sends
+
+Set `kv_connector_module_path` to `hcu_vllm_das.hy4_pcp_mooncake` for
+`MooncakeConnector` on both P and D. Upgrade both plugins before enabling
+layerwise writes. On P, use the same settings on the scheduler and all ranks.
+
+```bash
+export VLLM_HCU_MOONCAKE_LAYERWISE=1
+export VLLM_HCU_MOONCAKE_LAYERWISE_MAX_LAYERS=8
+export VLLM_HCU_MOONCAKE_PCP_REQUEST_SENDER=1  # optional, otherwise PCP0 sends
+```
+
+Both switches default off. P's `kv_connector_extra_config` overrides the
+layerwise settings via `transfer_mode` (`request` or `layerwise`) and
+`layerwise_transfer_interval` (default 8). One PCP rank sends each request.
+Start D's pull during prefill to overlap writes. D waits for the full request.
+**Generate a fresh transfer ID for every attempt, including retries.**
+
+Use synchronous eager HY4 VL P, TP1/PP1, uniform full-attention blocks,
+the built-in bootstrap and no layer split or preemption. D discovers
+`hy4-layerwise-grant-v2` automatically. Both peers need matching kernel block
+layouts, the same DFly replay setting and individually addressable MLA and
+indexer layers. Register backbone layers before shared DFly aliases in Core
+order. Independent draft KV is unsupported.
+
+Use the same `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` on both peers. One write
+grant covers all chunks and layers of a pull. After cancellation or timeout,
+D holds unresolved pages until P confirms writes have stopped. Unconfirmed DMA
+fails P's completion poll and can pin D pages indefinitely. Before restarting,
+stop traffic and ensure the old transport cannot write to D.
+
 HY4 W4A8 PCP16 prefills can opt into per-token INT8 DeepEP HT transport with
 `VLLM_HCU_USE_CUSTOM_OPS=1 HCU_VLLM_HY4_HT_INT8_DISPATCH=1` (default off).
 This quantizes source rows before dispatch; Core retains receive metadata,

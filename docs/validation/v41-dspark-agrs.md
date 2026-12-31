@@ -21,7 +21,7 @@ Write and execute replay before production module creation. Construct actual own
 
 ## Inspected native seams
 
-- `amd/dspark.py65-118,297-319,405-517`: actual draft ctor/forward/load.
+- Core ROCm `dspark.py:65-118,297-319,405-517`: actual draft ctor/forward/load.
 - `dspark/utils.py36-69,93-121`: parallel copy and actual public model loader.
 - `spec_decode/speculator.py117-153`: native budget/reqs/InputBuffers.
 - `dspark/speculator.py46-64`: n vs n+1 query rows and native hidden capacity.

@@ -110,6 +110,7 @@ def test_worker_binding_retains_native_constructor_and_globals(monkeypatch, pcp_
 def test_two_node_pcp_consensus_before_native_init(monkeypatch, pcp_group, flags, shared):
     from vllm.config.kv_transfer import KVTransferConfig
 
+    monkeypatch.delenv('VLLM_HCU_MOONCAKE_LAYERWISE', raising=False)
     pcp_group.world_size = 16
     nodes = [config(pcp=16), config(pcp=16)]
     for cfg in nodes:
@@ -119,7 +120,7 @@ def test_two_node_pcp_consensus_before_native_init(monkeypatch, pcp_group, flags
         )
     ids = [cfg.kv_transfer_config.engine_id for cfg in nodes]
     assert (ids[0] == ids[1]) == shared
-    peers = [(flags[i // 8], ids[i // 8], None) for i in range(16)]
+    peers = [(flags[i // 8], 0, ids[i // 8], None) for i in range(16)]
     joined, initialized = [], []
 
     def gather(output, local, *, group):
@@ -163,7 +164,7 @@ def test_invalid_local_switch_still_joins_pcp_collective(monkeypatch, pcp_group)
     pcp_group.rank_in_group = 1
 
     def gather(output, local, *, group):
-        output[:] = [(True, 'head', None), local]
+        output[:] = [(True, 0, 'head', None), local]
 
     monkeypatch.setattr(owned.torch.distributed, 'all_gather_object', gather)
     with pytest.raises(ValueError, match='PCP rank 1: .*must be a boolean'):
@@ -459,6 +460,50 @@ def test_bootstrap_failure_reports_native_load_failure(monkeypatch, hma, raises)
     assert obj._failed_recv_reqs.qsize() == int(hma)
     if hma:
         assert obj._failed_recv_reqs.get_nowait() == 'decode-request'
+
+
+@pytest.mark.parametrize("blocks, layout", [
+    ([[-1]], (128, 1, True)), ([[8]], (128, 1, True)), ([[3], [4]], (128, 1, True)),
+    ([[7]], (128, 2, True)), ([[7]], (64, 1, True)), ([[7]], (128, 1, False)),
+])
+def test_layerwise_rejects_invalid_destination_before_open(blocks, layout):
+    d = receiving_worker(hma=True)
+    d.vllm_config = NS(model_config=NS(hf_config=NS(model_type="hy_v4", hy4_standard_vl=True)),
+                       speculative_config=NS(method="dfly"), kv_transfer_config=NS())
+    d.block_size, d._physical_blocks_per_logical_kv_block = 128, 1
+    assert d._block_layout == (128, 1, True)
+    d.kv_cache_config = NS(num_blocks=8, transfer_groups=[object()])
+    d.transfer_topo = NS(handshake_target_ranks=lambda _: [0])
+    d._tp_size = {"engine": 1}
+    d._remote_pcp_senders = {"engine": PcpSenderTopology(
+        1, 1, 1, {0: {0: "tcp://localhost:1"}}, layerwise_block_layout=layout)}
+    pull = pull_meta(blocks)
+    d.receive_kv("engine", {"decode-request": pull})
+    assert pull.failed and d.finished_recving_reqs == {"decode-request"}
+    assert not d._pcp_receive_tasks
+
+
+def test_delayed_pull_cannot_commit_after_sleep(monkeypatch):
+    obj = receiving_worker()
+    obj.is_kv_consumer = True
+    obj._registration = original = owned.fence.Registration()
+    obj._kv_unregistered = False
+    obj.seen_base_addresses, obj._kv_data_lens = [1000], [128]
+    obj.engine = NS(batch_unregister_memory=lambda _: 0, batch_register_memory=lambda *_: 0)
+    data = native.MooncakeConnectorMetadata()
+    pull = pull_meta([[1]])
+    data.reqs_to_recv['engine']['decode-request'] = pull
+    monkeypatch.setattr(native.MooncakeConnectorWorker, 'start_load_kv', lambda *_: None)
+    obj.start_load_kv(data)
+    assert pull.hcu_registration is original
+    obj.unregister_kv_caches()
+    obj._native_entered = True
+    try:
+        obj.restore_kv_caches()
+        assert not pull.hcu_registration.acquire()
+        assert obj._registration is not original and obj._registration.open
+    finally:
+        obj._native_entered = False
 
 
 def test_register_retry_uses_core_timeout_and_pcp_payload(monkeypatch):
