@@ -29,7 +29,7 @@ def requested(config):
 def validate_config(config, *, require_splitting=False, breakable=False):
     from .deepep_ht_runtime import validate_token_budgets
     from .pcp_ep_ht_runtime import requested as pcp_requested, validate_topology
-    from .megamoe_runtime import selected_backend
+    from .megamoe_runtime import requested as mega_requested, selected_backend
 
     compilation = getattr(config, "compilation_config", None)
     if compilation is None:
@@ -79,7 +79,10 @@ def validate_config(config, *, require_splitting=False, breakable=False):
                          'EP producer with DP or PCP token ownership '
                          'with PIECEWISE, APC, native norms and bounded W4A8, '
                          'without DFly/HiSparse/PP/SP/DBO')
-    validate_token_budgets(config.scheduler_config)
+    validate_token_budgets(
+        config.scheduler_config,
+        megamoe_pcp_size=p.prefill_context_parallel_size if pcp and mega_requested(config) else 1,
+    )
     splitting = compilation.splitting_ops
     if splitting is not None and (not isinstance(splitting, list) or not splitting):
         raise ValueError('Flash HT Graph requires native nonempty attention splitting')
