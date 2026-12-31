@@ -17,14 +17,21 @@ from .moe.int8_experts import _device_architecture
 logger = init_logger(__name__)
 
 
+def _supports_packed_kpool(cfg):
+    # Adapter checks this registered capability after validating the reader
+    # layout. Never call the reader from this predicate.
+    return (
+        cfg is not None and current_platform.device_name == "hcu"
+        and optional_custom_ops_allowed()
+        and getattr(cfg, "kv_transfer_config", None) is None
+        and getattr(cfg.parallel_config, "nnodes", 1) == 1
+        and not native.rocm_aiter_ops.is_enabled()
+        and cfg.kernel_config.sparse_indexer_topk_backend in ("auto", "torch", "per_row")
+    )
+
+
 def _eligible(cfg):
-    # Dedicated P/D kernels own their cache layout. Core's native AITER
-    # indexer keeps precedence whenever it is enabled.
-    if (cfg is None or current_platform.device_name != "hcu"
-            or not optional_custom_ops_allowed()
-            or getattr(cfg, "kv_transfer_config", None) is not None
-            or getattr(cfg.parallel_config, "nnodes", 1) != 1
-            or native.rocm_aiter_ops.is_enabled()):
+    if not _supports_packed_kpool(cfg):
         return False
 
     # Match the reader's packed NoPE ABI. Older Adapters qualify a narrower
@@ -46,7 +53,7 @@ def use_packed_breakable(cfg):
 
     model = cfg.model_config
     if (not getattr(getattr(model, "hf_text_config", None), "index_kpool_compress", False)
-            or model.enforce_eager or cfg.kernel_config.sparse_indexer_topk_backend != "auto"):
+            or model.enforce_eager):
         return False
     # Do not run the legacy Adapter's device probe during engine configuration.
     from hcu_adapter.kernels import vllm_sparse_flashmla_dtk as dtk
@@ -269,6 +276,8 @@ def _pooled(hidden_states, k_cache_prefix, kv_cache, q_quant, *args,
 
 
 class HcuGlm5NextKpool(native.SparseAttnIndexerKpool):
+    supports_packed_kpool = staticmethod(_supports_packed_kpool)
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         from .glm_pd_profile import pd_role
@@ -281,14 +290,12 @@ class HcuGlm5NextKpool(native.SparseAttnIndexerKpool):
                 raise ValueError("GLM P/D requires NORMAL FP8 KPool with D128")
             from .glm_pd_kpool import forward
             self._pd_forward = forward
-        self._hcu_kpool = (
-            self.tail_cache is not None and not self.use_fp4_cache
-            and not self.skip_k_cache_insert and self.topk_backend == "auto"
-            and self.quant_block_size == self.head_dim == 128
-            and self.topk_tokens == 2048 and self.scale_fmt == "ue8m0"
-            and _eligible(native.get_current_vllm_config_or_none())
-        )
+        self._hcu_kpool = _eligible(native.get_current_vllm_config_or_none())
         if self._hcu_kpool:
+            if (self.tail_cache is None or self.use_fp4_cache or self.skip_k_cache_insert
+                    or self.quant_block_size != 128 or self.head_dim != 128
+                    or self.topk_tokens != 2048 or self.scale_fmt != "ue8m0"):
+                raise ValueError("Packed D512 requires FP8 KPool with tail cache, D128 and top-k 2048")
             _require_shuffle_decode()
             logger.info_once("HCU %s GLM5Next using Core FP8 Kpool indexer", _device_architecture())
 

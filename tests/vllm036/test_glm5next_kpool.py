@@ -32,6 +32,12 @@ def config(monkeypatch):
     monkeypatch.setattr(owner, "current_platform", NS(device_name="hcu"))
     monkeypatch.setattr(owner, "_device_architecture", lambda: "gfx936")
     monkeypatch.setattr(owner.native.rocm_aiter_ops, "is_enabled", lambda: None)
+    original = owner.native.SparseAttnIndexerKpool
+    monkeypatch.setitem(custom_op.op_registry, original.name, original)
+    monkeypatch.setitem(custom_op.op_registry_oot, original.__name__, owner.HcuGlm5NextKpool)
+    for name in ("top_k_per_row_prefill", "top_k_per_row_decode"):
+        if not hasattr(torch.ops._C, name):
+            monkeypatch.setattr(torch.ops._C, name, Mock(), raising=False)
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     return cfg
 
@@ -91,10 +97,22 @@ def shuffle_abi(monkeypatch):
     return ops
 
 
-@pytest.mark.parametrize("length", [8192, 8193, 8194, 8195, 16384, 65536])
-def test_forward_uses_exact_core_arguments(config, monkeypatch, length, shuffle_abi):
+@pytest.mark.parametrize("length,topk", [
+    (8192, "auto"), (8193, "torch"), (8194, "per_row"),
+    (8195, "auto"), (16384, "torch"), (65536, "per_row"),
+])
+@pytest.mark.parametrize("native_aiter", [False, True])
+def test_forward_uses_exact_core_arguments(config, monkeypatch, length, topk, native_aiter, shuffle_abi):
+    from hcu_adapter.kernels import vllm_sparse_flashmla_dtk as dtk
+
     config.model_config.max_model_len = length
     native = owner.native
+    config.kernel_config.sparse_indexer_topk_backend = topk
+    config.model_config.quantization = "slimquant_w4a8"
+    if hasattr(dtk, "supports_packed_nope"):
+        monkeypatch.setattr(owner, "_device_architecture", lambda: "gfx938")
+        config.parallel_config.tensor_parallel_size = 4 if length < 8195 else 8
+    monkeypatch.setattr(native.rocm_aiter_ops, "is_enabled", lambda: native_aiter)
     call = Mock()
     monkeypatch.setattr(native, "get_forward_context", lambda: NS(attn_metadata=None))
     monkeypatch.setattr(native, "sparse_attn_indexer_kpool", call)
@@ -102,14 +120,20 @@ def test_forward_uses_exact_core_arguments(config, monkeypatch, length, shuffle_
     monkeypatch.setattr(native.CustomOp, "__init__", torch.nn.Module.__init__)
     cache = NS(prefix="layer.k", kv_cache=object())
     tail = NS(prefix="layer.tail", kv_cache=object())
-    layer = owner.HcuGlm5NextKpool(cache, 128, "ue8m0", 2048, 128, length // 4,
-                                  4096, object(), tail_cache=tail)
+    layer = native.SparseAttnIndexerKpool(cache, 128, "ue8m0", 2048, 128, length // 4,
+                                         4096, object(), tail_cache=tail)
+    assert isinstance(layer, owner.HcuGlm5NextKpool)
+    assert layer._hcu_kpool is not native_aiter
+    if not native_aiter:
+        with pytest.raises(ValueError, match="tail cache"):
+            native.SparseAttnIndexerKpool(cache, 128, "ue8m0", 2048, 128, length // 4, 4096, object())
     q = torch.empty(2, 32, 128)
     args = (object(), q, object(), object())
     kwargs = dict(gate_score=object(), compress_ape=object(), positions=object(), index_kpool=4)
     assert layer.forward_native(*args, **kwargs) is call.return_value
     received = call.call_args
     assert received.args[11] == length // 4
+    assert received.args[-1] == topk
     call.reset_mock()
     monkeypatch.setattr(native.rocm_aiter_ops, "is_enabled", lambda: True)
     native.SparseAttnIndexerKpool.forward_hip(layer, *args, **kwargs)
@@ -171,7 +195,7 @@ def test_registration_is_process_local(case, monkeypatch):
 
 @pytest.mark.parametrize("case", [
     "automatic", "inner", "unknown", "eager", "master", "opt-out", "compiled",
-    "decode", "o0", "o1", "no-reader", "foreign", "vendor", "transfer", "topk",
+    "decode", "o0", "o1", "no-reader", "foreign", "vendor", "transfer", "topk", "torch", "per_row",
 ])
 def test_breakable_default_requires_core_and_packed_reader(config, monkeypatch, case):
     from inspect import unwrap
@@ -221,7 +245,9 @@ def test_breakable_default_requires_core_and_packed_reader(config, monkeypatch, 
         cfg.kv_transfer_config = object()
     elif case == "topk":
         cfg.kernel_config.sparse_indexer_topk_backend = "other"
-    enabled = case in ("automatic", "inner", "o1")
+    elif case in ("torch", "per_row"):
+        cfg.kernel_config.sparse_indexer_topk_backend = case
+    enabled = case in ("automatic", "inner", "o1", "torch", "per_row")
     assert core.VllmConfig._maybe_enable_breakable_cudagraph(cfg) is enabled
     if enabled:
         cc.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
@@ -562,6 +588,7 @@ def test_core_shuffled_paged_logits_match_unpacked_keys(page):
 
 @pytest.mark.parametrize("arch,tp,heads,weights", [
     ("gfx936", 4, 64, None), ("gfx938", 8, 128, "slimquant_w4a8"),
+    ("gfx938", 8, 64, "slimquant_w4a8"), ("gfx938", 4, 64, "slimquant_w4a8"),
 ])
 def test_pooled_indexer_follows_adapter_packed_abi(config, monkeypatch, arch, tp, heads, weights):
     from hcu_adapter.kernels import vllm_sparse_flashmla_dtk as dtk
