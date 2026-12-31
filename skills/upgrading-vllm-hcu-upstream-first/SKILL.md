@@ -21,6 +21,12 @@ both prefill and decode, including a previously selected graph scope. A G12
 reader must receive the original head count and untrimmed indices on rollback.
 Keep mandatory dtype conversions, validation and cleanup active.
 
+Run the Qwen4 Core HiSparse handle cases in the shared QSA device suite on both
+gfx936 and gfx938. Read the KV dtype from Adapter's architecture map and check
+the actual FlashAttention call, including the padded head count and index width.
+Change the input after capture and verify both a page miss and a hit. Keep
+tests specific to E5M2 storage in their own suite.
+
 Keep one change set per repository on the requested base. Verify the installed
 wheel and PR revision before comparing a known working model with the failing
 one. Separate weight identity, frontend, parallel layout and sampling. Count
