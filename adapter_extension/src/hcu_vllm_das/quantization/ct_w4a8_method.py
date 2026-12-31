@@ -15,8 +15,9 @@ def _use_humming_decode(config, moe):
         raise ValueError("hcu_dsv41_humming_decode must be a boolean")
     if not enabled or moe.num_experts == 128:
         return False
-    from ..environment import optional_custom_ops_allowed
-    if not optional_custom_ops_allowed():
+    from ..dsv41 import humming_backend
+
+    if humming_backend.mode("MEGAMOE") == "native":
         return False
     p = config.parallel_config
     if p.expert_placement_strategy != "linear" or p.enable_dbo:

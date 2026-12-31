@@ -232,15 +232,46 @@ def test_native_loader_after_failed_admission(worker, monkeypatch):
     method.experts_cls.assert_called_once()
 
 
-def test_decode_target_opt_in_and_draft_isolation(monkeypatch):
+@pytest.mark.parametrize("global_mode,group_mode,expected", [
+    ("native", "humming", False),
+    ("auto", "native", False),
+    ("auto", "auto", True),
+    ("auto", "humming", True),
+    ("humming", "native", True),
+])
+def test_decode_respects_megamoe_backend(monkeypatch, global_mode, group_mode, expected):
     from hcu_vllm_das.quantization.ct_w4a8_method import _use_humming_decode
 
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("HCU_DSV41_HUMMING", global_mode)
+    monkeypatch.setenv("HCU_DSV41_HUMMING_MEGAMOE", group_mode)
+    cfg, moe = _decode_config()
+    cfg.additional_config["hcu_dsv41_humming_decode"] = True
+    assert _use_humming_decode(cfg, moe) is expected
+    # A native override must bypass Decode-only topology checks as well.
+    if not expected:
+        cfg.parallel_config.enable_dbo = True
+        assert not _use_humming_decode(cfg, moe)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert not _use_humming_decode(cfg, moe)
+
+
+def _decode_config():
     cfg = NS(additional_config={}, parallel_config=NS(
         expert_placement_strategy="linear", enable_dbo=False))
     parallel = NS(tp_size=1, pcp_size=1, dp_size=8, ep_size=8,
                   all2all_backend="deepep_low_latency")
     moe = NS(num_experts=384, moe_parallel_config=parallel)
+    return cfg, moe
+
+
+def test_decode_target_opt_in_and_draft_isolation(monkeypatch):
+    from hcu_vllm_das.quantization.ct_w4a8_method import _use_humming_decode
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.delenv("HCU_DSV41_HUMMING", raising=False)
+    monkeypatch.delenv("HCU_DSV41_HUMMING_MEGAMOE", raising=False)
+    cfg, moe = _decode_config()
     assert not _use_humming_decode(cfg, moe)
     cfg.additional_config["hcu_dsv41_humming_decode"] = "false"
     with pytest.raises(ValueError, match="boolean"):
@@ -252,7 +283,7 @@ def test_decode_target_opt_in_and_draft_isolation(monkeypatch):
     with pytest.raises(ValueError, match="linear"):
         _use_humming_decode(cfg, moe)
     cfg.parallel_config.expert_placement_strategy = "linear"
-    parallel.dp_size = 1
+    moe.moe_parallel_config.dp_size = 1
     with pytest.raises(ValueError, match="DP8"):
         _use_humming_decode(cfg, moe)
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
