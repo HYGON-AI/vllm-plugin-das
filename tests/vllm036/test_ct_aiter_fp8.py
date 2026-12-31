@@ -312,6 +312,44 @@ def test_packed_expert_checks_both_shards(case, fused, shards, mixed):
         assert type(quant.get_quant_method(case.layer, PREFIX)) is fp8.CTChannelFp8Method
 
 
+@pytest.mark.parametrize("fused,gate,up,down", [
+    ("gate_up_proj", "gate_proj", "up_proj", "down_proj"),
+    ("gate_up_proj", "w1", "w3", "down_proj"),
+    ("w13", "w1", "w3", "w2"),
+])
+@pytest.mark.parametrize("ignore", ["none", "gate", "up", "both", "all"])
+@pytest.mark.parametrize("mtp", [False, True])
+def test_explicit_fused_target_checks_shard_exclusions(
+        case, fused, gate, up, down, ignore, mtp):
+    from hcu_vllm_das.qwen4.w4a8_moe import Qwen4PackedConfig
+
+    prefix = "mtp.layers.40.mlp.experts" if mtp else PREFIX
+    ckpt = "mtp.layers.0.mlp.experts" if mtp else PREFIX
+    if fused == "w13":
+        case.layer.ckpt_gate_proj_name, case.layer.ckpt_up_proj_name = gate, up
+        case.layer.ckpt_down_proj_name = down
+    ignored = {"none": (), "gate": (gate,), "up": (up,), "both": (gate, up),
+               "all": (gate, up, down)}[ignore]
+    cfg = _expert_config(case, [f"{ckpt}.{fused}", f"{ckpt}.{down}"],
+                         ignore=[f"{ckpt}.{name}" for name in ignored],
+                         cls=Qwen4PackedConfig if mtp else CT)
+    if mtp:
+        cfg._mtp_start_layer_idx = 40
+        cfg._qwen4_channel_fp8 = True
+        cfg._qwen4_pipeline_parallel_size = 1
+    cfg.packed_modules_mapping = {fused: [gate, up]}
+    original = deepcopy((cfg.target_scheme_map, cfg.packed_modules_mapping, cfg.ignore))
+    if ignore == "none":
+        assert type(cfg.get_quant_method(case.layer, prefix)) is fp8.CTChannelFp8Method
+    elif ignore == "all":
+        assert fp8.resolved_expert_config(cfg, case.layer, prefix)[1] is None
+        assert cfg.get_quant_method(case.layer, prefix) == "Core"
+    else:
+        with pytest.raises(ValueError, match="uniform|shards"):
+            cfg.get_quant_method(case.layer, prefix)
+    assert (cfg.target_scheme_map, cfg.packed_modules_mapping, cfg.ignore) == original
+
+
 @pytest.mark.parametrize("expert", [None, 0, 3])
 def test_stacked_mtp_respects_checkpoint_numbered_ignore(case, expert):
     from hcu_vllm_das.qwen4.w4a8_moe import Qwen4PackedConfig
@@ -361,7 +399,7 @@ def test_qwen4_fp8_respects_master_rollback(case, monkeypatch):
 
 
 @pytest.mark.parametrize("owner", ["ct", "qwen4", "qwen4-mtp"])
-@pytest.mark.parametrize("override", ["int8", "ignore", "numbered-ignore"])
+@pytest.mark.parametrize("override", ["int8", "ignore", "numbered-ignore", "shard-ignore"])
 def test_real_core_registers_effective_expert_dtype(native_case, monkeypatch, owner, override):
     from hcu_vllm_das.qwen4 import fp8_moe, w4a8_moe
     from vllm.model_executor.layers.fused_moe import UnquantizedFusedMoEMethod
@@ -385,7 +423,11 @@ def test_real_core_registers_effective_expert_dtype(native_case, monkeypatch, ow
     prefix = "mtp.layers.40.mlp.experts" if mtp else PREFIX
     ckpt = "mtp.layers.0.mlp.experts" if mtp else PREFIX
     stacked = [f"{ckpt}.gate_up_proj", f"{ckpt}.down_proj"]
-    if override == "numbered-ignore":
+    if override == "shard-ignore":
+        quant = _expert_config(case, stacked, ignore=[
+            f"{ckpt}.{proj}_proj" for proj in ("gate", "up", "down")
+        ])
+    elif override == "numbered-ignore":
         ignored = [f"{ckpt}.{i}.{proj}_proj" for i in range(case.moe.num_logical_experts)
                    for proj in ("gate", "up", "down")]
         quant = _expert_config(case, stacked, ignore=ignored)

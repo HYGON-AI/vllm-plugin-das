@@ -98,15 +98,19 @@ def _expert_rules(config, layer):
         return None
     if inferred:
         del rules["RoutedExperts"]
-    # A second lookup with a known class target tests whether this name
-    # was excluded by the subclass. Its result never selects a kernel.
-    probe = copy(direct)
-    probe.target_scheme_map = {"RoutedExperts": candidate}
+    # A class fallback distinguishes missing targets from exclusions. Keep
+    # Core's packed mapping here so it checks *both* shards, even when the
+    # fused name has a direct scheme. Never select a kernel from this probe.
+    probe = copy(config)
+    probe.target_scheme_map = {**rules, "RoutedExperts": candidate}
 
-    def lookup(name):
+    def lookup(name, *, check_shards=False):
         scheme = direct.get_scheme_dict(layer, name)
-        if scheme is None and probe.get_scheme_dict(layer, name) is not None:
-            return _MISSING
+        if scheme is None or check_shards:
+            if probe.get_scheme_dict(layer, name) is None:
+                return None
+            if scheme is None:
+                return _MISSING
         return scheme
 
     return direct, lookup
@@ -126,7 +130,7 @@ def resolved_expert_config(config, layer, prefix):
 
     def resolve(proj):
         if fused and proj in names[:2]:
-            rule = lookup(f"{prefix}.{fused}")
+            rule = lookup(f"{prefix}.{fused}", check_shards=bool(shards))
             if rule is not _MISSING:
                 return rule
             if shards and len(shards) == 2:
