@@ -180,6 +180,42 @@ class TestGroupedScores(unittest.TestCase):
             packed = expanded_logits(q, cache, weights, upper, owners, table, width)
             self.assertTrue(torch.equal(reference.view(torch.int32), packed.view(torch.int32)))
 
+    def test_expanded_groups_match_independent_pages(self):
+        import torch
+        from hcu_vllm_das.models.hy_v4_flash.pcp_grouped_mqa import grouped_logits
+        from hcu_vllm_das.models.hy_v4_flash.pcp_mqa_expand import expanded_logits
+
+        if (not torch.cuda.is_available()
+                or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx936"):
+            self.skipTest("requires gfx936")
+
+        # Two query groups and a four-row tail. Exercise a shared page, a
+        # request boundary within a group, partially visible pages and padding.
+        rng = torch.Generator().manual_seed(731)
+        dtype = torch.float8_e4m3fn
+        keys = torch.randn(16, 8192, generator=rng).to(dtype)
+        cache = torch.empty_strided(
+            (16, 64, 132), (16384, 132, 1), device="cuda", dtype=torch.uint8,
+        )
+        flat = cache.as_strided((16, 8448), (cache.stride(0), 1))
+        flat[:, :8192].copy_(keys.view(torch.uint8))
+        flat[:, 8192:].view(torch.float32).copy_(torch.rand(16, 64, generator=rng))
+        q = torch.randn(20, 1, 16, 128, generator=rng).to(dtype).cuda()
+        weights = torch.randn(20, 16, generator=rng).cuda()
+        table = torch.tensor([[4, 2, 14], [4, 1, 7], [9, -1, -1]],
+                             dtype=torch.int32, device="cuda")
+        lengths = torch.tensor(
+            [0, 1, 63, 64, 65, 127, 128, 191, 64, 192, 66, 2, 99, 0, 64, 1, 64, 4, 32, 1],
+            dtype=torch.int32, device="cuda",
+        )
+        owners = torch.tensor([0] * 11 + [1] * 3 + [2] * 6, device="cuda")
+        for n in (4, 8, 12, 16, 20):
+            with self.subTest(rows=n):
+                args = q[:n], cache, weights[:n], lengths[:n], owners[:n]
+                expected = grouped_logits(*args, table[owners[:n]], 192)
+                actual = expanded_logits(*args, table, 192)
+                self.assertTrue(torch.equal(actual.view(torch.int32), expected.view(torch.int32)))
+
     def test_owner_page_and_partial_rows(self):
         import torch
         from hcu_vllm_das.models.hy_v4_flash.pcp_grouped_mqa import grouped_logits
