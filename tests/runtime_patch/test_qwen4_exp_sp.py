@@ -117,7 +117,7 @@ def test_patches_apply_in_registered_order_and_are_idempotent():
 
 
 _COMPOSE_SCRIPT = textwrap.dedent(
-    """
+    f"""
     import json, sys
     from types import SimpleNamespace
 
@@ -129,7 +129,7 @@ _COMPOSE_SCRIPT = textwrap.dedent(
 
     register_qwen4_exp_ple_exchange()
     prepare_worker_patches()
-    import vllm.models.qwen4_exp.amd.model as model
+    import {sp.TARGET_MODULE} as model
     ic.IMPORT_COORDINATOR.drain_ready_callbacks()
     from vllm_hcu.patch.worker.core_fix import (
         patch_qwen4_exp_fused_ple as fused,
@@ -138,14 +138,14 @@ _COMPOSE_SCRIPT = textwrap.dedent(
 
     forward = model.Qwen4ExpDecoderLayer.forward
     hcu_ple = model.Qwen4ExpPLELayer.__module__.startswith("vllm_hcu.")
-    report = {
+    report = {{
         "installed_is_sp": forward is sp.decoder_forward,
         "fused_applied": bool(getattr(model, fused._MARKER, False)),
         "hcu_ple": hcu_ple,
         "sp_fused_mode": sp._fused_ple,
         "reapply_sp": sp.apply_to_module(model),
         "reapply_fused": fused.apply_to_module(model),
-    }
+    }}
 
     # Run the installed forward on stubs: PLE returns the residual-included
     # state for the HCU (fused) PLE and only the delta for the original one.

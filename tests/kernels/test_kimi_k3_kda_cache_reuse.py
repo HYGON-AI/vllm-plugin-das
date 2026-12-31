@@ -13,6 +13,7 @@ import json
 import math
 import os
 from contextlib import nullcontext
+from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -136,11 +137,13 @@ def _difference(actual, expected):
 def test_deployed_layer_prefix_replay(monkeypatch, length, padded, conv_backend, gate_bias):
     if not torch.cuda.is_available():
         pytest.skip("requires HCU")
-    import vllm.models.kimi_k3.amd.kda as target
     from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
     from vllm_hcu.patch.worker.op_opt.patch_kimi_k3_kda_reference_paths import (
+        TARGET_MODULE,
         apply_to_module,
     )
+
+    target = import_module(TARGET_MODULE)
 
     for name, value in {
         "VLLM_KIMI_KDA_PREFILL_BACKEND": "boltops",
@@ -299,11 +302,13 @@ def test_align_baseline_vs_extra_buffer(monkeypatch):
     """
     if not torch.cuda.is_available():
         pytest.skip("requires HCU")
-    import vllm.models.kimi_k3.amd.kda as target
     from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
     from vllm_hcu.patch.worker.op_opt.patch_kimi_k3_kda_reference_paths import (
+        TARGET_MODULE,
         apply_to_module,
     )
+
+    target = import_module(TARGET_MODULE)
 
     length, gate_bias, conv_backend, padded = 4096, -6.0, "1", True
     prefix = (length - 1) // BLOCK * BLOCK
