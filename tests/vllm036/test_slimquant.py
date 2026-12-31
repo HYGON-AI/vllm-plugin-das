@@ -294,6 +294,47 @@ def test_module_scopes_combine_with_glob_and_regex_before_shard_check(full):
             cfg.is_quantized_linear(name)
 
 
+@pytest.mark.parametrize("declared", [False, True])
+def test_two_shard_gate_up_respects_checkpoint_exclusions_without_global_mapping(declared):
+    from hcu_vllm_das.slimquant import SlimQuantConfig
+    from vllm.model_executor.layers.linear import (
+        MergedColumnParallelLinear,
+        UnquantizedLinearMethod,
+    )
+
+    raw = checkpoint_config(legacy=True)
+    raw["modules_to_not_convert"] = ["mlp.gate_proj", "mlp.up_proj"]
+    config = SlimQuantConfig(raw)
+    mapping = {"gate_up_proj": ["w1", "w3"]} if declared else {}
+    config.packed_modules_mapping = mapping.copy()
+    prefix = "language_model.model.layers.0.mlp.gate_up_proj"
+    merged = object.__new__(MergedColumnParallelLinear)
+    merged.shard_ids = (0, 1)
+    assert config.is_quantized_linear(prefix, layer=merged) is declared
+    if not declared:
+        assert isinstance(config.get_quant_method(merged, prefix), UnquantizedLinearMethod)
+    assert config.is_quantized_linear(prefix)
+    assert config.is_quantized_linear(prefix.replace(".mlp.", ".shared_expert."), layer=merged)
+    merged.shard_ids = (0, 1, 2)
+    assert config.is_quantized_linear(prefix, layer=merged)
+    assert config.packed_modules_mapping == mapping
+
+
+def test_implicit_gate_up_checks_both_shards_and_combines_exclusion_sources():
+    from hcu_vllm_das.slimquant import SlimQuantConfig
+    from vllm.model_executor.layers.linear import MergedColumnParallelLinear
+
+    raw = checkpoint_config(legacy=True)
+    raw["modules_to_not_convert"] = ["mlp.up_proj"]
+    prefix = "model.layers.7.mlp.gate_up_proj"
+    merged = object.__new__(MergedColumnParallelLinear)
+    merged.shard_ids = (0, 1)
+    with pytest.raises(ValueError, match="shards"):
+        SlimQuantConfig(raw).get_quant_method(merged, prefix)
+    raw["ignore"] = ["model.layers.*.mlp.gate_proj"]
+    assert not SlimQuantConfig(raw).is_quantized_linear(prefix, layer=merged)
+
+
 @pytest.mark.parametrize("invalid", ["vision_tower", [None], [""], ["self_attn..o_proj"]])
 def test_invalid_module_scopes_are_rejected(invalid):
     from hcu_vllm_das.slimquant import SlimQuantConfig

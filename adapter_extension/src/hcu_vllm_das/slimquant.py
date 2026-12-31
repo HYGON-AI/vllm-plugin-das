@@ -17,7 +17,11 @@ from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
     UnquantizedFusedMoEMethod,
 )
-from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.linear import (
+    LinearBase,
+    MergedColumnParallelLinear,
+    UnquantizedLinearMethod,
+)
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
     CompressedTensorsLinearMethod,
@@ -416,21 +420,31 @@ class SlimQuantConfig(CompressedTensorsConfig):
     def _ignored(self, prefix):
         return self._matches(prefix, self.ignore, self.modules_to_not_convert)
 
-    def _matches(self, prefix, patterns, scopes=()):
+    def _matches(self, prefix, patterns, scopes=(), *, layer=None):
+        mapping = self.packed_modules_mapping
+        parent, dot, leaf = prefix.rpartition(".")
+        # Some Core loaders only declare the two shards inside load_weights.
+        # Keep the inferred mapping local to this merged linear, never the
+        # shared config or a same-named standalone checkpoint tensor.
+        if (
+            leaf == "gate_up_proj" and leaf not in mapping
+            and isinstance(layer, MergedColumnParallelLinear)
+            and layer.shard_ids == (0, 1)
+        ):
+            mapping = {leaf: ["gate_proj", "up_proj"]}
         if scopes:
             if _excluded_module(prefix, scopes):
                 return True
             # Combine the two exclusion sources before Core checks for a
             # partially quantized fused projection. Scopes are literal paths.
-            parent, dot, leaf = prefix.rpartition(".")
-            parts = self.packed_modules_mapping.get(leaf, ())
+            parts = mapping.get(leaf, ())
             if parts:
                 shards = (parent + dot + part for part in parts)
                 patterns = [*patterns, *(name for name in shards if _excluded_module(name, scopes))]
         return should_ignore_layer(
             prefix,
             ignore=patterns,
-            fused_mapping=self.packed_modules_mapping,
+            fused_mapping=mapping,
             use_fnmatch=True,
         )
 
@@ -514,10 +528,10 @@ class SlimQuantConfig(CompressedTensorsConfig):
                         yield candidate[1:-1]
                     break
 
-    def is_quantized_linear(self, prefix: str) -> bool:
-        if self._ignored(prefix):
+    def is_quantized_linear(self, prefix: str, *, layer=None) -> bool:
+        if self._matches(prefix, self.ignore, self.modules_to_not_convert, layer=layer):
             return False
-        selected = self.legacy_format or self._matches(prefix, self.dense_modules)
+        selected = self.legacy_format or self._matches(prefix, self.dense_modules, layer=layer)
         if selected and not self.ignore and not self.modules_to_not_convert:
             return True
         for alias in self._dsa_checkpoint_names(prefix):
@@ -574,7 +588,7 @@ class SlimQuantConfig(CompressedTensorsConfig):
                 method = select_projection(self, layer, prefix)
                 if method is not None:
                     return method
-            if not self.is_quantized_linear(prefix):
+            if not self.is_quantized_linear(prefix, layer=layer):
                 return UnquantizedLinearMethod()
         return self._ct_method(layer, prefix)
 
