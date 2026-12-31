@@ -84,8 +84,11 @@ class HcuDSparkDeepseekV41ForCausalLM(HcuDSV41DraftWeightAliasModel):
         quant_kind = _owned_quant_kind(constructor_config)
         if quant_kind == "channel_fp8":
             from ..moe.shared_act_quant import bind_dspark_shared_experts_fp8
+            from ..quantization.channel_projections import ChannelProjections
 
-            self._hcu_channel_projection_dtype = constructor_config.model_config.dtype
+            self._hcu_channel_projections = ChannelProjections(
+                self, draft=True, dtype=constructor_config.model_config.dtype
+            )
             bind_dspark_shared_experts_fp8(constructor_config, self.model)
             from ..qkv_split import bind_dspark_qkv
 
@@ -108,11 +111,9 @@ class HcuDSparkDeepseekV41ForCausalLM(HcuDSV41DraftWeightAliasModel):
         self._hcu_markov_int8_fused = native_ll and self._hcu_int8_markov
 
     def load_weights(self, weights):
-        dtype = getattr(self, "_hcu_channel_projection_dtype", None)
-        if dtype is not None:
-            from ..quantization.channel_projections import dense_channel_projections
-
-            weights = dense_channel_projections(weights, draft=True, dtype=dtype)
+        convert = getattr(self, "_hcu_channel_projections", None)
+        if convert is not None:
+            weights = convert(weights)
         return super().load_weights(weights)
 
     def _is_unused_draft_weight(self, name: str) -> bool:

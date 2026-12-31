@@ -365,7 +365,11 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
 
         quant_config = vllm_config.quant_config
         if isinstance(quant_config, HcuDSV41ChannelFP8Config):
-            self._hcu_channel_projection_dtype = vllm_config.model_config.dtype
+            from ..quantization.channel_projections import ChannelProjections
+
+            self._hcu_channel_projections = ChannelProjections(
+                self, draft=False, dtype=vllm_config.model_config.dtype
+            )
         if isinstance(quant_config, HcuDSV41CTW4A8Config):
             from ..moe.ct_w4a8_overlap import bind_shared_overlap
             from ..w4a8_projections import bind_vocab_head, bind_wo_a
@@ -382,11 +386,9 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
                     native.logger.info("DSV4.1 HCU PCP compressor pointer compatibility enabled")
 
     def load_weights(self, weights):
-        dtype = getattr(self, "_hcu_channel_projection_dtype", None)
-        if dtype is not None:
-            from ..quantization.channel_projections import dense_channel_projections
-
-            weights = dense_channel_projections(weights, draft=False, dtype=dtype)
+        convert = getattr(self, "_hcu_channel_projections", None)
+        if convert is not None:
+            weights = convert(weights)
         if getattr(self, "_hcu_int4_engram", False):
             from ..v41_engram_int4 import map_embedding_weights
 

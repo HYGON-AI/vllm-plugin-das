@@ -96,6 +96,11 @@ projections and vocabulary heads in BF16 or FP8. Check the consumer's layout
 before applying a linear scheme. For dense consumers, pair FP8 rows with their
 own scales before Core renames the weights. Test both shard orders, incomplete
 pairs and unchanged dense weights. Keep conversion out of graph replay.
+For live updates, test both single-tensor callbacks and packed chunks on
+the target and draft. Keep pending pairs local to the selected model and
+update. Retain independent copies when receive buffers can be reused.
+Validate after the last receive, then clear state on success or abort.
+An incomplete offline iterator must still fail immediately.
 Validate the exact checkpoint with the default graph and a separate draft
 acceptance window. A result for another checkpoint revision does not qualify it.
 
