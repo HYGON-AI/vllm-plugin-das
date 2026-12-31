@@ -101,6 +101,120 @@ def test_legacy_dense_selection_preserves_official_int8_and_ignores():
     assert raw == original
 
 
+@pytest.mark.parametrize("legacy", [True, False])
+def test_module_scopes_exclude_complete_segments_and_descendants(legacy):
+    import torch
+    from hcu_vllm_das.slimquant import SlimQuantConfig, SlimQuantInt8Linear
+    from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
+
+    raw = checkpoint_config(legacy)
+    if not legacy:
+        raw["mixed_precision"]["w8a8_include"]["modules"] = ["*"]
+    raw["modules_to_not_convert"] = [
+        "self_attn.o_proj", "self_attn.f_b_proj", "self_attn.kv_b_proj",
+        "self_attn.indexer", "vision_tower", "block_sparse_moe.gate",
+    ]
+    cfg = SlimQuantConfig(raw)
+    base = "language_model.model.layers.3."
+    for name in ("self_attn.o_proj", "self_attn.f_b_proj", "self_attn.kv_b_proj",
+                 "self_attn.indexer.wq_b", "block_sparse_moe.gate"):
+        layer = object.__new__(ReplicatedLinear)
+        torch.nn.Module.__init__(layer)
+        assert isinstance(cfg.get_quant_method(layer, base + name), UnquantizedLinearMethod)
+    assert not cfg.is_quantized_linear("vision_tower.encoder.proj")
+    assert not cfg.is_quantized_linear("tower.vision_tower.encoder.proj")
+    for name in ("self_attn.q_b_proj", "self_attn.o_proj_extra", "alt_self_attn.o_proj",
+                 "block_sparse_moe.gate_proj", "vision_tower2.encoder.proj"):
+        layer = object.__new__(ReplicatedLinear)
+        torch.nn.Module.__init__(layer)
+        assert isinstance(cfg.get_quant_method(layer, base + name), SlimQuantInt8Linear)
+
+
+def test_undeclared_merged_projection_rejects_bf16_before_copy(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    import torch
+    from hcu_vllm_das.slimquant import (
+        CompressedTensorsLinearMethod, SlimQuantConfig, SlimQuantInt8Linear,
+    )
+
+    seen = []
+
+    def loader(param, loaded_weight, loaded_shard_id):
+        seen.append(loaded_shard_id)
+        param.data[loaded_shard_id].copy_(loaded_weight)
+        return True
+
+    def create(self, layer, **kwargs):
+        layer.weight = torch.nn.Parameter(
+            torch.zeros((2, 4), dtype=torch.int8), requires_grad=False,
+        )
+        layer.weight.weight_loader = loader
+
+    monkeypatch.setattr(CompressedTensorsLinearMethod, "create_weights", create)
+    config = SlimQuantConfig(checkpoint_config(legacy=True))
+    layer = NS(prefix="projection", logical_widths=[1, 1], scheme=NS(kernel=None))
+    SlimQuantInt8Linear(config).create_weights(layer)
+    weight = layer.weight
+    with pytest.raises(ValueError, match="mixed-precision projection"):
+        weight.weight_loader(weight, torch.ones(4, dtype=torch.bfloat16), 0)
+    assert not seen and not weight.count_nonzero()
+    source = torch.full((4,), -2, dtype=torch.int8)
+    assert weight.weight_loader(weight, source, loaded_shard_id=1)
+    assert seen == [1]
+    torch.testing.assert_close(weight[1], source)
+
+
+def test_module_scopes_remap_without_rooting_relative_paths():
+    from hcu_vllm_das.slimquant import SlimQuantConfig
+    from vllm.model_executor.models.utils import WeightsMapper
+
+    raw = checkpoint_config(legacy=True)
+    raw["modules_to_not_convert"] = ["source.layers.3", "self_attn.indexer", "vision_tower"]
+    original = copy.deepcopy(raw)
+    cfg = SlimQuantConfig(raw)
+    cfg.apply_vllm_mapper(WeightsMapper(
+        orig_to_new_prefix={"source.": "text."},
+        orig_to_new_substr={"self_attn.indexer": "self_attn.search"},
+    ))
+    cfg.apply_vllm_mapper(WeightsMapper(orig_to_new_prefix={"": "outer."}))
+    assert not cfg.is_quantized_linear("outer.text.layers.3.mlp.down_proj")
+    assert not cfg.is_quantized_linear("outer.text.layers.4.self_attn.search.wk")
+    assert not cfg.is_quantized_linear("outer.encoder.vision_tower.proj")
+    assert cfg.is_quantized_linear("source.layers.3.mlp.down_proj")
+    assert cfg.is_quantized_linear("outer.text.layers.4.self_attn.indexer.wk")
+    assert raw == original
+
+
+@pytest.mark.parametrize("full", [True, False])
+def test_module_scopes_combine_with_glob_and_regex_before_shard_check(full):
+    from hcu_vllm_das.slimquant import SlimQuantConfig
+
+    raw = checkpoint_config(legacy=True)
+    raw["ignore"] = ["model.*.self_attn.q_proj", r"re:.*\.self_attn\.[kv]_proj$"]
+    raw["modules_to_not_convert"] = ["self_attn.g_proj", "self_attn.f_a_proj"]
+    if full:
+        raw["modules_to_not_convert"].append("self_attn.b_proj")
+    cfg = SlimQuantConfig(raw)
+    cfg.packed_modules_mapping = {
+        "in_proj": ["q_proj", "k_proj", "v_proj", "g_proj", "f_a_proj", "b_proj"],
+    }
+    name = "model.layers.0.self_attn.in_proj"
+    if full:
+        assert not cfg.is_quantized_linear(name)
+    else:
+        with pytest.raises(ValueError, match="shards"):
+            cfg.is_quantized_linear(name)
+
+
+@pytest.mark.parametrize("invalid", ["vision_tower", [None], [""], ["self_attn..o_proj"]])
+def test_invalid_module_scopes_are_rejected(invalid):
+    from hcu_vllm_das.slimquant import SlimQuantConfig
+
+    with pytest.raises(ValueError, match="modules_to_not_convert"):
+        SlimQuantConfig(dict(checkpoint_config(legacy=True), modules_to_not_convert=invalid))
+
+
 def test_legacy_mapper_keeps_default_selection_and_unquantized_embeddings():
     import torch
     from hcu_vllm_das.slimquant import SlimQuantConfig
@@ -318,6 +432,24 @@ def test_numbered_expert_ignore_before_and_after_mapping(numbered_experts, legac
                 config.get_quant_method(layer, name)
         if name == prefix:
             config.apply_vllm_mapper(WeightsMapper(orig_to_new_prefix={"model.": "tower.model."}))
+
+
+def test_expert_module_scopes_cover_global_rows_after_remap(numbered_experts):
+    from vllm.model_executor.models.utils import WeightsMapper
+
+    slimquant, layer, prefix, _ = numbered_experts
+    raw = checkpoint_config(legacy=True)
+    raw["modules_to_not_convert"] = [f"{prefix}.3"]
+    mapper = WeightsMapper(orig_to_new_prefix={"model.": "backbone."})
+    cfg = slimquant.SlimQuantConfig(raw)
+    cfg.apply_vllm_mapper(mapper)
+    name = prefix.replace("model.", "backbone.")
+    with pytest.raises(ValueError, match="partially ignored expert"):
+        cfg.get_quant_method(layer, name)
+    raw["ignore"] = [f"{prefix}.[0-2].w*"]
+    cfg = slimquant.SlimQuantConfig(raw)
+    cfg.apply_vllm_mapper(mapper)
+    assert cfg.get_quant_method(layer, name) == "ignored"
 
 
 def test_numbered_experts_keep_shared_projections_separate(numbered_experts):

@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from functools import wraps
 from glob import has_magic
 import re
 
@@ -34,6 +36,8 @@ from vllm.model_executor.layers.quantization.utils.config_utils import (
 )
 from vllm.model_executor.utils import is_weights_pre_processed
 
+from .quantization.checkpoint_audit import _excluded_module
+
 
 _DIRECT_EXPERT = re.compile(r"(?:^|\.)experts\.\d+\.[^.]+\.(qweight|scales)$")
 
@@ -41,11 +45,14 @@ _DIRECT_EXPERT = re.compile(r"(?:^|\.)experts\.\d+\.[^.]+\.(qweight|scales)$")
 class _ExpertRules:
     """Index literal checkpoint names once, keeping Core's regex and glob semantics."""
 
-    def __init__(self, names):
+    def __init__(self, names, scopes=()):
         self.names = frozenset(names)
         self.patterns = tuple(name for name in self.names if name.startswith("re:") or has_magic(name))
+        self.scopes = scopes
 
     def matches(self, name):
+        if self.scopes and _excluded_module(name, self.scopes):
+            return True
         return name in self.names or any(
             is_equal_or_regex_match(name, pattern, use_fnmatch=True)
             for pattern in self.patterns
@@ -89,6 +96,23 @@ class SlimQuantInt8Linear(CompressedTensorsLinearMethod):
         from vllm.model_executor.kernels.linear.int8.triton import TritonInt8LinearKernel
 
         super().create_weights(layer, *args, **kwargs)
+        # Some model loaders publish their shard map only inside load_weights.
+        # Do not let a floating-point branch be cast into a packed INT8 matrix
+        # by copy_ before Core can diagnose a missing per-channel scale.
+        if len(layer.logical_widths) > 1:
+            loader = layer.weight.weight_loader
+            prefix = layer.prefix
+
+            @wraps(loader)
+            def load(param, loaded_weight, *args, **kwargs):
+                if loaded_weight.is_floating_point():
+                    raise ValueError(
+                        f"Floating-point weight for fused SlimQuant INT8 layer {prefix!r} "
+                        "requires a mixed-precision projection loader"
+                    )
+                return loader(param, loaded_weight, *args, **kwargs)
+
+            layer.weight.weight_loader = load
         self._raw_weight_shape = tuple(layer.weight.shape)
         self.supports_pre_processed_weights = type(layer.scheme.kernel) in (
             AiterInt8LinearKernel,
@@ -220,6 +244,12 @@ class SlimQuantConfig(CompressedTensorsConfig):
         # explicit ignores retained. A present but incomplete mixed_precision
         # map must still fail the declared-format checks below.
         self.legacy_format = "mixed_precision" not in config
+        scopes = config.get("modules_to_not_convert", [])
+        if not isinstance(scopes, list) or any(
+            not isinstance(name, str) or not all(name.split(".")) for name in scopes
+        ):
+            raise ValueError("SlimQuant modules_to_not_convert requires a list of module paths")
+        self.modules_to_not_convert = list(scopes)
         int8_layers = config.get("moe_int8_layers")
         if int8_layers is not None and (
             not isinstance(int8_layers, (list, tuple))
@@ -326,17 +356,24 @@ class SlimQuantConfig(CompressedTensorsConfig):
             elif (target := mapper.map_name(name)) is not None:
                 mapped.append(target)
         self.expert_modules = mapped
+        if self.modules_to_not_convert:
+            # These paths can start anywhere in a module name. An empty-prefix
+            # namespace insertion must not turn a relative scope into a root.
+            prefixes = {k: v for k, v in mapper.orig_to_new_prefix.items() if k}
+            self.modules_to_not_convert = replace(mapper, orig_to_new_prefix=prefixes).apply_list(
+                self.modules_to_not_convert
+            )
         self._index_experts()
         self.dense_modules = mapper.apply_list(self.dense_modules)
         self.ngram_modules = mapper.apply_list(self.ngram_modules)
 
     def _index_experts(self):
         self._declared_experts = _ExpertRules(self.expert_modules)
-        self._ignored_experts = _ExpertRules(self.ignore)
+        self._ignored_experts = _ExpertRules(self.ignore, self.modules_to_not_convert)
 
     def _expert_coverage(self, layer, prefix, rules):
         """True for a complete group, False for no matches, None for a partial group."""
-        if not rules.names:
+        if not rules.names and not rules.scopes:
             return False
         gate = getattr(layer, "ckpt_gate_proj_name", "gate_proj")
         up = getattr(layer, "ckpt_up_proj_name", "up_proj")
@@ -356,14 +393,27 @@ class SlimQuantConfig(CompressedTensorsConfig):
         if (gate, up, down) == ("w1", "w3", "w2"):
             stacked.append(("w13", "w2"))
         for pair in stacked:
-            hits = [self._matches(f"{prefix}.{name}", rules.names) for name in pair]
+            hits = [self._matches(f"{prefix}.{name}", rules.names, rules.scopes) for name in pair]
             if all(hits):
                 return True
             if any(hits):
                 return None
         return None if True in numbered else False
 
-    def _matches(self, prefix, patterns):
+    def _ignored(self, prefix):
+        return self._matches(prefix, self.ignore, self.modules_to_not_convert)
+
+    def _matches(self, prefix, patterns, scopes=()):
+        if scopes:
+            if _excluded_module(prefix, scopes):
+                return True
+            # Combine the two exclusion sources before Core checks for a
+            # partially quantized fused projection. Scopes are literal paths.
+            parent, dot, leaf = prefix.rpartition(".")
+            parts = self.packed_modules_mapping.get(leaf, ())
+            if parts:
+                shards = (parent + dot + part for part in parts)
+                patterns = [*patterns, *(name for name in shards if _excluded_module(name, scopes))]
         return should_ignore_layer(
             prefix,
             ignore=patterns,
@@ -376,7 +426,7 @@ class SlimQuantConfig(CompressedTensorsConfig):
 
         unquantized = ngram_embedding.Qwen4ExpPLEUnquantizedEmbeddingMethod
 
-        if self._matches(prefix, self.ignore):
+        if self._ignored(prefix):
             return unquantized()
         if self.legacy_format:
             raise ValueError(
@@ -397,7 +447,7 @@ class SlimQuantConfig(CompressedTensorsConfig):
         # actual names, preserving Core's glob/regex semantics and each model's
         # own shard count, rather than treating shard_0 as a format proxy.
         shards = [f"{prefix}.shard_{index}" for index in range(parts)]
-        ignored = [self._matches(name, self.ignore) for name in shards]
+        ignored = [self._ignored(name) for name in shards]
         if all(ignored):
             return unquantized()
         if any(ignored):
@@ -419,13 +469,13 @@ class SlimQuantConfig(CompressedTensorsConfig):
         return per_row(torch.int8)
 
     def is_quantized_linear(self, prefix: str) -> bool:
-        return not self._matches(prefix, self.ignore) and (
+        return not self._ignored(prefix) and (
             self.legacy_format or self._matches(prefix, self.dense_modules)
         )
 
     def get_quant_method(self, layer: nn.Module, prefix: str):
         if isinstance(layer, RoutedExperts):
-            if self._matches(prefix, self.ignore):
+            if self._ignored(prefix):
                 return UnquantizedFusedMoEMethod(layer.moe_config)
             ignored = self._expert_coverage(layer, prefix, self._ignored_experts)
             if ignored:
