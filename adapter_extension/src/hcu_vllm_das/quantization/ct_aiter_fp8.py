@@ -102,9 +102,25 @@ def _expert_rules(config, layer):
     # Core's packed mapping here so it checks *both* shards, even when the
     # fused name has a direct scheme. Never select a kernel from this probe.
     probe = copy(config)
-    probe.target_scheme_map = {**rules, "RoutedExperts": candidate}
+    # CT tries paths before class names. Mark the first class match by
+    # identity, including when the checkpoint has a class-name regex.
+    cls = type(layer).__name__
+    fallback = dict(candidate)
+    probe.target_scheme_map = {cls: fallback}
+    probe.target_scheme_map.update((k, v) for k, v in rules.items() if k != cls)
 
-    def lookup(name, *, check_shards=False):
+    def lookup(name, *, check_shards=False, alias=None):
+        if alias is not None:
+            primary = probe.get_scheme_dict(layer, name)
+            alternate = probe.get_scheme_dict(layer, alias)
+            if primary is not fallback:
+                if alternate is not fallback and primary != alternate:
+                    raise ValueError(f"conflicting expert rules for {name} and {alias}")
+                return primary
+            if alternate is not fallback:
+                return alternate
+            # Neither spelling has a path rule. Keep the real class
+            # default, if declared, or proceed to the stacked lookup.
         scheme = direct.get_scheme_dict(layer, name)
         if scheme is None or check_shards:
             if probe.get_scheme_dict(layer, name) is None:
@@ -126,21 +142,26 @@ def resolved_expert_config(config, layer, prefix):
     direct, lookup = query
     fused = {("gate_proj", "up_proj"): "gate_up_proj", ("w1", "w3"): "w13"}.get(names[:2])
     shards = config.packed_modules_mapping.get(fused) if fused else None
+    aliases = dict(zip(names[:2], shards)) if shards and len(shards) == 2 else {}
     stacked = {}
+
+    def projection(parent, proj):
+        # Check both spellings in the same expert and the same checkpoint
+        # coordinates (including draft-layer renames) before using defaults.
+        alias = aliases.get(proj, proj)
+        return lookup(f"{parent}.{proj}", alias=f"{parent}.{alias}" if alias != proj else None)
 
     def resolve(proj):
         if fused and proj in names[:2]:
             rule = lookup(f"{prefix}.{fused}", check_shards=bool(shards))
             if rule is not _MISSING:
                 return rule
-            if shards and len(shards) == 2:
-                proj = shards[names.index(proj)]
-        return lookup(f"{prefix}.{proj}")
+        return projection(prefix, proj)
 
     scheme = _MISSING
     for index in range(layer.moe_config.num_logical_experts):
         for proj in projections:
-            current = lookup(f"{prefix}.{index}.{proj}")
+            current = projection(f"{prefix}.{index}", proj)
             if current is _MISSING:
                 if proj not in stacked:
                     stacked[proj] = resolve(proj)

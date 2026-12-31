@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check the ordinary CT selector through the Core class on CPU."""
 import inspect
+import re
 from copy import deepcopy
 from types import SimpleNamespace as NS
 from unittest.mock import patch
@@ -20,8 +21,7 @@ PREFIX = "model.layers.2.mlp.experts"
 
 @pytest.mark.parametrize("provider", ["fp8", "w4a8"])
 def test_ct_text_exclusions_follow_tower_and_keep_mtp(provider, monkeypatch):
-    import re
-
+    from vllm.model_executor.layers.linear import ColumnParallelLinear
     from hcu_vllm_das.quantization.channel_w4a8 import ChannelW4A8Config
     from hcu_vllm_das.quantization.glm5next_pd import Glm5NextPDConfig
     from vllm.model_executor.models.utils import WeightsMapper
@@ -62,6 +62,39 @@ def test_ct_text_exclusions_follow_tower_and_keep_mtp(provider, monkeypatch):
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
     cfg.apply_vllm_mapper(mapper)
     assert cfg.get_scheme_dict(layer, name.replace(".0.", ".1."))["format"] == provider
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    cfg.apply_vllm_mapper(mapper)
+    column = object.__new__(ColumnParallelLinear)
+    torch.nn.Module.__init__(column)
+    base = "language_model.model.layers.3.self_attn."
+    for target in ("ColumnParallelLinear", "re:^ColumnParallelLinear$"):
+        cfg.target_scheme_map = {target: {"format": provider}}
+        assert cfg.get_scheme_dict(column, base + "kv_b_proj") is None
+        assert cfg.get_scheme_dict(column, base + "qkv_proj") is None
+        assert cfg.get_scheme_dict(column, base + "o_proj")["format"] == provider
+        # An explicit runtime path or a complete set of physical shard
+        # targets takes precedence over the relative ignore, as in Core.
+        cfg.target_scheme_map["re:^" + re.escape(base + "kv_b_proj") + "$"] = {"format": "runtime"}
+        assert cfg.get_scheme_dict(column, base + "kv_b_proj")["format"] == "runtime"
+        for part in ("q_proj", "k_proj"):
+            cfg.target_scheme_map[base + part] = {"format": "shard"}
+        assert cfg.get_scheme_dict(column, base + "qkv_proj") is None
+        cfg.target_scheme_map[base + "v_proj"] = {"format": "shard"}
+        assert cfg.get_scheme_dict(column, base + "qkv_proj")["format"] == "shard"
+
+    # Packed mappings can use multi-component suffixes. CT matches these
+    # as suffixes, even though ignore lookups use the final path component.
+    cfg.packed_modules_mapping = {
+        "self_attn.qkv_proj": ["self_attn." + s for s in ("q_proj", "k_proj", "v_proj")]
+    }
+    base = "language_model.model.layers.0.self_attn."
+    cfg.target_scheme_map = {"re:^ColumnParallelLinear$": {"format": provider}}
+    for part in ("q_proj", "k_proj"):
+        cfg.target_scheme_map[base + part] = {"format": "shard"}
+    assert cfg.get_scheme_dict(column, base + "qkv_proj") is None
+    cfg.target_scheme_map[base + "v_proj"] = {"format": "shard"}
+    assert cfg.get_scheme_dict(column, base + "qkv_proj")["format"] == "shard"
 
 
 @pytest.mark.parametrize("switch,prefixes", [
@@ -290,6 +323,46 @@ def _expert_config(case, targets, *, int8=(), ignore=(), cls=CT):
                                 config_groups=groups, ignore=list(ignore)))
 
 
+@pytest.mark.parametrize("owner", ["ct", "qwen4-mtp", "glm-tp8"])
+@pytest.mark.parametrize("alias,proj", [("w1", "gate_proj"), ("w3", "up_proj")])
+@pytest.mark.parametrize("rule", ["ignore", "int8", "conflict", "same"])
+@pytest.mark.parametrize("regex", [False, True])
+def test_numbered_expert_aliases_precede_stacked_defaults(case, owner, alias, proj, rule, regex):
+    from hcu_vllm_das.qwen4.w4a8_moe import Qwen4PackedConfig
+
+    mtp = owner == "qwen4-mtp"
+    prefix = "mtp.layers.40.mlp.experts" if mtp else PREFIX
+    ckpt = "mtp.layers.0.mlp.experts" if mtp else PREFIX
+    target = f"{ckpt}.1.{alias}"
+    if regex:
+        target = "re:^" + re.escape(target) + "$"
+    stacked = [f"{ckpt}.{s}" for s in ("w1", "w3", "down_proj")]
+    if rule in ("conflict", "same"):
+        stacked.append(f"{ckpt}.1.{proj}")
+    if rule == "same":
+        stacked.append(target)
+    cfg = _expert_config(case, stacked, int8=[target] if rule in ("int8", "conflict") else [],
+                         ignore=[target] if rule == "ignore" else [],
+                         cls=Qwen4PackedConfig if mtp else CT)
+    cfg.packed_modules_mapping = {"gate_up_proj": ["w1", "w3"]}
+    if mtp:
+        cfg._mtp_start_layer_idx = 40
+        cfg._qwen4_channel_fp8 = True
+        cfg._qwen4_pipeline_parallel_size = 1
+    if owner == "glm-tp8":
+        cfg = glm.Glm53ChannelConfig.for_moe(cfg)
+        _glm_tp8(case)
+    before = deepcopy((cfg.target_scheme_map, cfg.packed_modules_mapping, cfg.ignore))
+    if rule == "same":
+        expected = glm.Glm53ChannelMethod if owner == "glm-tp8" else fp8.CTChannelFp8Method
+        assert type(cfg.get_quant_method(case.layer, prefix)) is expected
+    else:
+        with pytest.raises(ValueError, match="uniform|conflicting"):
+            cfg.get_quant_method(case.layer, prefix)
+        assert not list(case.layer.named_parameters())
+    assert (cfg.target_scheme_map, cfg.packed_modules_mapping, cfg.ignore) == before
+
+
 @pytest.mark.parametrize("fused,shards", [
     ("gate_up_proj", ["gate_proj", "up_proj"]),
     ("gate_up_proj", ["w1", "w3"]),
@@ -400,7 +473,11 @@ def test_qwen4_fp8_respects_master_rollback(case, monkeypatch):
 
 
 @pytest.mark.parametrize("owner", ["ct", "qwen4", "qwen4-mtp"])
-@pytest.mark.parametrize("override", ["int8", "ignore", "numbered-ignore", "shard-ignore"])
+@pytest.mark.parametrize("override", [
+    "int8", "ignore", "numbered-ignore", "shard-ignore", "alias-int8", "alias-ignore",
+    "runtime-class-int8", "runtime-class-ignore", "alias-class-int8", "alias-class-ignore",
+    "runtime-regex-int8", "runtime-regex-ignore", "alias-regex-int8", "alias-regex-ignore",
+])
 def test_real_core_registers_effective_expert_dtype(native_case, monkeypatch, owner, override):
     from hcu_vllm_das.qwen4 import fp8_moe, w4a8_moe
     from vllm.model_executor.layers.fused_moe import UnquantizedFusedMoEMethod
@@ -424,7 +501,16 @@ def test_real_core_registers_effective_expert_dtype(native_case, monkeypatch, ow
     prefix = "mtp.layers.40.mlp.experts" if mtp else PREFIX
     ckpt = "mtp.layers.0.mlp.experts" if mtp else PREFIX
     stacked = [f"{ckpt}.gate_up_proj", f"{ckpt}.down_proj"]
-    if override == "shard-ignore":
+    int8 = override.endswith("int8")
+    if override.startswith(("alias-", "runtime-")):
+        parts = ("w1", "w3") if override.startswith("alias-") else ("gate_proj", "up_proj")
+        numbered = [f"{ckpt}.{i}.{proj}" for i in range(case.moe.num_logical_experts)
+                    for proj in (*parts, "down_proj")]
+        fallback = (["RoutedExperts"] if "-class-" in override else
+                    ["re:^RoutedExperts$"] if "-regex-" in override else stacked)
+        quant = _expert_config(case, fallback, int8=numbered if int8 else [],
+                               ignore=[] if int8 else numbered)
+    elif override == "shard-ignore":
         quant = _expert_config(case, stacked, ignore=[
             f"{ckpt}.{proj}_proj" for proj in ("gate", "up", "down")
         ])
@@ -435,7 +521,8 @@ def test_real_core_registers_effective_expert_dtype(native_case, monkeypatch, ow
     else:
         quant = _expert_config(case, ["Linear"], int8=stacked if override == "int8" else [],
                                ignore=stacked if override == "ignore" else [])
-    quant.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+    parts = ["w1", "w3"] if override.startswith(("alias-", "runtime-")) else ["gate_proj", "up_proj"]
+    quant.packed_modules_mapping = {"gate_up_proj": parts}
     if owner != "ct":
         cls = w4a8_moe.Qwen4PackedConfig if mtp else fp8_moe.Qwen4ChannelConfig
         quant = fp8_moe._copy_config(case.config, quant, cls, channel_fp8=True).quant_config
@@ -443,7 +530,6 @@ def test_real_core_registers_effective_expert_dtype(native_case, monkeypatch, ow
             quant._mtp_start_layer_idx = 40
     targets, ignored = deepcopy(quant.target_scheme_map), list(quant.ignore)
     method = quant.get_quant_method(case.layer, prefix)
-    int8 = override == "int8"
     assert type(method) is (CompressedTensorsW8A8Int8MoEMethod if int8 else UnquantizedFusedMoEMethod)
     method.create_weights(case.layer, 4, 2048, 512, torch.bfloat16)
     expected = {"w13_weight": torch.int8 if int8 else torch.bfloat16,
@@ -654,6 +740,15 @@ def test_glm_dsa_delegates_other_partitions_to_shared_ct(case, tp, ep, pp, mtp):
     assert method.problem.n1 == 2 * moe.intermediate_size_per_partition
 
 
+def _glm_tp8(case):
+    moe = case.moe
+    case.parallel.tp_size = 8
+    moe.num_experts = moe.num_logical_experts = moe.num_local_experts = 256
+    moe.hidden_dim = moe.hidden_dim_unpadded = 6144
+    moe.intermediate_size_per_partition = moe.intermediate_size_per_partition_unpadded = 256
+    moe.experts_per_token = 8
+
+
 @pytest.mark.parametrize("ignored", [[], ["up_proj"], ["gate_proj", "up_proj", "down_proj"]])
 def test_glm_reload_layout_respects_ct_exclusions(native_case, ignored, monkeypatch):
     from vllm.model_executor.layers.fused_moe import UnquantizedFusedMoEMethod
@@ -669,12 +764,7 @@ def test_glm_reload_layout_respects_ct_exclusions(native_case, ignored, monkeypa
                          ignore=[f"{PREFIX}.{name}" for name in ignored])
     cfg.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
     legacy = glm.Glm53ChannelConfig.for_moe(cfg)
-    moe = case.moe
-    case.parallel.tp_size = 8
-    moe.num_experts = moe.num_logical_experts = moe.num_local_experts = 256
-    moe.hidden_dim = moe.hidden_dim_unpadded = 6144
-    moe.intermediate_size_per_partition = moe.intermediate_size_per_partition_unpadded = 256
-    moe.experts_per_token = 8
+    _glm_tp8(case)
     if not ignored:
         assert type(legacy.get_quant_method(case.layer, PREFIX)) is glm.Glm53ChannelMethod
     elif len(ignored) == 3:

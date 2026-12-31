@@ -3,7 +3,8 @@
 
 from hcu_adapter.infra import hcu_env
 from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
-    find_matched_target,
+    _find_first_match,
+    _match_fused_layer,
     should_ignore_layer,
 )
 
@@ -39,8 +40,11 @@ class TextTowerExclusions:
         # Only a class fallback may be suppressed. Keep explicit runtime
         # targets, fused rules, and the original names for a shared draft.
         mapping = self.packed_modules_mapping
-        paths = [t for t in self.target_scheme_map if "." in t or t.startswith("re:")]
-        if paths and find_matched_target(layer_name, layer, paths, mapping) is not None:
+        # Use CT's two path checks, including multi-component packed
+        # suffixes. The third check in find_matched_target is class-only.
+        targets = self.target_scheme_map
+        if (_find_first_match(layer_name, targets)
+                or _match_fused_layer(layer_name, targets, mapping)):
             return scheme
         relative = "model.layers." + layer_name[len(prefix):]
         if should_ignore_layer(relative, self.ignore, mapping):

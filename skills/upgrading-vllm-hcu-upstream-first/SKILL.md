@@ -301,6 +301,13 @@ through the concrete config's `get_scheme_dict`. Apply the same MTP name
 mapping to targets and `ignore`. Test `mtp.layers.40` mapped to `mtp.layers.0`.
 An ignored projection is unquantized. Only a missing rule permits fallback.
 Keep the source config intact and avoid a second CT wrapper.
+Compare runtime and checkpoint shard names at the same expert index before
+falling back to stacked targets. Check nonzero indices, regex aliases and
+the dtypes registered by Core. For text towers, a class-only regex has
+the same priority as a literal class name. Use Core's path matcher to
+distinguish a runtime target or complete shard set from a class match.
+Include packed suffixes containing parent paths. A class match for one
+spelling must not conflict with an explicit rule for the other spelling.
 
 Numbered rules and explicit class targets take precedence over stacked
 aliases. A `RoutedExperts` fallback inferred from `Linear` comes last.
