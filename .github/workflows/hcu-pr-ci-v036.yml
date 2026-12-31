@@ -80,6 +80,7 @@ jobs:
       pull-requests: read
     outputs:
       has_jobs: ${{ steps.select.outputs.has_jobs }}
+      multi: ${{ steps.multi.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -122,6 +123,16 @@ jobs:
           fi
           python .github/scripts/hcu_ci/select_hcu_tests.py --release "$RELEASE_REF" \
             --paths-from changed-v036.txt --github-output "$GITHUB_OUTPUT" > selection-v036.json
+      - name: Select dedicated multi-HCU allocations on main
+        id: multi
+        if: >-
+          github.ref == 'refs/heads/main' && (github.event_name == 'push' ||
+          (github.event_name == 'workflow_dispatch' && !inputs.pr_number)) &&
+          steps.select.outputs.has_jobs == 'true' && vars.HCU_CI_MULTI_RUNNERS != ''
+        env:
+          ALLOCATIONS: ${{ vars.HCU_CI_MULTI_RUNNERS }}
+        run: |
+          python -ISB .github/scripts/hcu_ci/v036_multi_matrix.py >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: v036-selection
@@ -438,9 +449,48 @@ jobs:
           name: v036-device-gfx938
           path: v036-device.xml
 
+  v036-multi-hcu:
+    needs: [resolve-target, select, authorize-device, resolve-device-image]
+    if: >-
+      github.ref == 'refs/heads/main' && github.event_name != 'pull_request_target' &&
+      !inputs.pr_number && needs.resolve-target.outputs.head_sha == github.sha &&
+      needs.select.outputs.multi != '' && needs.authorize-device.outputs.authorized == 'true'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.select.outputs.multi) }}
+    runs-on: ${{ matrix.pool }}
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    container:
+      image: ${{ needs.resolve-device-image.outputs.image }}
+      credentials:
+        username: ${{ secrets.HARBOR_USERNAME }}
+        password: ${{ secrets.HARBOR_PASSWORD }}
+      options: ${{ needs.resolve-device-image.outputs.container_options }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Trust checked-out workspace for package metadata
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Check installed Adapter interfaces before collection
+        run: python -I -S -B .github/scripts/hcu_ci/v036_candidate_image.py check-adapter
+      - name: Run an isolated collective with the allocated card count
+        env:
+          TIER: ${{ matrix.tier }}
+        run: python -I tools/run_v036_ci.py --tier "$TIER" --junit "$RUNNER_TEMP/multi-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/result.xml"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v036-${{ matrix.tier }}-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/multi-${{ github.run_id }}-${{ github.run_attempt }}/
+          if-no-files-found: error
+
   v036-ci-gate:
     if: always()
-    needs: [resolve-target, select, v036-source-contract, authorize-device, dispatch-device, confirm-device, resolve-device-image, v036-device-gfx936, v036-device-gfx938]
+    needs: [resolve-target, select, v036-source-contract, authorize-device, dispatch-device, confirm-device, resolve-device-image, v036-device-gfx936, v036-device-gfx938, v036-multi-hcu]
     runs-on: ubuntu-latest
     env:
       RESOLVE_RESULT: ${{ needs.resolve-target.result }}
@@ -454,6 +504,12 @@ jobs:
       IMAGE_RESULT: ${{ needs.resolve-device-image.result }}
       GFX938_RESULT: ${{ needs.v036-device-gfx938.result }}
       DEVICE_RESULT: ${{ needs.v036-device-gfx936.result }}
+      # Derive the obligation independently so lost matrix output cannot waive it.
+      MULTI_SELECTED: >-
+        ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' ||
+        (github.event_name == 'workflow_dispatch' && !inputs.pr_number)) &&
+        vars.HCU_CI_MULTI_RUNNERS != '' }}
+      MULTI_RESULT: ${{ needs.v036-multi-hcu.result }}
     steps:
       - name: Require each selected stage to pass
         run: |
@@ -463,6 +519,7 @@ jobs:
             exit 0
           fi
           [[ "$HAS_JOBS" == true ]] || exit 1
+          [[ "$MULTI_SELECTED" != true || "$MULTI_RESULT" == success ]] || exit 1
           if [[ "$AUTH_RESULT" != success || "$AUTHORIZED" != true ]]; then
             echo 'Selected HCU tests require a trusted author or trusted ready-hcu authorization' >&2
             exit 1

@@ -42,7 +42,26 @@ CP2 的五项检查覆盖两个设备方向和三种混卡输入。DP8 每个 ra
 `test_flash_decode_dp8_transport`。CT Channel FP8 的 `test_ct_fp8_ep8` 在八张空闲
 gfx938 上使用合成权重，1、4、17 个 token 共用一次打包。每个 rank 对比换输入后的
 本地图回放和 eager，再在图外执行真实归约，按未分片的 FP32 量化和反量化结果验收。
-该测试按需运行，整模型服务和 MTP 仍需分别实测。
+整模型服务和 MTP 仍需分别实测。
+
+### 多卡 CI 的调度与复核
+
+有独占多卡池时，管理员可将仓库变量 `HCU_CI_MULTI_RUNNERS` 配置为下列结构。
+示例中的池名需换成真实的 runner 标签，八卡示例还需支持 DeepEP。不同卡数使用不同池。
+
+```json
+[
+  {"pool":"example-gfx938-eight","tiers":["ct-fp8-ep8","ct-int8-ep8","ct-w4a8-ep8","gfx938-dp8","w4a8-megamoe-ep8"]},
+  {"pool":"example-gfx936-eight","tiers":["ct-int8-ep8","ct-w4a8-ep8","w4a8-megamoe-ep8"]},
+  {"pool":"example-gfx938-two","tiers":["gfx938-cp2"]}
+]
+```
+
+只有 main 推送或不带 PR 编号的 main 手动运行且选中设备测试时才调度。
+每项作业复用本次单卡任务解析出的镜像摘要，并校验可见卡数和架构。
+未配置时保留原有单卡流程，多卡实测记为未验证。已选择的多卡任务失败、跳过或取消
+都会使总检查失败。八卡作业必须取得全部 rank 的报告才能发布汇总 XML。
+启动器异常或报告损坏时，检查对应 artifact 中本轮保留的分 rank XML。
 
 普通 CT W4A8 通过本地 AITER 运行。下列按需任务要求八张空闲的同型号 HCU，
 卡型由已安装 Adapter 的 `AITER_MOE_ARCHES` 确认。每个 rank 运行 `test_ct_w4a8_ep8`，

@@ -435,6 +435,11 @@ tokens, change route ownership on replay and check every local output before
 reducing it. The local expert graph and the separate collective use synthetic
 weights. Compare the sum against unsharded FP32 QDQ. Keep the default
 single-device suites independent of this allocation.
+For dedicated multi-HCU pools, configure `HCU_CI_MULTI_RUNNERS` as described
+in `docs/validation/hcu-release-upgrade.md`. Keep these jobs on trusted main
+with the same resolved image as the single-card jobs. Require each selected
+rank to pass, retain partial XML on failure and reject unexpected passes.
+An unconfigured pool or a registration check provides no execution evidence.
 Qualify an eight-rank service separately with real weights, TP reduction,
 observed backend, live graph dispatch, generation and accuracy. Check the
 draft separately when using MTP. Do not infer EP coverage from pure TP.
