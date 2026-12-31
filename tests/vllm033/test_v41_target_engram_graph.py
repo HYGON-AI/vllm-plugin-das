@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Admission and staging for the INT4 PCP1 target. No device required."""
+"""Host selection and staging for the PCP1 target. No device required."""
 
 from types import SimpleNamespace as NS
 
@@ -29,57 +29,57 @@ def cfg(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("mode", [CUDAGraphMode.FULL_AND_PIECEWISE,
-                                   CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL])
-def test_int4_decode_graph_requires_opt_in(cfg, mode, monkeypatch):
-    cfg.compilation_config.cudagraph_mode = mode
+def test_host_opt_in_unchanged(cfg, monkeypatch):
     assert not target.use_host_target(cfg)
     monkeypatch.setenv(activation._HOST_FLAG, "0")
     assert not target.use_host_target(cfg)
     monkeypatch.setenv(activation._HOST_FLAG, "1")
     assert target.use_host_target(cfg)
+    cfg.parallel_config.prefill_context_parallel_size = 8
+    assert not target.use_host_target(cfg)
+    cfg.parallel_config.prefill_context_parallel_size = 1
+    cfg.model_config.hf_config.engram_layer_ids = []
+    assert not target.use_host_target(cfg)
+
+
+@pytest.mark.parametrize("mode", [
+    None, CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE,
+    CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_AND_PIECEWISE,
+    CUDAGraphMode.FULL,
+])
+def test_host_leaves_graph_selection_to_runner(cfg, mode, monkeypatch):
+    monkeypatch.setenv(activation._HOST_FLAG, "1")
+    cfg.compilation_config.cudagraph_mode = mode
+    assert target.use_host_target(cfg)
     assert cfg.compilation_config.cudagraph_mode is mode
     assert cfg.model_config.enforce_eager is False
 
 
-def test_native_and_explicit_eager_unchanged(cfg, monkeypatch):
-    cfg.quant_config.engram_embed_int4 = False
-    assert not target.use_host_target(cfg)
+@pytest.mark.parametrize("field,value", [
+    ("quant_config", None),
+    ("quant_config", NS(engram_embed_int4=False)),
+    ("tensor_parallel_size", 2),
+    ("embedding_across_dp", False),
+])
+def test_host_does_not_restrict_graphs_by_table_layout(cfg, field, value, monkeypatch):
     monkeypatch.setenv(activation._HOST_FLAG, "1")
-    with pytest.raises(ValueError):
-        target.use_host_target(cfg)
-    cfg.model_config.enforce_eager = True
+    owner = {"quant_config": cfg, "tensor_parallel_size": cfg.parallel_config,
+             "embedding_across_dp": cfg.engram_config}[field]
+    setattr(owner, field, value)
     assert target.use_host_target(cfg)
-    cfg.quant_config = None
-    assert target.use_host_target(cfg)
-    cfg.parallel_config.prefill_context_parallel_size = 8
-    assert not target.use_host_target(cfg)
-
-
-def test_int4_requires_owned_model_and_layers(cfg, monkeypatch):
-    assert not target.use_host_target(cfg)
-    monkeypatch.setenv(activation._HOST_FLAG, "1")
-    cfg.model_config.hf_config.engram_layer_ids = []
-    assert not target.use_host_target(cfg)
+    assert getattr(owner, field) == value
+    assert not cfg.model_config.enforce_eager
 
 
 @pytest.mark.parametrize("section,key,value", [
     ("engram_config", "dp_shared_memory", True),
     ("engram_config", "use_thp", True),
     ("engram_config", "cpu_offload", False),
-    ("engram_config", "embedding_across_dp", False),
     ("parallel_config", "pipeline_parallel_size", 2),
     ("parallel_config", "decode_context_parallel_size", 2),
-    ("parallel_config", "tensor_parallel_size", 2),
     ("parallel_config", "enable_dbo", True),
     ("parallel_config", "enable_eplb", True),
     ("parallel_config", "enable_elastic_ep", True),
-    ("compilation_config", "cudagraph_mode", None),
-    ("compilation_config", "cudagraph_mode", CUDAGraphMode.NONE),
-    (None, "quant_config", None),
-    (None, "quant_config", NS()),
-    ("quant_config", "engram_embed_int4", 1),
-    ("compilation_config", "cudagraph_mode", CUDAGraphMode.PIECEWISE),
     (None, "use_v2_model_runner", False),
     (None, "lora_config", object()),
 ])

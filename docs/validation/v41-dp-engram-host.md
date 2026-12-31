@@ -1,20 +1,24 @@
 # V41 DP target private Engram host storage
 
-## Opt-in INT4 decode graphs
+## Graph execution with private host tables
 
-For DeepSeek V4.1 Flash checkpoints with packed INT4 Engram tables, set
-`VLLM_HCU_DSV41_ENGRAM_HOST=1` and leave eager enforcement off. Use the V2
-model runner, TP1, PCP1, DCP1, PP1, private CPU offload, and
-`embedding_across_dp=true`. Keep shared host memory and THP disabled. The
-configured graph mode must include full decode graphs. The model does not
-rewrite the graph configuration or enable this route on its own.
+Set `VLLM_HCU_DSV41_ENGRAM_HOST=1` to select the existing private host
+route. The V2 model runner chooses eager or graph execution. The host
+validator no longer requires eager execution and does not select a graph
+mode, quantization format, TP size or embedding layout. The existing
+PCP1/DCP1/PP1 and private CPU offload requirements still apply. Shared
+memory, THP, LoRA, EPLB, ElasticEP and DBO remain unsupported.
+
+The eight-device example uses a DeepSeek V4.1 Flash 1214 checkpoint with
+packed INT4 Engram tables, TP1, DP8 and `embedding_across_dp=true`.
+Full-model validation uses `FULL_AND_PIECEWISE` without `--enforce-eager`.
+These are the tested settings. Other configurations still depend on the
+model runner and the kernels available for that model.
 
 Registered weight and scale views stay live for the lifetime of the table.
 The layer reuses its staging buffer on the calling stream. The native DP
 gather pads each rank to a common token slot and restores the current
 replica's rows. Loading, lookup and stream selection remain unchanged.
-The existing eager path and the restrictions on LoRA, EPLB, ElasticEP and
-DBO still apply.
 
 Run the eight-device check in an environment with the updated plugin,
 a local 1214 checkpoint and a writable output directory.
@@ -36,7 +40,7 @@ Full checkpoint loading and end-to-end evaluation require a separate service run
 ## Original eager validation record
 
 The sections below describe the original eager-only CPU checks and their
-limitations. For current INT4 graph requirements, see the section above.
+limitations. See the section above for current graph behavior.
 
 Parent 5262be5. Core 368701db06 and Adapter 3257a934 read-only. No packages, GPU, service, container creation or remote Git writes.
 

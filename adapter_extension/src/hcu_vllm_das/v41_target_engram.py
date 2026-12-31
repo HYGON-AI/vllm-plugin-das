@@ -19,16 +19,6 @@ from .v41_engram_int4 import PrivateEngramEmbedding
 logger = init_logger(__name__)
 
 
-def _int4_decode_graph(cfg):
-    quant = getattr(cfg, 'quant_config', None)
-    if getattr(quant, 'engram_embed_int4', False) is not True or cfg.model_config.enforce_eager:
-        return False
-    mode = cfg.compilation_config.cudagraph_mode
-    return (cfg.parallel_config.tensor_parallel_size == 1
-            and cfg.engram_config is not None and cfg.engram_config.embedding_across_dp
-            and mode is not None and mode.has_full_cudagraphs())
-
-
 def validate_host_config(cfg):
     p, settings = cfg.parallel_config, cfg.engram_config
     if settings is None or not settings.cpu_offload or settings.dp_shared_memory or settings.use_thp:
@@ -38,9 +28,6 @@ def validate_host_config(cfg):
         raise ValueError('HCU target Engram host route requires PCP1/DCP1/PP1')
     if not cfg.use_v2_model_runner:
         raise ValueError('HCU target Engram host route requires MRV2')
-    if not cfg.model_config.enforce_eager and not _int4_decode_graph(cfg):
-        raise ValueError('HCU target Engram host graphs require INT4, TP1, '
-                         'embedding_across_dp and full decode graphs')
     if cfg.lora_config is not None or p.enable_eplb or p.enable_elastic_ep or p.enable_dbo:
         raise ValueError('HCU target Engram host route does not support LoRA/EPLB/ElasticEP/DBO')
 
