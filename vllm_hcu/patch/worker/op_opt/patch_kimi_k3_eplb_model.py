@@ -8,6 +8,7 @@ import functools
 from types import ModuleType
 
 from ._common import (
+    KIMI_K3_LINEAR_MODULE,
     PatchCompatibilityError,
     already_applied,
     load_exact_module,
@@ -15,7 +16,7 @@ from ._common import (
     require_class,
 )
 
-TARGET_MODULE = "vllm.models.kimi_k3.amd.linear"
+TARGET_MODULE = KIMI_K3_LINEAR_MODULE
 PATCH_ID = "worker.op_opt.kimi_k3.eplb_model_protocol"
 TARGETS = (
     f"{TARGET_MODULE}.KimiLinearForCausalLM.__init__",

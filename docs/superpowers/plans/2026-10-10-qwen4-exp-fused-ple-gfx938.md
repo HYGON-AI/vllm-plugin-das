@@ -79,7 +79,7 @@
 
 **Files:**
 
-- Modify: `vllm_hcu/models/qwen4_exp/amd/ple_layer.py`
+- Modify: `vllm_hcu/models/qwen4_exp/ple_layer.py`
 - Modify: `vllm_hcu/patch/worker/core_fix/patch_qwen4_exp_ple_conv.py`
 - Modify: `tests/runtime_patch/test_qwen4_exp_ple_conv.py`
 - Modify: `tests/runtime_patch/test_qwen4_exp_ple_prefetch.py`
@@ -116,7 +116,7 @@
 - [ ] **Step 6: Commit Task 2**
 
   ```bash
-  git add vllm_hcu/models/qwen4_exp/amd/ple_layer.py vllm_hcu/patch/worker/core_fix/patch_qwen4_exp_ple_conv.py tests/runtime_patch/test_qwen4_exp_ple_conv.py tests/runtime_patch/test_qwen4_exp_ple_prefetch.py
+  git add vllm_hcu/models/qwen4_exp/ple_layer.py vllm_hcu/patch/worker/core_fix/patch_qwen4_exp_ple_conv.py tests/runtime_patch/test_qwen4_exp_ple_conv.py tests/runtime_patch/test_qwen4_exp_ple_prefetch.py
   git commit -m "feat(qwen4-exp): fuse PLE ngram id generation"
   ```
 
@@ -124,7 +124,7 @@
 
 **Files:**
 
-- Modify: `vllm_hcu/models/qwen4_exp/amd/ple_layer.py`
+- Modify: `vllm_hcu/models/qwen4_exp/ple_layer.py`
 - Create: `vllm_hcu/patch/worker/core_fix/patch_qwen4_exp_fused_ple.py`
 - Modify: `vllm_hcu/patch/worker/core_fix/__init__.py`
 - Modify: `vllm_hcu/patch/worker/__init__.py`
@@ -167,7 +167,7 @@
 - [ ] **Step 7: Commit Task 3**
 
   ```bash
-  git add vllm_hcu/models/qwen4_exp/amd/ple_layer.py vllm_hcu/patch/worker/core_fix vllm_hcu/patch/worker/__init__.py tests/runtime_patch/test_qwen4_exp_fused_ple_ops.py tests/runtime_patch/test_qwen4_exp_fused_ple_model.py
+  git add vllm_hcu/models/qwen4_exp/ple_layer.py vllm_hcu/patch/worker/core_fix vllm_hcu/patch/worker/__init__.py tests/runtime_patch/test_qwen4_exp_fused_ple_ops.py tests/runtime_patch/test_qwen4_exp_fused_ple_model.py
   git commit -m "feat(qwen4-exp): enable fused PLE execution"
   ```
 

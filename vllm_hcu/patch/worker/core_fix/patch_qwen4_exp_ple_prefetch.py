@@ -15,13 +15,14 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from vllm_hcu.platforms.envs import ple_prefetch_enabled
 
 from ._common import (
+    QWEN4_EXP_MODEL_MODULE,
     PatchCompatibilityError,
     load_exact_module,
     require_class,
     require_exact_signature,
 )
 
-TARGET_MODULE = "vllm.models.qwen4_exp.amd.model"
+TARGET_MODULE = QWEN4_EXP_MODEL_MODULE
 PATCH_ID = "worker.core_fix.qwen4_exp.ple_prefetch_stream"
 TARGETS = (
     f"{TARGET_MODULE}.Qwen4ExpModel.__init__",

@@ -43,6 +43,7 @@ from types import ModuleType
 import torch
 
 from ._common import (
+    QWEN4_EXP_MODEL_MODULE,
     PatchCompatibilityError,
     load_exact_module,
     require_class,
@@ -50,7 +51,7 @@ from ._common import (
 )
 from .patch_qwen4_exp_ple_prefetch import _require_model_init_compatible
 
-TARGET_MODULE = "vllm.models.qwen4_exp.amd.model"
+TARGET_MODULE = QWEN4_EXP_MODEL_MODULE
 PATCH_ID = "worker.core_fix.qwen4_exp.sequence_parallel_moe"
 TARGETS = (
     f"{TARGET_MODULE}.Qwen4ExpSparseMoeBlock.__init__",

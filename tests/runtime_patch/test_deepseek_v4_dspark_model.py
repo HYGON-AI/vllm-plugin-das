@@ -12,6 +12,8 @@ import pytest
 import torch
 import torch.nn as nn
 
+from tests.fixtures.vllm_source import DEEPSEEK_V4_MODEL_MODULE
+
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -112,7 +114,7 @@ def test_dspark_adapter_construction_keeps_upstream_module_symbols(
             super().__init__()
             self.ffn = SimpleNamespace(use_mega_moe=True)
 
-    core_model_module = ModuleType("vllm.models.deepseek_v4.amd.model")
+    core_model_module = ModuleType(DEEPSEEK_V4_MODEL_MODULE)
     core_model_module.DeepseekV4DecoderLayer = CoreDeepseekV4DecoderLayer
     core_backend = ModuleType("vllm.models.deepseek_v4.amd")
     core_backend.__path__ = []  # type: ignore[attr-defined]
