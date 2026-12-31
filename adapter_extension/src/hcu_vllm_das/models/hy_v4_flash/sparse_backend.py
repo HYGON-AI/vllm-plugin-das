@@ -3,6 +3,7 @@
 """HCU kernel leaves on the actual Core033 sink-aware sparse MLA backend."""
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
@@ -39,6 +40,9 @@ from .hisparse_runtime import (
 from .flashmla_ops import get_flashmla_ops
 from .runtime import is_hcu_platform
 
+if TYPE_CHECKING:
+    from .index_prefill import BatchPlan
+
 logger = init_logger(__name__)
 _GATHER_GROUP_SIZE = 512
 
@@ -54,6 +58,7 @@ class _CompactPrefill:
 @dataclass
 class _SparseMetadata(FlashMLASparseMetadata):
     compact_prefill: _CompactPrefill | None = None
+    index_prefill: "BatchPlan | None" = None
 
 
 class CompactPrefillMetadataBuilder(FlashMLASparseMetadataBuilder):
@@ -84,6 +89,11 @@ class CompactPrefillMetadataBuilder(FlashMLASparseMetadataBuilder):
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        if (metadata.num_prefills and not metadata.num_decode_tokens
+                and self.fp8_use_mixed_batch and self.use_fp8_kv_cache
+                and not self.use_hisparse and not getattr(self, "_window_owned_kv", False)
+                and getattr(self, "_hcu_ops", None) is not None):
+            self._plan_index_prefill(metadata, common_attn_metadata)
         if not self._use_compact_prefill or metadata.num_prefills == 0:
             return metadata
         if metadata.block_size % 64 != 0:
@@ -118,6 +128,33 @@ class CompactPrefillMetadataBuilder(FlashMLASparseMetadataBuilder):
             starts, slots.view(-1, _GATHER_GROUP_SIZE), lengths, rows,
         )
         return metadata
+
+    @staticmethod
+    def _plan_index_prefill(metadata, common):
+        upper = common.seq_lens_cpu_upper_bound
+        if upper is None or upper.device.type != "cpu":
+            return
+        n = metadata.num_prefills
+        requests = getattr(common, "req_idx", None)
+        # Missing request ownership means no cross-segment reuse.
+        requests = range(n) if requests is None else requests[:n]
+        if isinstance(requests, torch.Tensor):
+            if requests.device.type != "cpu" or requests.ndim != 1:
+                return
+            requests = requests.tolist()
+        from .index_prefill import BatchPlan, plan_layout
+
+        plan = plan_layout(requests, upper[:n].tolist(), metadata.num_actual_tokens)
+        if plan is not None:
+            metadata.index_prefill = BatchPlan(plan)
+
+
+def _query_tiles(rows):
+    """Balanced slices bounded by the real-head prefill operator range."""
+    tiles = (rows + 1023) // 1024
+    width = (rows + tiles - 1) // tiles
+    for start in range(0, rows, width):
+        yield slice(start, start + width)
 
 
 class FlashSparseImpl(CoreSinkImpl):
@@ -467,13 +504,123 @@ class FlashSparseImpl(CoreSinkImpl):
                 return forward(q, kv_c_and_k_pe_cache, topk_indices, attn_metadata)
         return forward(q, kv_c_and_k_pe_cache, topk_indices, attn_metadata)
 
+    def _packed_prefill(self, q, kv, indices):
+        """Reuse the full batch's packed keys in independent query tiles.
+
+        The sparse prefill operator reads absolute indices into kv. Each tile
+        owns disjoint private index rows, including when it splits a request.
+        Balance the tiles to avoid a short final query with a different split.
+        """
+        sinks = self._sinks_for_query(q, 1, q.shape[1])
+        if sinks is not None:
+            sinks = sinks.contiguous()
+        rows = q.shape[0]
+        if rows <= 1024:
+            return self._hcu_ops.sparse_fwd(
+                q.contiguous(), kv, indices, self.softmax_scale, attn_sink=sinks,
+            )[0]
+        results = []
+        for tile in _query_tiles(rows):
+            output, _, _ = self._hcu_ops.sparse_fwd(
+                q[tile].contiguous(), kv, indices[tile], self.softmax_scale,
+                attn_sink=sinks,
+            )
+            results.append(output)
+        return torch.cat(results, dim=0)
+
+    def _window_prefill(self, q, cache, logical, metadata):
+        """Gather the union of neighboring SWA windows for the BF16 kernel."""
+        if not (
+            getattr(self, "_hcu_window_device", None) is not None
+            and self.kv_cache_dtype == "fp8_ds_mla"
+            and self.dcp_world_size == 1 and not self.need_to_return_lse_for_decode
+            and metadata.num_prefills and not metadata.num_decode_tokens
+            and q.shape[0] == logical.shape[0] == metadata.num_actual_tokens
+            and q.shape[1] in (32, 64)
+        ):
+            return None
+        pages, stride = _fp8_kv_pages(cache, metadata.block_size)
+        width = self._window_fp8_width(
+            q.unsqueeze(0), pages, logical.unsqueeze(0), packed_prefill=True,
+        )
+        if width is None or width != self._indexer.window or not pages.is_contiguous():
+            return None
+        owners = metadata.req_id_per_token[:q.shape[0]]
+        segments = metadata.query_start_loc.numel() - 1
+        needed = q.shape[0] + segments * (width - 1)
+        _, workspace, *_ = current_workspace_manager().get_simultaneous(*self.workspace_specs)
+        if needed > workspace.shape[0]:
+            return None
+
+        from .window_prefill import pack_windows
+
+        table = metadata.block_table
+        if (table.ndim != 2 or table.shape[0] < segments or table.stride(1) != 1
+                or owners.numel() != q.shape[0] or not segments):
+            return None
+        kv, indices = pack_windows(
+            pages, logical[:, :width], owners.contiguous(), table, segments,
+            metadata.block_size, stride or metadata.block_size, workspace,
+        )
+        out = self._packed_prefill(q, kv, indices)
+        logger.info_once("HYV4 shared sliding-window prefill active (H=%d K=%d)",
+                         q.shape[1], width)
+        return out
+
+    def _paged_index_prefill(self, q, cache, logical, metadata):
+        """Keep the real head count when the context is too wide to unpack.
+
+        The paged kernel expects physical slots. Map all rows once, then
+        split only queries and slots. Never split the KV or the reduction.
+        """
+        if not (
+            getattr(self, "_hcu_compressed_h32_device", None) is not None
+            and self.dcp_world_size == 1 and not self.need_to_return_lse_for_decode
+            and metadata.num_prefills and not metadata.num_decode_tokens
+            and q.shape[0] == logical.shape[0] == metadata.num_actual_tokens
+            and q.shape[0] > 1024 and self.kv_cache_dtype == "fp8_ds_mla"
+            and not self._hcu_use_resident_hisparse
+        ):
+            return None
+        pages, stride = _fp8_kv_pages(cache, metadata.block_size)
+        if not self._use_compressed_h32(
+            q.unsqueeze(0), pages, logical.unsqueeze(0), packed_prefill=True,
+        ):
+            return None
+        owners = metadata.req_id_per_token[:q.shape[0]]
+        slots = triton_convert_req_index_to_global_index(
+            owners, metadata.block_table, logical, BLOCK_SIZE=metadata.block_size,
+            BLOCK_STRIDE_ROWS=stride, NUM_TOPK_TOKENS=logical.shape[1],
+        )
+        outputs = []
+        for rows in _query_tiles(q.shape[0]):
+            result, _ = self._fp8_flash_mla_kernel(
+                q[rows].unsqueeze(0), pages, slots[rows].unsqueeze(0), None,
+            )
+            outputs.append(result.squeeze(0))
+        logger.info_once("HYV4 compressed paged prefill query tiling active")
+        return torch.cat(outputs, dim=0)
+
     def _forward_fp8_kv_mixed_batch(
         self, q, kv_c_and_k_pe_cache, topk_indices, attn_metadata,
         kernel_metadata=None,
     ):
         fp8_fallback = super()._forward_fp8_kv_mixed_batch
+        if kernel_metadata is None:
+            out = self._window_prefill(q, kv_c_and_k_pe_cache, topk_indices, attn_metadata)
+            if out is not None:
+                return out, None
         prefill = getattr(attn_metadata, "compact_prefill", None)
         cache = kv_c_and_k_pe_cache
+        if (kernel_metadata is None
+                and getattr(attn_metadata, "index_prefill", None) is not None):
+            out = self._index_prefill(q, cache, topk_indices, attn_metadata)
+            if out is not None:
+                return out, None
+        if kernel_metadata is None and prefill is None and q.shape[0] > 1024:
+            out = self._paged_index_prefill(q, cache, topk_indices, attn_metadata)
+            if out is not None:
+                return out, None
         if not (
             prefill is not None and kernel_metadata is None
             and self._hcu_fp8_ds_mla_writer and self.kv_cache_dtype == "fp8_ds_mla"
@@ -573,7 +720,7 @@ class FlashSparseImpl(CoreSinkImpl):
                                 and 1 < q.shape[0] <= 4 and q.shape[1] <= 6)
         ))
 
-    def _window_fp8_width(self, q, cache, indices) -> int | None:
+    def _window_fp8_width(self, q, cache, indices, *, packed_prefill=False) -> int | None:
         # Both window and compressed attention inherit this implementation.
         # Classify the live producer: DFly may replace its shared buffer after
         # construction, and an explicit Core buffer setter clears _indexer.
@@ -590,7 +737,8 @@ class FlashSparseImpl(CoreSinkImpl):
             # With fewer than 64 rows, cropping can change the split-K
             # reduction. Preserve Core's full width for those short queries.
             if (not self._qualified_sparse_fp8_query_batch(q)
-                    or q.shape[0] != 1 or not 64 <= q.shape[1] <= 1024
+                    or q.shape[0] != 1 or q.shape[1] < 64
+                    or (not packed_prefill and q.shape[1] > 1024)
                     or cache.ndim != 3 or cache.shape[1:] != (64, 656)
                     or not cache.is_contiguous()):
                 return None
@@ -662,7 +810,7 @@ class FlashSparseImpl(CoreSinkImpl):
             and indices.stride(-1) == 1
         )
 
-    def _use_compressed_h32(self, q, cache, indices):
+    def _use_compressed_h32(self, q, cache, indices, *, packed_prefill=False):
         # Never let a window fallback (including an explicit opt-out) use
         # the compressed path. Core buffer replacement clears the owner.
         dev = getattr(self, "_hcu_compressed_h32_device", None)
@@ -674,7 +822,8 @@ class FlashSparseImpl(CoreSinkImpl):
         return (
             type(owner) is FlashCompressedIndexer
             and q.device == dev and q.ndim == 4
-            and q.shape[0] == 1 and 1 <= q.shape[1] <= 1024
+            and q.shape[0] == 1 and q.shape[1] >= 1
+            and (packed_prefill or q.shape[1] <= 1024)
             and q.shape[2:] == (32, 576) and q.dtype == torch.bfloat16
             and self.fp8_decode_padded_heads == 64
             and cache.device == dev and cache.dtype == torch.uint8
@@ -683,6 +832,39 @@ class FlashSparseImpl(CoreSinkImpl):
             and indices.ndim == 3 and indices.shape == (*q.shape[:2], 2048)
             and indices.dtype == torch.int32 and indices.stride(-1) == 1
         )
+
+    def _index_prefill(self, q, cache, logical, metadata):
+        if not (
+            getattr(self, "_hcu_compressed_h32_device", None) is not None
+            and self.dcp_world_size == 1 and not self.need_to_return_lse_for_decode
+            and metadata.num_prefills and not metadata.num_decode_tokens
+            and q.shape[0] == metadata.num_actual_tokens and logical.is_contiguous()
+        ):
+            return None
+        pages, stride = _fp8_kv_pages(cache, metadata.block_size)
+        if not self._use_compressed_h32(
+            q.unsqueeze(0), pages, logical.unsqueeze(0), packed_prefill=True,
+        ):
+            return None
+        plan = metadata.index_prefill
+        _, workspace, *_ = current_workspace_manager().get_simultaneous(*self.workspace_specs)
+        if plan.layout.count > workspace.shape[0]:
+            return None
+        if not plan.prepare(
+            metadata.block_table, metadata.block_size, stride or metadata.block_size,
+        ):
+            return None
+        from .index_prefill import rebase, unpack
+
+        kv = unpack(pages, plan.slots, workspace)
+        owners = metadata.req_id_per_token[:q.shape[0]]
+        indices = rebase(
+            logical, owners.contiguous(), plan.segments, plan.slots,
+            pages.shape[0] * pages.shape[1],
+        )
+        out = self._packed_prefill(q, kv, indices.unsqueeze(1))
+        logger.info_once("HYV4 compressed sparse prefill KV reuse active")
+        return out
 
     def _decode_h16_width(self, q, cache, indices) -> int | None:
         # Keep every compressed/draft index. For small batches padding to

@@ -34,14 +34,27 @@ def requested(model_or_config):
     return pcp_requested(config)
 
 
-def validate_token_budgets(scheduler):
-    """Mirror the vLLM scheduler default without changing its configuration."""
+def validate_token_budgets(scheduler, *, megamoe_pcp_size=1):
+    """Bound the rows presented to the executor without changing the scheduler."""
     batched = getattr(scheduler, 'max_num_batched_tokens', None)
     scheduled = getattr(scheduler, 'max_num_scheduled_tokens', None)
     if scheduled is None:
         scheduled = batched
-    if any(type(n) is not int or not 1 <= n <= 8192 for n in (batched, scheduled)):
-        raise ValueError('Flash HT token budgets must be integers in [1, 8192]')
+    if any(type(n) is not int or n < 1 for n in (batched, scheduled)):
+        raise ValueError('Flash HT token budgets must be positive integers')
+    limit = 8192
+    if max(batched, scheduled) <= limit:
+        return
+    # MegaMoE allocates a rank-local buffer. Use the very same conservative
+    # bound, including the rounding of both chunks of each prefill request.
+    if megamoe_pcp_size > 1:
+        from ...dsv41.profile_worker import local_token_bound
+
+        seqs = scheduler.max_num_seqs
+        if (type(seqs) is int and seqs > 0 and scheduled <= batched
+                and local_token_bound(batched, seqs, megamoe_pcp_size) <= limit):
+            return
+    raise ValueError('Flash HT token budgets exceed the per-rank limit of 8192')
 
 
 def validate_config(config):
