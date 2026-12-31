@@ -14,7 +14,8 @@ def backend():
     from hcu_vllm_das.models.hy_v4_flash.aiter_w4a8_moe import _unique_padded_route_ids
     from hcu_vllm_das.models.hy_v4_flash.w4a8_route_prepare import prepare_native_w4a8_routes
 
-    return torch, prepare_native_w4a8_routes, _unique_padded_route_ids
+    from functools import partial
+    return torch, partial(prepare_native_w4a8_routes, experts=512), _unique_padded_route_ids
 
 
 def inputs(torch, rows, dtype, strided):
@@ -62,7 +63,7 @@ def check(torch, actual, expected, source_ids):
     assert torch.equal(routes[valid].long(), source_ids[valid].long())
 
 
-@pytest.mark.parametrize("rows", [1, 6, 16, 64, 1024, 8192])
+@pytest.mark.parametrize("rows", [1, 6, 16, 48, 64, 128, 129, 256, 1024, 8192])
 @pytest.mark.parametrize("dtype", ["int32", "int64"])
 @pytest.mark.parametrize("strided", [False, True])
 def test_route_prepare_matches_torch_padding_contract(backend, rows, dtype, strided):
@@ -71,7 +72,28 @@ def test_route_prepare_matches_torch_padding_contract(backend, rows, dtype, stri
     check(torch, prepare_routes(x, weights, ids), reference(backend, x, weights, ids), ids)
 
 
-@pytest.mark.parametrize("rows", [6, 64])
+@pytest.mark.parametrize("rows", [1, 128, 129, 513])
+@pytest.mark.parametrize("dtype", ["int32", "int64"])
+def test_validation_covers_strided_padding_and_inactive_rows(backend, rows, dtype):
+    from hcu_vllm_das.models.hy_v4_flash.w4a8_route_prepare import _launch
+
+    torch, _, _ = backend
+    x, weights, ids = inputs(torch, rows, getattr(torch, dtype), True)
+    ids.fill_(-1)
+    weights.zero_()
+    for experts in (16, 137, 512):
+        ids[-1, -1] = experts - 1
+        _, ok = _launch(x, weights, ids, experts)
+        assert ok.item()
+        for bad in (-2, experts, 2**32 if dtype == "int64" else 2**30):
+            ids[-1, -1] = bad
+            result, ok = _launch(x, weights, ids, experts)
+            assert not ok.item()
+            assert torch.all((result[2] >= 0) & (result[2] < experts)).item()
+        ids[-1, -1] = -1
+
+
+@pytest.mark.parametrize("rows", [6, 64, 129])
 def test_route_prepare_graph_reads_changed_padding_and_values(backend, rows):
     torch, prepare_routes, _ = backend
     x, weights, ids = inputs(torch, rows, torch.int32, False)

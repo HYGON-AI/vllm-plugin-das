@@ -273,15 +273,17 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         if x.shape[0] == 0:
             return torch.empty_like(x)
         experts = layer.w13_weight_packed.shape[0]
-        torch._assert_async(torch.all((topk_ids >= -1) & (topk_ids < experts)),
-                            'AITER W4A8 expert ID out of range')
         # Core Graph padding may contain -1 routes, NaN weights/activations.
         # Mask both operands before multiplication and keep all padding on GPU.
         if not raw_offload and x.is_cuda and self.hidden == 1536 and self.moe.experts_per_token == 16:
             from .w4a8_route_prepare import prepare_native_w4a8_routes
 
-            values, weights, ids, active = prepare_native_w4a8_routes(x, topk_weights, topk_ids)
+            values, weights, ids, active = prepare_native_w4a8_routes(
+                x, topk_weights, topk_ids, experts,
+            )
         else:
+            torch._assert_async(torch.all((topk_ids >= -1) & (topk_ids < experts)),
+                                'AITER W4A8 expert ID out of range')
             valid = topk_ids >= 0
             active = (valid & (topk_weights != 0)).any(dim=1, keepdim=True)
             values = torch.where(active, x, 0)
