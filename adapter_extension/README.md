@@ -55,7 +55,14 @@ Humming's existing projection selection also admits prefix hits, first chunks
 and continuations with 2,048–4,096 local rows and a LayerSplit page plan.
 This applies to main and indexer WQ-B, WO-B and shared-expert Gate+Up and
 Down on the full-batch layers. Complete cold prompts keep their original
-thresholds. Use `HCU_DSV41_HUMMING_PROJECTIONS=native` for the native path.
+thresholds. The 2,048–4,096 range includes both endpoints and does not change
+the separate ranges for the four extra projections.
+
+To run all projections natively while keeping MegaMoE independently selectable,
+set `HCU_DSV41_HUMMING=auto` and `HCU_DSV41_HUMMING_PROJECTIONS=native`.
+Only `auto` (the default) reads the projection and MegaMoE group switches.
+Global `humming` or `native` overrides both groups. `VLLM_HCU_USE_CUSTOM_OPS=0`
+takes precedence over all Humming switches and forces native execution.
 
 Two independent CPU options are off by default.
 

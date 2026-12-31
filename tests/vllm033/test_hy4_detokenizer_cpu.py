@@ -283,9 +283,11 @@ def _target_constructor():
 
 
 def test_dsv41_real_constructor_keeps_request_and_output(monkeypatch):
+    from unittest.mock import Mock
+
     import tokenizers
-    if tokenizers.__version__ != '0.23.3':
-        pytest.skip("DSV4.1 native stream fast path requires 0.23.3")
+
+    from hcu_vllm_das import hy4_detokenizer
     cls = _target_constructor()
     tk, req = _dsv41_case()
     req.request_id = 'test'
@@ -298,8 +300,9 @@ def test_dsv41_real_constructor_keeps_request_and_output(monkeypatch):
     native = tokenizers.decoders.DecodeStream
     # The extension checks stream ownership. Observe its selected view without
     # replacing the native stream or the Core constructor.
-    from hcu_vllm_das import hy4_detokenizer
     select = hy4_detokenizer._dsv41_priming_request
+    generic = Mock(wraps=hy4_detokenizer.choose_prompt_tail)
+    monkeypatch.setattr(hy4_detokenizer, "choose_prompt_tail", generic)
 
     def observe(tokenizer, request):
         view = select(tokenizer, request)
@@ -308,10 +311,19 @@ def test_dsv41_real_constructor_keeps_request_and_output(monkeypatch):
 
     monkeypatch.setattr(hy4_detokenizer, "_dsv41_priming_request", observe)
     result = cls(tk, req)
-    assert type(result.stream) is native and observed == [16]
+    assert type(result.stream) is native
+    if tokenizers.__version__ == "0.23.3":
+        assert observed == [16]
+        generic.assert_not_called()
+    else:
+        # Core initializes the full stream before the existing ByteLevel fallback.
+        assert observed == []
+        generic.assert_called_once()
+        assert generic.call_args.args[1] is ids
     assert ids is req.prompt_token_ids and len(ids) == 4096
     output = tk._tokenizer.encode("a").ids
     assert result.update(output, False) == baseline.update(output, False)
+    assert result.output_token_ids == baseline.output_token_ids == output
     assert result.get_next_output_text(True, False) == baseline.get_next_output_text(True, False)
 
 
@@ -327,7 +339,8 @@ def _dsv41_case():
     return tk, request
 
 
-def test_native_dsv41_priming_avoids_full_stream(monkeypatch):
+@pytest.mark.parametrize("version", ["0.23.2", "0.23.3"])
+def test_native_dsv41_priming_version_gate(monkeypatch, version):
     import tokenizers
 
     class Detokenizer:
@@ -337,14 +350,17 @@ def test_native_dsv41_priming_avoids_full_stream(monkeypatch):
             self.skip_special_tokens = True
             self.stream = decoders.DecodeStream(ids=self.ids, skip_special_tokens=True)
 
-    monkeypatch.setattr(tokenizers, "__version__", "0.23.3")
+    monkeypatch.setattr(tokenizers, "__version__", version)
     monkeypatch.setattr(Detokenizer.__init__, "__module__", "vllm.v1.engine.detokenizer")
     tk, request = _dsv41_case()
     ids = request.prompt_token_ids
     original = Detokenizer(tk, request)
     assert install(SimpleNamespace(FastIncrementalDetokenizer=Detokenizer))
     result = Detokenizer(tk, request)
-    assert result.ids == ids[-16:]
+    if version == "0.23.3":
+        assert result.ids == ids[-16:]
+    else:
+        assert result.ids is ids
     assert request.prompt_token_ids is ids and len(ids) == 4096
     for token in tk._tokenizer.encode("汉🙂!").ids:
         expected = original.stream.step(original.tokenizer, token)

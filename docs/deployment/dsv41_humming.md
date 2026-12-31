@@ -43,7 +43,7 @@ PY
 | `HCU_DSV41_HUMMING=native` | 所有路径均走原生，跳过 Humming 导入和编译探测 |
 | `HCU_DSV41_HUMMING=humming` | 要求目标后端加载成功，缺库或探测失败时报错，便于排查配置 |
 
-现有总开关 `VLLM_HCU_USE_CUSTOM_OPS=0` 优先级最高。全局为 auto 时，以下两个变量也接受 auto、native、humming，便于单组对照。所有 EP 进程应使用相同配置。
+`VLLM_HCU_USE_CUSTOM_OPS=0` 优先级最高，强制使用原生实现。允许自定义算子时，只有 `HCU_DSV41_HUMMING=auto` 或未设置时才读取 `HCU_DSV41_HUMMING_PROJECTIONS` 和 `HCU_DSV41_HUMMING_MEGAMOE`。两个分组均接受 `auto`、`native`、`humming`。全局设为 `native` 或 `humming` 时会覆盖这两个分组。例如，全局为 `humming` 时，单独设置 `HCU_DSV41_HUMMING_PROJECTIONS=native` 不会关闭 Humming 投影。所有 EP 进程应使用相同配置。
 
 ```bash
 # 仅启用 MegaMoE 的自动选择，所有投影均保持原生
@@ -81,7 +81,7 @@ export HCU_DSV41_HUMMING_MEGAMOE=auto
 
 BF16 使用 W16A16 调度 22。Engram 使用 W8A8 调度 51、11、19。全开时各卡额外常驻打包权重约 410 MiB，其中 Engram 300 MiB、Router 75 MiB、两个 Compressor 合计 35 MiB，不含打包时的临时张量和工作区。检查每卡 KV 容量和各投影首次命中日志。新增投影沿用全局及投影组的原生、自动和严格模式。自动模式下缺少 W16A16 能力不影响 W8A8，已有权重继续提供原生路径。运行中内核错误和非法输出会直接报错。
 
-这四项允许命中前缀缓存，也支持未完成的首个分块及后续分块。仅在运行器确认整批为预填充并建立页计划时，按各卡实际输入行数和张量布局判断。续算计划的 `transport_only` 标记不影响逐行投影。无计划、捕图、压缩器回放及未列出的行数继续走原生。原有五个投影的缓存策略保持不变。
+这四项允许命中前缀缓存，也支持未完成的首个分块及后续分块。仅在运行器确认整批为预填充并建立页计划时，按各卡实际输入行数和张量布局判断。续算计划的 `transport_only` 标记不影响逐行投影。无计划、捕图、压缩器回放及未列出的行数继续走原生。这四项沿用上表各自的行数区间。
 
 自动模式下未安装对应的 Humming 接口，或者运行时行数和布局不符合要求时，各投影沿用原先的调用路径。
 
@@ -95,7 +95,7 @@ BF16 使用 W16A16 调度 22。Engram 使用 W8A8 调度 51、11、19。全开�
 
 - PCP8 W4A8 目标模型在构造各层前通过 EP 的 CPU 组核对后端。全局设为 `humming`，或全局为 `auto` 且 `HCU_DSV41_HUMMING_MEGAMOE=humming` 时，必须设置 `moe_backend=deep_gemm_mega_moe`。若使用普通 `deep_gemm`，所有进程都会报告所需后端和实际后端。MegaMoE 生效模式为 `auto` 或 `native` 时仍可使用普通 DeepGEMM。该检查不影响 PCP1 的 DSpark 草稿模型。
 - 本次覆盖 1214 Channel INT4 W4A8 的 Eager、TP1、PCP8、LayerSplit Mooncake 生产端，目标硬件为 gfx938、64 CU。加载前检查 Python 接口和 HIP 动态库符号。原生 DeepGEMM 仍为必需依赖。
-- 原有五个 W8A8 投影在 40 层中仅注册完整批次的前 20 层，Indexer 覆盖第 2、8、14 层。仅无缓存前缀的完整 Prefill 请求可用。即使指定 humming，未达行数下限、分块未完成、回放、捕图及输入不匹配时仍调用原实现。打包副本最多额外占用约 2290 MiB/卡，请留意 KV 容量。
+- 原有五个 W8A8 投影在 40 层中仅注册处理完整批次的前 20 层，Indexer 覆盖第 2、8、14 层。有 LayerSplit 页计划时，完整且无缓存前缀的冷请求沿用各投影原有阈值。前缀缓存命中、未完成的首个分块及续算（含 `transport_only`）仅在本卡输入行数 **2048～4096（含两端）** 时允许使用 Humming。即使指定 `humming`，无页计划、行数不符合对应条件、回放、捕图或输入不匹配时仍调用原实现。打包副本最多额外占用约 2290 MiB/卡，请留意 KV 容量。
 - MegaMoE 针对 EP8、448 个物理专家、Top-6、hidden 5120、intermediate 2304。8 卡先通过 CPU 组交换能力检查结果，随后在提交权重前再次统一检查打包结果。自动模式下，可恢复的打包失败使该层全组回退到 DeepGEMM。遇到未预期的校验异常（如 AssertionError、AttributeError），全组在投票后统一报错。保留框架路由、共享专家、外层缩放及 DSpark。Humming 使用容量 4096 的 PrefillPlan，空行也参与集合通信。
 - 各投影在模型级加载回调中打包，此时各层 CT 后处理和 MegaMoE 初始化均已完成。PCP8 的所有 EP 进程共同汇总一次投影错误，包括未安装 Humming、关闭投影或没有命中任何层的进程。自动模式遇到投影打包 OOM 或不兼容的返回布局时，仅该投影保留原生实现。严格模式下的打包失败和未预期异常会使全组报错。日志会标明 rank、层号和投影名。
 - 投影和 MegaMoE 给打包函数传入独立的连续权重副本。MegaMoE 的缩放系数也单独复制，避免打包或校验函数原地修改后污染原生回退。加载期间需要额外的临时显存。
@@ -117,7 +117,7 @@ BF16 使用 W16A16 调度 22。Engram 使用 W8A8 调度 51、11、19。全开�
 
 每次调用按本卡二维输入张量的第一维 M 判断，包含下限。请求总长度、并发数和所有卡合计的 token 数都不能代替 M。下表中的 K 是第二维，仍需完全匹配。
 
-| 投影 | 最小 M | K | 输入 |
+| 投影 | 完整冷请求最小 M | K | 输入 |
 | --- | ---: | ---: | --- |
 | 主 WQ-B | 512 | 1280 | BF16 |
 | WO-B | 1024 | 8192 | BF16 |
