@@ -8,7 +8,6 @@ import functools
 from types import ModuleType
 
 from ._common import (
-    DEEPSEEK_V4_MODEL_MODULE,
     PatchCompatibilityError,
     load_exact_module,
     require_callable,
@@ -16,7 +15,7 @@ from ._common import (
     require_exact_signature,
 )
 
-TARGET_MODULE = DEEPSEEK_V4_MODEL_MODULE
+TARGET_MODULE = "vllm.models.deepseek_v4.amd.model"
 PATCH_ID = "worker.core_fix.deepseek_v4_amd.dspark_target_interface"
 TARGET_SYMBOL = f"{TARGET_MODULE}.DeepseekV4ForCausalLM"
 _MARKER = "_vllm_hcu_dspark_target_interface_applied"
