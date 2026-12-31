@@ -2,6 +2,7 @@
 """V2 Decode calibration. Snapshot Core's target counters outside graph replay."""
 from __future__ import annotations
 
+import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
@@ -13,32 +14,44 @@ import torch
 from .static_eplb_record import _MarkerAction, _atomic_write, _marker_action
 
 
-def _fresh_prefix(value, group):
+def _reserve_prefix(value, group):
     """Each Decode rank writes blocks, possibly on a different filesystem."""
     from .static_eplb_runtime import StaticEplbError
 
+    lock = None
     error = None
     try:
         path = Path(value).expanduser().absolute()
-        pattern = re.compile(re.escape(path.name) + r'\.step[0-9]+\.ep[0-9]+\.npz')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Reserve before scanning: a prior writer may finish just before
+        # we acquire its slot. Never unlink a competing rank's lock.
+        candidate = path.with_name(f'.{path.name}.ep{group.rank_in_group}.lock')
         try:
-            existing = next((p for p in path.parent.iterdir() if pattern.fullmatch(p.name)), None)
-        except FileNotFoundError:
-            existing = None  # The first atomic write creates the directory.
+            candidate.touch(exist_ok=False)
+        except FileExistsError as exc:
+            raise StaticEplbError(f'Decode calibration prefix already reserved: {path}') from exc
+        lock = candidate
+        pattern = re.compile(re.escape(path.name) + r'\.step[0-9]+\.ep[0-9]+\.npz')
+        existing = next((p for p in path.parent.iterdir() if pattern.fullmatch(p.name)), None)
         if existing is not None:
             raise StaticEplbError(f'Decode calibration prefix already in use: {existing}')
     except Exception as exc:
         error = exc
 
     # A local failure must stop all peers before any forward can write data.
-    if torch.distributed.is_initialized():
-        failed = torch.tensor([int(error is not None)], dtype=torch.int32, device='cpu')
-        torch.distributed.all_reduce(failed, group=group.cpu_group)
-        if failed.item() and error is None:
-            raise StaticEplbError('Decode calibration prefix rejected on another EP rank')
-    if error is not None:
-        raise error
-    return path
+    try:
+        if torch.distributed.is_initialized():
+            failed = torch.tensor([int(error is not None)], dtype=torch.int32, device='cpu')
+            torch.distributed.all_reduce(failed, group=group.cpu_group)
+            if failed.item() and error is None:
+                raise StaticEplbError('Decode calibration prefix rejected on another EP rank')
+        if error is not None:
+            raise error
+    except BaseException:
+        if lock is not None:
+            lock.unlink(missing_ok=True)
+        raise
+    return path, lock
 
 
 def decode_rows(batch):
@@ -107,7 +120,6 @@ class DecodeRecorder:
 
         group = get_ep_group()
         self.rank = group.rank_in_group
-        self.path = _fresh_prefix(options.expert_map_record_path, group)
         self.start = Path(options.record_start_file).expanduser() if options.record_start_file else None
         # Core counts physical IDs. Tag non-identity blocks so offline tools
         # cannot silently mistake them for logical expert histograms.
@@ -121,6 +133,7 @@ class DecodeRecorder:
         self.pending = None
         self._closed = False
         self._aborted = False
+        self.path, self._lock = _reserve_prefix(options.expert_map_record_path, group)
 
     def _save(self, path, ready, host, real_rows, final_step=0):
         ready.synchronize()  # background writer only, never the replay thread
@@ -130,10 +143,16 @@ class DecodeRecorder:
         # The counts and the CPU batch metadata must describe the same step.
         # Ignore idle steps and warmups even if a capture touched the buffer.
         counts[rows == 0] = 0
+        # prepare_inputs precedes the forward. A missing or partial Top-6
+        # histogram invalidates the entire trace, even in an earlier block.
+        expected = rows[:, None].astype(np.int64) * 6
+        if not np.all(counts.sum(axis=-1, dtype=np.int64) == expected):
+            self._aborted = True
+            logging.getLogger(__name__).warning('Incomplete Decode Top-6 counts in %s', path)
         # Only the last atomic block seals this rank's trace. Offline readers
         # must see the same nonzero final step on all ranks before planning.
         np.savez_compressed(data, counts=counts, decode_rows=rows,
-                            final_step=final_step, **self.metadata)
+                            final_step=0 if self._aborted else final_step, **self.metadata)
         _atomic_write(path, data.getvalue())
 
     def begin_step(self, rows):
@@ -180,6 +199,7 @@ class DecodeRecorder:
                 self.pending.result()
         finally:
             self.writer.shutdown(wait=True)
+            self._lock.unlink(missing_ok=True)
 
     def _flush(self):
         block = self.block[:len(self.real_rows)]
@@ -188,8 +208,6 @@ class DecodeRecorder:
         ready = torch.cuda.Event()
         ready.record()
         path = Path(f'{self.path}.step{self.step:09d}.ep{self.rank}.npz')
-        # Preserve the tail for diagnosis after backpressure, without
-        # advertising a failed calibration as complete.
-        final_step = self.step if self._closed and not self._aborted else 0
+        final_step = self.step if self._closed else 0
         self.pending = self.writer.submit(self._save, path, ready, host, self.real_rows, final_step)
         self.real_rows = []

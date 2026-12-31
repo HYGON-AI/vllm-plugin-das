@@ -134,6 +134,7 @@ def test_inverse_installed_once(tmp_path, monkeypatch, verify):
         dest = tmp_path / 'step.npz'
         host = session.block[:2].fill_(1)
         session._save(dest, NS(synchronize=lambda: None), host, [0, 64])
+        session.close()
         with np.load(dest, allow_pickle=False) as raw:
             assert raw['counts'].shape == (2, 40, 384)
             assert not raw['counts'][0].any()
@@ -180,9 +181,25 @@ def _run_decode_start(rank, directory):
                 start.touch()
             rec.begin_step(rows)
             assert rec.start is None and rec.rows.item() == rows
+            rec.load[:, :6] = rows
             with patch.object(dist, 'broadcast', side_effect=AssertionError('already armed')):
                 rec.begin_step(3)
             assert rec.real_rows == [rows, 3] and rec.step == 2
+
+            # Only rank 1 collides before any block exists. Rank 0 must
+            # roll back its own reservation so that a retry can proceed.
+            opts.expert_map_record_path = directory / ('trace' if rank else 'retry')
+            with pytest.raises(runtime.StaticEplbError, match='prefix'):
+                DecodeRecorder(opts, torch.zeros_like(rec.load), state)
+            opts.expert_map_record_path = directory / 'retry'
+            DecodeRecorder(opts, torch.zeros_like(rec.load), state).close()
+
+            rec.load[:, :6] = 3
+            event = NS(record=lambda: None, synchronize=lambda: None)
+            with patch.object(torch.cuda, 'Event', return_value=event), patch.object(
+                torch, 'empty_like', return_value=rec.block[:2].clone()
+            ):
+                rec.close()
 
             # Only the remote filesystem contains a partial previous run.
             opts.expert_map_record_path = directory / f'local-{rank}'
@@ -318,9 +335,11 @@ def test_decode_shutdown_propagates_writer_failure(cpu_recorder, monkeypatch, st
     with torch.inference_mode():
         for _ in range(steps):
             cpu_recorder.begin_step(1)
+            cpu_recorder.load.fill_(1)
     with pytest.raises(OSError, match='cannot write trace'):
         runner.shutdown()
     assert released == [True]
+    assert not cpu_recorder._lock.exists()
     with pytest.raises(RuntimeError, match='shutdown'):
         cpu_recorder.writer.submit(lambda: None)
 
@@ -349,13 +368,14 @@ def test_step_before_replay(cpu_recorder, tmp_path):
     rec.begin_step(6)
     rec.start.touch()
     rec.begin_step(6)
-    rec.load[:, 5] = 3
+    rec.load[:, 5] = 36
     rec.begin_step(0)
     assert rec.rows.item() == 0 and not rec.load.any()
-    assert torch.all(rec.block[0, :, 5] == 3)
+    assert torch.all(rec.block[0, :, 5] == 36)
     assert rec.real_rows == [6, 0]
     rec.begin_step(12)
     assert rec.real_rows == [12]
+    rec.load.fill_(12)
     rec.close()
     with np.load(tmp_path / 'trace.step000000002.ep1.npz') as data:
         np.testing.assert_array_equal(data['decode_rows'], [6, 0])
@@ -363,6 +383,45 @@ def test_step_before_replay(cpu_recorder, tmp_path):
     with np.load(tmp_path / 'trace.step000000003.ep1.npz') as data:
         np.testing.assert_array_equal(data['decode_rows'], [12])
         assert data['final_step'].item() == 3
+
+
+@pytest.mark.parametrize('layers', [0, 1])
+@pytest.mark.parametrize('valid_tail', [False, True])
+@torch.inference_mode()
+def test_decode_incomplete_forward_never_seals_trace(cpu_recorder, tmp_path, layers, valid_tail):
+    rec = cpu_recorder
+    rec.block = rec.block[:2]
+    rec.begin_step(6)
+    rec.load.fill_(6)
+    rec.begin_step(6)
+    rec.load[:layers].fill_(6)  # Failure before forward or after just the first layer.
+    if valid_tail:
+        rec.begin_step(12)
+        rec.load.fill_(12)
+    rec.close()
+    with np.load(tmp_path / 'trace.step000000002.ep1.npz') as data:
+        np.testing.assert_array_equal(data['decode_rows'], [6, 6])
+        np.testing.assert_array_equal(data['counts'].sum(-1), [[36, 36], [36 * layers, 0]])
+        assert data['final_step'].item() == 0
+    if valid_tail:
+        with np.load(tmp_path / 'trace.step000000003.ep1.npz') as data:
+            assert data['final_step'].item() == 0
+
+
+@torch.inference_mode()
+def test_decode_exclusive_before_first_block(cpu_recorder, tmp_path):
+    rec = cpu_recorder
+    opts = runtime.read_options(decode_config(expert_map_record_path=str(rec.path)))
+    state = NS(num_unpadded_tokens_tensors=[rec.rows])
+    for _ in range(2):  # A rejected writer must not release the owner's reservation.
+        with pytest.raises(runtime.StaticEplbError, match='prefix'):
+            DecodeRecorder(opts, torch.zeros_like(rec.load), state)
+    rec.close()  # No blocks, so the prefix can now be used.
+    retry = DecodeRecorder(opts, torch.zeros_like(rec.load), state)
+    retry.begin_step(1)
+    retry.load.fill_(1)
+    retry.close()
+    _assert_recorded_steps(tmp_path, 1, 200)
 
 
 @torch.inference_mode()
