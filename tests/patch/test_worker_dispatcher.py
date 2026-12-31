@@ -395,13 +395,14 @@ def test_custom_ops_zero_does_not_import_fused_ple_ops():
 
 
 def test_official_ple_fallback_remains_importable():
+    canonical = "vllm.models.qwen4_exp.amd.ple_layer"
     result = _run_fresh(
         "import importlib,json,os,sys; "
         "os.environ['VLLM_HCU_USE_CUSTOM_OPS']='0'; "
         "from vllm_hcu.patch.platform import apply_platform_patches; "
         "from vllm_hcu.patch.worker import prepare_worker_patches; "
         "apply_platform_patches(); prepare_worker_patches(); "
-        "module=importlib.import_module('vllm.models.qwen4_exp.amd.ple_layer'); "
+        f"module=importlib.import_module({canonical!r}); "
         "model=importlib.import_module('vllm.models.qwen4_exp.amd.model'); "
         "print(json.dumps({'name':module.__name__,"
         "'official':not hasattr(module,'_vllm_hcu_qwen4_exp_ple_conv_applied'),"
@@ -412,7 +413,7 @@ def test_official_ple_fallback_remains_importable():
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads(result.stdout.strip().splitlines()[-1]) == {
-        "name": "vllm.models.qwen4_exp.amd.ple_layer",
+        "name": canonical,
         "official": True,
         "model_fused": False,
         "ops_loaded": False,
