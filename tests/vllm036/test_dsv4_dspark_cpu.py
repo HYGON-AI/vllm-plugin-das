@@ -79,6 +79,49 @@ def dspark_config():
     )
 
 
+def v41_channel_config():
+    from hcu_vllm_das.quantization.dsv41_channel_fp8 import HcuDSV41ChannelFP8Config
+
+    cfg = dspark_config()
+    cfg.quant_config = object.__new__(HcuDSV41ChannelFP8Config)
+    cfg.model_config.hf_config.model_type = "deepseek_v41"
+    cfg.speculative_config.draft_model_config.hf_config.model_type = "deepseek_v41_text"
+    cfg.parallel_config.all2all_backend = "allgather_reducescatter"
+    return cfg
+
+
+@pytest.mark.parametrize("target,override", [
+    ("auto", None), ("deep_gemm", None), ("deep_gemm", "auto"), ("auto", "deep_gemm"),
+])
+def test_channel_draft_honors_core_backend_inheritance(target, override):
+    cfg = v41_channel_config()
+    cfg.kernel_config.moe_backend = target
+    cfg.speculative_config.moe_backend = override
+    draft = dspark_agrs.draft_config(cfg)
+    assert dspark_agrs.is_owned_draft(draft)
+    assert draft.parallel_config is not cfg.parallel_config
+    assert draft.kernel_config.moe_backend == cfg.kernel_config.moe_backend == target
+    assert cfg.speculative_config.moe_backend == override
+
+
+@pytest.mark.parametrize("target,override", [("aiter", None), ("deep_gemm", "aiter")])
+def test_channel_draft_cannot_discard_an_explicit_foreign_backend(target, override):
+    from hcu_vllm_das.moe.channel_fp8_runtime import ChannelFP8RuntimeError
+
+    cfg = v41_channel_config()
+    cfg.kernel_config.moe_backend = target
+    cfg.speculative_config.moe_backend = override
+    with pytest.raises(ChannelFP8RuntimeError, match="deep_gemm"):
+        dspark_agrs.draft_config(cfg)
+
+
+def test_v4_auto_target_still_requires_explicit_expert_backend():
+    cfg = dspark_config()
+    cfg.kernel_config.moe_backend = "auto"
+    with pytest.raises(ValueError, match="DeepGEMM"):
+        dspark_agrs.draft_config(cfg)
+
+
 def test_v4_draft_owns_private_transport_without_mutating_target():
     config = dspark_config()
     original_parallel = config.parallel_config
