@@ -8,6 +8,7 @@ Allocation uses static metadata; cumulative lengths stay on the device.
 """
 
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 import torch
@@ -27,35 +28,40 @@ def _padded_max_k(max_k: int) -> int:
     return ((max_k + _VARLEN_KV_TILE - 1) // _VARLEN_KV_TILE) * _VARLEN_KV_TILE
 
 
-def _prefill_chunk(vendor: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
+def _gather_pair(key, value, table, cumulative, capacity, dtype):
     from vllm._custom_ops import cp_gather_cache
 
+    batch = cumulative.numel() - 1
+    shape = (capacity, key.shape[2], key.shape[3])
+    # Initialize unused capacity so conversion never consumes indeterminate
+    # FP8 encodings. Attention still consumes only the device-side lengths.
+    gathered_k = torch.zeros(shape, dtype=key.dtype, device=key.device)
+    gathered_v = torch.zeros_like(gathered_k)
+    for head in range(key.shape[2]):
+        cp_gather_cache(key[:, :, head, :], gathered_k[:, head, :],
+                        table, cumulative, batch)
+        cp_gather_cache(value[:, :, head, :], gathered_v[:, head, :],
+                        table, cumulative, batch)
+    return gathered_k.to(dtype), gathered_v.to(dtype)
+
+
+def _prefill_chunk(vendor: Callable[..., Any], kwargs: dict[str, Any], *, gather=_gather_pair) -> Any:
     query, key, value = (kwargs[name] for name in ("q", "k", "v"))
     if kwargs["layout"] == "bhsd":
         key, value = key.transpose(1, 2), value.transpose(1, 2)
     batch = kwargs["cu_seqlens_q"].shape[0] - 1
     max_k = kwargs["max_seqlen_k"]
     capacity = (batch - 1) * max_k + _padded_max_k(max_k)
-    shape = (capacity, key.shape[2], key.shape[3])
-    # Initialize unused capacity so conversion never consumes indeterminate
-    # FP8 encodings. Attention still consumes only the device-side lengths.
-    gathered_k = torch.zeros(shape, dtype=key.dtype, device=key.device)
-    gathered_v = torch.zeros_like(gathered_k)
     cumulative = torch.zeros_like(kwargs["cu_seqlens_q"])
     torch.cumsum(kwargs["seqused_k"], dim=0, out=cumulative[1:])
-    table = kwargs["block_table"].contiguous()
-    for head in range(key.shape[2]):
-        cp_gather_cache(key[:, :, head, :], gathered_k[:, head, :],
-                        table, cumulative, batch)
-        cp_gather_cache(value[:, :, head, :], gathered_v[:, head, :],
-                        table, cumulative, batch)
+    gathered_k, gathered_v = gather(
+        key, value, kwargs["block_table"].contiguous(), cumulative, capacity, query.dtype)
     output = kwargs["out"]
     native_output = (output if output.is_contiguous() else torch.empty_like(
         output, memory_format=torch.contiguous_format))
     arguments = dict(kwargs, q=query.contiguous(), out=native_output,
                      cu_seqlens_q=kwargs["cu_seqlens_q"].contiguous(),
-                     k=gathered_k.to(query.dtype),
-                     v=gathered_v.to(query.dtype), cu_seqlens_k=cumulative)
+                     k=gathered_k, v=gathered_v, cu_seqlens_k=cumulative)
     for name in ("block_table", "seqused_k", "layout"):
         arguments.pop(name, None)
     wants_lse = arguments.pop("return_softmax_lse", False)
@@ -70,7 +76,7 @@ def _prefill_chunk(vendor: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
     return output
 
 
-def _prefill(vendor: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
+def _prefill(vendor: Callable[..., Any], kwargs: dict[str, Any], *, gather=None) -> Any:
     """Microbatch sequences when their static gather bound is too large.
 
     KV scratch is bounded by max(64 MiB, one maximum-length context), plus
@@ -88,8 +94,9 @@ def _prefill(vendor: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
     per_sequence = (_padded_max_k(kwargs["max_seqlen_k"]) * kv_heads * key.shape[-1]
                     * (2 * key.element_size() + 2 * query.element_size()))
     chunk_size = max(1, _PREFILL_SCRATCH_TARGET_BYTES // max(1, per_sequence))
+    chunk = _prefill_chunk if gather is None else partial(_prefill_chunk, gather=gather)
     if batch <= chunk_size:
-        return _prefill_chunk(vendor, kwargs)
+        return chunk(vendor, kwargs)
 
     output = kwargs["out"]
     positions = torch.arange(query.shape[0], device=query.device)
@@ -109,7 +116,7 @@ def _prefill(vendor: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
         slopes = kwargs.get("alibi_slopes")
         if slopes is not None and slopes.ndim == 2:
             arguments["alibi_slopes"] = slopes[begin:end]
-        result = _prefill_chunk(vendor, arguments)
+        result = chunk(vendor, arguments)
         produced = result[0] if isinstance(result, tuple) else result
         belongs = (positions >= cuq[begin]) & (positions < cuq[end])
         relative = (positions - cuq[begin]).clamp(0, capacity - 1)
