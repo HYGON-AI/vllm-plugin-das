@@ -91,6 +91,49 @@ def test_explicit_ct_uses_local_width_and_actual_plan(case, monkeypatch):
         method.validate_weight_update(case.layer, operation="kernel_reload")
 
 
+@pytest.mark.parametrize("hy4", [False, True], ids=["ct", "hy4"])
+@pytest.mark.parametrize("limit", [None, 6.5, 10.0])
+def test_pp_uses_shared_channel_method_and_preserves_clamp(case, hy4, limit):
+    from hcu_vllm_das.quantization.hy4_channel_fp8 import HcuHY4ChannelFP8Config
+
+    quant = HcuHY4ChannelFP8Config.from_config(case.checkpoint) if hy4 else case.quant
+    case.config.parallel_config.pipeline_parallel_size = 2
+    case.layer.swiglu_limit = case.moe.swiglu_limit = limit
+    method = quant.get_quant_method(case.layer, PREFIX)
+    assert type(method) is fp8.CTChannelFp8Method
+    assert method.problem.gemm1_limit == limit
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_subclass_can_own_layers_and_delegate_ordinary_experts(case, monkeypatch, mixed):
+    owned = object()
+
+    class Custom(CT):
+        def get_quant_method(self, layer, prefix):
+            if prefix == "owned":
+                return owned
+            return super().get_quant_method(layer, prefix)
+
+    if mixed:
+        case.checkpoint["format"] = "mixed-precision"
+        case.checkpoint["config_groups"]["group"]["format"] = "float-quantized"
+    quant = Custom.from_config(case.checkpoint)
+    assert quant.get_quant_method(case.layer, "owned") is owned
+    assert type(quant.get_quant_method(case.layer, PREFIX)) is fp8.CTChannelFp8Method
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert quant.get_quant_method(case.layer, PREFIX) == "Core"
+
+
+@pytest.mark.parametrize("layer_limit,moe_limit", [
+    (None, 7.0), (7.0, 8.0), (0.0, 0.0), (-1.0, -1.0),
+    (float("inf"), float("inf")), (float("nan"), float("nan")), (True, True),
+])
+def test_invalid_or_inconsistent_clamp_preserves_core(case, layer_limit, moe_limit):
+    case.layer.swiglu_limit = layer_limit
+    case.moe.swiglu_limit = moe_limit
+    assert case.quant.get_quant_method(case.layer, PREFIX) == "Core"
+
+
 @pytest.mark.parametrize("change", [
     "auto", "deep_gemm", "triton", "master", "disabled", "native", "gfx936", "gfx928",
     "ep", "dp", "pcp", "offload", "ipc", "clamp", "tensor", "block", "int8", "ignore", "specialized",
@@ -122,7 +165,8 @@ def test_ineligible_preserves_original_ct(case, monkeypatch, change):
         case.quant.ignore = [f"{PREFIX}.{i}.{proj}_proj" for i in range(4) for proj in ("gate", "up", "down")]
     elif change == "specialized":
         class Specialized(CT):
-            pass
+            def get_scheme_dict(self, layer, prefix):
+                return None  # This subclass leaves all expert projections unquantized.
         case.quant = Specialized.from_config(case.checkpoint)
     assert case.quant.get_quant_method(case.layer, PREFIX) == "Core"
 
@@ -131,6 +175,29 @@ def test_other_expert_ignore_is_checked_before_binding(case):
     case.quant.ignore = [f"{PREFIX}.3.down_proj"]
     with pytest.raises(ValueError, match="uniform"):
         case.quant.get_quant_method(case.layer, PREFIX)
+
+
+@pytest.mark.parametrize("gate,up,down,fused", [
+    ("gate_proj", "up_proj", "down_proj", "gate_up_proj"),
+    ("w1", "w3", "w2", "w13"),
+])
+def test_stacked_experts_do_not_override_numbered_rules(case, gate, up, down, fused):
+    case.layer.ckpt_gate_proj_name, case.layer.ckpt_up_proj_name = gate, up
+    case.layer.ckpt_down_proj_name = down
+    group = case.checkpoint["config_groups"]["group"]
+    group["targets"] = [f"{PREFIX}.{name}" for name in (fused, down)]
+    quant = CT.from_config(case.checkpoint)
+    assert type(quant.get_quant_method(case.layer, PREFIX)) is fp8.CTChannelFp8Method
+    quant.ignore = [f"{PREFIX}.0.{up}"]
+    assert quant.get_quant_method(case.layer, PREFIX) == "Core"
+    quant.ignore = [f"{PREFIX}.3.{down}"]
+    with pytest.raises(ValueError, match="uniform"):
+        quant.get_quant_method(case.layer, PREFIX)
+    # An ignored numbered expert must skip even an incomplete stacked rule.
+    group["targets"] = [f"{PREFIX}.{fused}"]
+    quant = CT.from_config(case.checkpoint)
+    quant.ignore = [f"{PREFIX}.0.{up}"]
+    assert quant.get_quant_method(case.layer, PREFIX) == "Core"
 
 
 def test_foreign_ct_selector_is_preserved(monkeypatch):
@@ -160,6 +227,23 @@ def test_interior_capture_plan_checked_before_pack(case, monkeypatch, missing):
     with pytest.raises(NotImplementedError if missing else ValueError, match="no plan|layout at M=16"):
         method.process_weights_after_loading(layer)
     assert method.prepared is None
+
+
+def test_core_clamp_mismatch_is_retryable_before_weight_packing(case, monkeypatch):
+    case.layer.swiglu_limit = case.moe.swiglu_limit = 10.0
+    method = case.quant.get_quant_method(case.layer, PREFIX)
+    monkeypatch.setattr(policy, "check_health", lambda: None)
+    monkeypatch.setattr(fp8, "_plan", lambda *args: NS(layout_key="raw"))
+    monkeypatch.setattr(method, "get_fused_moe_quant_config", lambda layer: NS())
+    kernel = NS(fused_experts=NS(activation_config=NS(clamp_limit=None)))
+    monkeypatch.setattr(fp8, "make_fp8_moe_kernel", lambda *a, **kw: kernel)
+    monkeypatch.setattr(fp8.aiter_fp8, "prepare_weights", lambda *args: pytest.fail("packed too early"))
+    layer = NS(w13_weight=NS(device=NS(index=1)), w2_weight=None, w13_weight_scale=None,
+               w2_weight_scale=None, expert_map=None, _expert_routing_tables=lambda: None)
+    for _ in range(2):
+        with pytest.raises(ValueError, match="activation limit"):
+            method.process_weights_after_loading(layer)
+        assert method.prepared is None and getattr(method, "moe_kernel", None) is None
 
 
 def _enable_ep(case, rank=1, size=2):

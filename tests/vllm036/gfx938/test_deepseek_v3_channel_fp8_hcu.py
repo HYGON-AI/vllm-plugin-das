@@ -221,6 +221,49 @@ def test_native_asm_matches_independent_fp32_reference(weights, tokens):
     assert_numerics(output, reference(hidden, routing, indices, raw))
 
 
+@torch.no_grad()
+def test_channel_fp8_clamp_graph(idle_gfx938):
+    """Saturate both projections. Random inputs rarely reach the clamp."""
+    experts, width, intermediate, topk = 256, 6144, 256, 8
+    limit = 10.0
+    dtype = torch.bfloat16
+    problem = api.Problem(1, experts, 2 * intermediate, width, width, topk, dtype,
+                          gemm1_limit=limit, architecture="gfx938")
+    # Pick two coordinates from each token, then broadcast the first product.
+    w1 = torch.zeros(experts, 2 * intermediate, width, device="cuda", dtype=dtype)
+    w1[:, :intermediate, 0] = 1
+    w1[:, intermediate:, 1] = 1
+    w2 = torch.zeros(experts, width, intermediate, device="cuda", dtype=dtype)
+    w2[:, :, 0] = 1
+    prepared = api.prepare_weights(
+        w1.to(torch.float8_e4m3fn), w2.to(torch.float8_e4m3fn),
+        torch.ones(experts, 2 * intermediate, 1, device="cuda"),
+        torch.ones(experts, width, 1, device="cuda"), api.shared_config(problem),
+    )
+    del w1, w2
+    for m in (1, 17, 64):
+        selected = api.shared_config(replace(problem, tokens=m))
+        hidden = torch.zeros(m, width, device="cuda", dtype=dtype)
+        hidden[:, :2] = 16
+        routing = torch.full((m, topk), 1 / topk, device="cuda")
+        ids = torch.arange(topk, dtype=torch.int32, device="cuda").expand(m, topk).contiguous()
+        for _ in range(3):
+            api.run(hidden, routing, ids, prepared, selected)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = api.run(hidden, routing, ids, prepared, selected)
+        for gate, up in ((16, 16), (16, -16), (-16, 16), (8, 16), (16, 8)):
+            hidden[:, 0], hidden[:, 1] = gate, up
+            ids.add_(2)
+            eager = api.run(hidden, routing, ids, prepared, selected)
+            graph.replay()
+            torch.testing.assert_close(output, eager, rtol=0, atol=0)
+            expected = functional.silu(hidden[:, :1].float().clamp(max=limit))
+            expected *= hidden[:, 1:2].float().clamp(-limit, limit)
+            torch.testing.assert_close(output.float(), expected.expand_as(output),
+                                       rtol=0.02, atol=0.0005)
+
+
 @pytest.mark.parametrize("tokens", (4, 64, 256))
 def test_native_asm_graph_replays_changed_input_and_routing(weights, tokens):
     raw, prepared, problem = weights

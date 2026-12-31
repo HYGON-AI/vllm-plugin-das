@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Explicit HCU AITER for ordinary, resident CT channel-FP8 routed experts."""
 from dataclasses import replace
+from math import isfinite
 
 import torch
 from hcu_adapter.bridges.vllm_capabilities import use_local_aiter_moe
@@ -17,6 +18,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w8a8_fp8 import (
     CompressedTensorsW8A8Fp8MoEMethod,
 )
+from vllm.model_executor.layers.quantization.compressed_tensors.utils import should_ignore_layer
 from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8StaticChannelSym
 
 from ..adapter_api import adapter_module
@@ -72,9 +74,48 @@ def _validate_expert_map(moe, expert_map, device, *, check_values=True):
             raise ValueError("AITER channel FP8 EP requires the canonical linear expert map")
 
 
+def _channel_scheme(config, layer, prefix):
+    """Use Core's projection precedence, checking all experts before packing."""
+    config._add_fused_moe_to_target_scheme_map()
+    names = (layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name)
+    projections = tuple(name for name in names if name is not None)
+    if not projections:
+        return None
+    first = [config.get_scheme_dict(layer, f"{prefix}.0.{name}") for name in projections]
+    stacked = all(s is None for s in first)
+    if stacked:
+        # Explicit numbered ignores take precedence over stacked aliases.
+        if any(should_ignore_layer(f"{prefix}.0.{proj}", config.ignore, config.packed_modules_mapping)
+               for proj in projections):
+            return None
+        gate_up = {("gate_proj", "up_proj"): "gate_up_proj", ("w1", "w3"): "w13"}.get(names[:2])
+        fused = (gate_up, names[2]) if gate_up and names[2] is not None else projections
+        first = [config.get_scheme_dict(layer, f"{prefix}.{name}") for name in fused]
+    scheme = first[0]
+    if not is_channel_fp8(scheme):
+        return None
+    if any(s != scheme for s in first):
+        raise ValueError("AITER channel FP8 requires uniform expert projections")
+    for index in range(1, layer.moe_config.num_logical_experts):
+        for proj in projections:
+            name = f"{prefix}.{index}.{proj}"
+            current = config.get_scheme_dict(layer, name)
+            if (stacked and current is None
+                    and not should_ignore_layer(name, config.ignore, config.packed_modules_mapping)):
+                continue
+            if current != scheme:
+                raise ValueError("AITER channel FP8 requires uniform, non-ignored expert projections")
+    return scheme
+
+
 def channel_method(config, layer, prefix):
     moe = layer.moe_config
     p = moe.moe_parallel_config
+    limits = (getattr(layer, "swiglu_limit", None), getattr(moe, "swiglu_limit", None))
+    if any(value is not None for value in limits):
+        if (not all(type(v) in (int, float) and isfinite(v) and v > 0 for v in limits)
+                or limits[0] != limits[1]):
+            return None
     if (moe.moe_backend != "aiter" or not _parallel_supported(p)
             or config.online_quantization_config is not None or config.transform_config is not None
             or config.kv_cache_scheme is not None or moe.in_dtype != torch.bfloat16
@@ -88,26 +129,22 @@ def channel_method(config, layer, prefix):
             or moe.intermediate_size_per_partition != moe.intermediate_size_per_partition_unpadded
             or moe.require_partial_expert_execution or moe.is_fused_shared_expert_requested
             or any(getattr(obj, name, None) is not None for obj in (layer, moe)
-                   for name in ("swiglu_alpha", "swiglu_beta", "swiglu_limit"))
+                   for name in ("swiglu_alpha", "swiglu_beta"))
             or adapter_module("kill_switch").op_disabled("vllm_aiter_fp8_moe")
             or not _supported_device() or AiterFp8ChannelExperts._supports_current_device()
             or Fp8MoEKernelOracle.maybe_skip_for_requantization_source() is not None):
         return None
     context = get_current_vllm_config_or_none()
-    if (context is None or context.parallel_config.pipeline_parallel_size != 1
-            or context.load_config.load_format not in ("auto", "safetensors")):
+    # Pipeline stages own disjoint layers. Expert ownership is local to the
+    # stage and is checked against the TP/EP layout above.
+    if context is None or context.load_config.load_format not in ("auto", "safetensors"):
         return None
     offload = context.offload_config
     if offload and (offload.uva.cpu_offload_gb or offload.prefetch.offload_group_size):
         return None
-    config._add_fused_moe_to_target_scheme_map()
-    projections = (layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name)
-    scheme = config.get_scheme_dict(layer, f"{prefix}.0.{projections[0]}")
-    if not is_channel_fp8(scheme):
+    scheme = _channel_scheme(config, layer, prefix)
+    if scheme is None:
         return None
-    if any(config.get_scheme_dict(layer, f"{prefix}.{index}.{proj}") != scheme
-           for index in range(moe.num_logical_experts) for proj in projections):
-        raise ValueError("AITER channel FP8 requires uniform, non-ignored expert projections")
     return CTChannelFp8Method(scheme, moe, context.compilation_config.cudagraph_capture_sizes)
 
 
@@ -162,7 +199,8 @@ class CTChannelFp8Method(CompressedTensorsW8A8Fp8MoEMethod):
         self.experts_cls = CTChannelFp8Experts
         self.problem = aiter_fp8.Problem(
             1, moe.num_local_experts, 2 * moe.intermediate_size_per_partition,
-            moe.hidden_dim, moe.hidden_dim, moe.experts_per_token, moe.in_dtype, architecture=_FP8_WEIGHT_ARCH,
+            moe.hidden_dim, moe.hidden_dim, moe.experts_per_token, moe.in_dtype,
+            gemm1_limit=getattr(moe, "swiglu_limit", None), architecture=_FP8_WEIGHT_ARCH,
         )
         self._sizes = tuple(sizes or ())
         self.prepared = None
@@ -184,14 +222,18 @@ class CTChannelFp8Method(CompressedTensorsW8A8Fp8MoEMethod):
             if (1 < tokens <= self.moe.max_num_tokens
                     and _plan(self.problem, tokens).layout_key != selected.layout_key):
                 raise ValueError(f"Incompatible AITER channel FP8 layout at M={tokens}")
-        self.prepared = aiter_fp8.prepare_weights(*weights, selected).copy_into(weights)
-        self.moe_quant_config = self.get_fused_moe_quant_config(layer)
-        self.moe_kernel = make_fp8_moe_kernel(
-            self.moe_quant_config, self.moe, self.experts_cls, self.fp8_backend,
+        quant = self.get_fused_moe_quant_config(layer)
+        kernel = make_fp8_moe_kernel(
+            quant, self.moe, self.experts_cls, self.fp8_backend,
             routing_tables=layer._expert_routing_tables(),
         )
-        experts = self.moe_kernel.fused_experts
-        experts.problem, experts.prepared = self.problem, self.prepared
+        experts = kernel.fused_experts
+        if experts.activation_config.clamp_limit != self.problem.gemm1_limit:
+            raise ValueError("AITER channel FP8 activation limit differs from Core")
+        # Commit the in-place layout only after validating Core's activation.
+        prepared = aiter_fp8.prepare_weights(*weights, selected).copy_into(weights)
+        experts.problem, experts.prepared = self.problem, prepared
+        self.moe_quant_config, self.moe_kernel, self.prepared = quant, kernel, prepared
         logger.info_once("HCU CT channel FP8 AITER prepared E=%d H=%d I=%d topk=%d TP=%d EP=%d (%s)",
                          self.problem.experts, self.problem.k, self.problem.n1 // 2,
                          self.problem.topk, self.moe.tp_size, self.moe.ep_size, selected.provenance)
