@@ -302,7 +302,16 @@ positive config lookup alone cannot confirm the installed MOE_C binary
 accepts a GEMM mode. Only retry its explicit synchronous GEMM1 prefill
 mode rejection outside capture, on smaller token slices with the same
 weights, routing and scales. Propagate all other errors. Verify against
-independent CT output. With eight idle cards, also run
+independent CT output. On eight idle, identical AITER-capable devices, use
+`python -I tools/run_v036_ci.py --tier ct-w4a8-ep8 --junit ct-w4a8-ep8.xml`.
+Check the eight rank reports, two changed-input graph replays, local CT
+references and the sums after all-reduce. Keep the 3% relative RMS error
+limit for each rank and the sum. For independent synthetic experts, scale
+only the local reference RMS floor by the positive ratio of local to global
+router weight L2 norms. Keep the full-output floor at 0.001.
+This test uses the ordinary AITER
+expert implementation. Qualify MegaMoE and long prefill separately.
+For per-rank diagnostics with the installed packages, run
 `HCU_VLLM036_AITER_INT8_LIVE=1 torchrun --standalone --nproc-per-node=8 tests/vllm036/test_aiter_ct_w4a8_tp_hcu.py ep8-dist`.
 For Ling W4A8 use `-tp 8 --enable-expert-parallel --moe-backend aiter`.
 For uniform TP+EP, query local expert count and full intermediate width,

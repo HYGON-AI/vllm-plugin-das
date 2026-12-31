@@ -6,15 +6,27 @@ import json
 import os
 import subprocess
 import sys
+from datetime import timedelta
+from typing import NamedTuple
 
 import pytest
 
 pytestmark = pytest.mark.hcu
-E, H, I, TOPK, TP, RANK = 256, 6144, 256, 8, 8, 1
-EP = False
-PREFILL = False
-DISTRIBUTED = False
 TAG = "HCU_CT_TP_W4A8="
+
+
+class _Case(NamedTuple):
+    experts: int = 256
+    hidden: int = 6144
+    intermediate: int = 256
+    topk: int = 8
+    tp: int = 8
+    rank: int = 1
+    ep: bool = False
+    prefill: bool = False
+
+
+EP8 = _Case(512, 4096, 1280, ep=True)
 
 
 @pytest.mark.parametrize("tp", [2, 4, 8, "ep8", "ep8-prefill"])
@@ -31,7 +43,7 @@ def test_stacked_w4a8_rank1_aiter_and_changed_graph(tp):
     assert rows[0]["prefill"] == ([1025, 16384] if tp == "ep8-prefill" else [])
 
 
-def _layer():
+def _layer(case):
     import torch
     from hcu_vllm_das.quantization.channel_w4a8 import ChannelW4A8Config
     from vllm.model_executor.layers.fused_moe.config import (
@@ -41,6 +53,7 @@ def _layer():
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
     from vllm.model_executor.layers.quantization import get_quantization_config
 
+    E, H, I, TOPK, TP, RANK, EP, PREFILL = case
     prefix = "model.layers.0.mlp.experts" if TP == 8 else "language_model.layers.1.moe.experts"
     packed = dict(
         targets=[f"{prefix}.{proj}" for proj in (
@@ -82,12 +95,13 @@ def _layer():
     return layer
 
 
-def _load(layer):
+def _load(layer, case):
     import torch
 
     # Uniform random INT32 words are eight offset-binary INT4 codes each.
-    # Keep an independent rank-1 oracle, materializing just one full projection
+    # Keep an independent rank-local oracle, materializing just one full projection
     # at a time. XOR a different nibble into every other rank's codes.
+    E, H, I, _, TP, RANK, EP, _ = case
     local = E // TP if EP else E
 
     def words(rows, cols):
@@ -132,15 +146,21 @@ def _load(layer):
     return gate.view(torch.uint8), down.view(torch.uint8), s13.float(), s2.float()
 
 
-def _component():
+def _error(actual, expected, *, route_fraction=1.0):
+    delta = (actual - expected).square().mean().sqrt().item()
+    rms = expected.square().mean().sqrt().item()
+    assert 0 < route_fraction <= 1
+    assert rms >= .001 * route_fraction and delta <= .03 * rms, (delta, rms, route_fraction)
+    return dict(rms=rms, nrmse=delta / rms)
+
+
+def _component(case, *, distributed=False):
     import torch
     torch.set_num_threads(1)
     import torch.distributed as dist
-    device = RANK if DISTRIBUTED else 0
+    E, H, _, TOPK, TP, RANK, EP, PREFILL = case
+    device = RANK if distributed else 0
     torch.cuda.set_device(device)
-    if DISTRIBUTED:
-        dist.init_process_group("nccl")
-        assert dist.get_world_size() == TP and dist.get_rank() == RANK
     props = torch.cuda.get_device_properties(device)
     arch = props.gcnArchName.split(":")[0]
     from hcu_adapter.bridges.vllm_capabilities import AITER_MOE_ARCHES
@@ -193,8 +213,8 @@ def _component():
         def change(offset):
             x.normal_(0, .1)
             weights.copy_(torch.softmax(torch.randn_like(weights), -1))
-            if DISTRIBUTED:
-                # Each rank owns one route per token, in a different slot.
+            if distributed:
+                # Shift both the owner and the local slot across the batch.
                 rows = torch.arange(ids.numel(), device="cuda").view_as(ids)
                 ids.copy_((rows * (E // TP + 1) + offset) % E)
                 for tensor in (x, weights, ids):
@@ -212,9 +232,9 @@ def _component():
         change(0)
         sys.setprofile(observe)
         try:
-            layer = _layer()
-            torch.manual_seed(822 + RANK if DISTRIBUTED else 822)
-            raw = _load(layer)
+            layer = _layer(case)
+            torch.manual_seed(822 + RANK if distributed else 822)
+            raw = _load(layer, case)
             layer.quant_method.process_weights_after_loading(layer)
             forward()
         finally:
@@ -250,17 +270,23 @@ def _component():
             torch.testing.assert_close(output, eager, atol=0, rtol=0)
             assert output.shape == expected.shape and output.dtype == expected.dtype
             assert torch.isfinite(output).all() and torch.isfinite(expected).all()
-            actual = output.float()
-            if DISTRIBUTED:
+            actual, expected = output.float(), expected.float()
+            if distributed:
+                # The synthetic experts have independent, centered weights.
+                # Their output variances add with squared router coefficients.
+                # Scale only the signal floor by this shard's share of the L2
+                # norm, independent of the measured output or reference error.
+                owned = weights.masked_fill(local_ids < 0, 0)
+                fraction = (owned.norm() / weights.norm()).item()
+                local = _error(actual, expected, route_fraction=fraction)
                 # This harness owns the reduction only because forward_modular
                 # is a local expert call. A serving engine uses Core's reducer.
-                expected = expected.float()
                 dist.all_reduce(actual)
                 dist.all_reduce(expected)
-            delta = (actual - expected.float()).square().mean().sqrt().item()
-            rms = expected.float().square().mean().sqrt().item()
-            assert rms >= .001 and delta <= .03 * rms, (delta, rms)
-            replays.append(dict(rms=rms, nrmse=delta / rms))
+            metrics = _error(actual, expected)
+            if distributed:
+                metrics["local"] = dict(**local, route_fraction=fraction)
+            replays.append(metrics)
         prefill = []
         if PREFILL:
             # Same rank and independently decoded CT weights as the graph oracle.
@@ -272,26 +298,39 @@ def _component():
                 error = (actual.float() - target).norm() / target.norm()
                 assert error.item() <= .03, (rows, error)
                 prefill.append(rows)
-    if DISTRIBUTED:
+    return dict(arch=arch, ep=EP, distributed=distributed, tp=TP, rank=RANK, solution=solution,
+                calls=counts, replays=replays, prefill=prefill)
+
+
+def _distributed_ep8():
+    import torch
+    import torch.distributed as dist
+
+    rank = int(os.environ["LOCAL_RANK"])
+    assert int(os.environ["LOCAL_WORLD_SIZE"]) == EP8.tp == torch.cuda.device_count()
+    assert int(os.environ["WORLD_SIZE"]) == EP8.tp and int(os.environ["RANK"]) == rank
+    assert 0 <= rank < EP8.tp
+    torch.cuda.set_device(rank)
+    dist.init_process_group("nccl", timeout=timedelta(seconds=180))
+    try:
+        assert dist.get_world_size() == EP8.tp and dist.get_rank() == rank
+        return _component(EP8._replace(rank=rank), distributed=True)
+    finally:
         dist.destroy_process_group()
-    print(TAG + json.dumps(dict(arch=arch, ep=EP, distributed=DISTRIBUTED, tp=TP, rank=RANK, solution=solution,
-                                calls=counts, replays=replays, prefill=prefill)))
 
 
 if __name__ == "__main__":
     if os.environ.get("HCU_VLLM036_AITER_INT8_LIVE") != "1":
         raise SystemExit("Set HCU_VLLM036_AITER_INT8_LIVE=1 on an idle HCU")
-    if sys.argv[1:] == ["ep8-prefill"]:
-        EP, PREFILL, I = True, True, 2048
-    elif sys.argv[1:] in (["ep8"], ["ep8-dist"]):
-        DISTRIBUTED = sys.argv[1] == "ep8-dist"
-        if DISTRIBUTED:
-            RANK = int(os.environ["LOCAL_RANK"])
-        EP, E, H, I, TP, TOPK = True, 512, 4096, 1280, 8, 8
-    elif sys.argv[1:] == ["2"]:
-        H, I, TP = 2048, 512, 2
-    elif sys.argv[1:] == ["4"]:
-        E, H, I, TP, TOPK = 512, 2560, 320, 4, 10
-    elif sys.argv[1:] not in ([], ["8"]):
-        raise SystemExit("expected TP width 2, 4, 8, ep8 or ep8-dist")
-    _component()
+    cases = {
+        "2": _Case(hidden=2048, intermediate=512, tp=2),
+        "4": _Case(512, 2560, 320, 10, 4),
+        "8": _Case(),
+        "ep8": EP8,
+        "ep8-prefill": _Case(intermediate=2048, ep=True, prefill=True),
+    }
+    mode = sys.argv[1] if len(sys.argv) > 1 else "8"
+    if len(sys.argv) > 2 or mode not in (*cases, "ep8-dist"):
+        raise SystemExit("expected TP width 2, 4, 8, ep8, ep8-prefill or ep8-dist")
+    report = _distributed_ep8() if mode == "ep8-dist" else _component(cases[mode])
+    print(TAG + json.dumps(report))

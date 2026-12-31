@@ -44,13 +44,23 @@ gfx938 上使用合成权重，1、4、17 个 token 共用一次打包。每个 
 本地图回放和 eager，再在图外执行真实归约，按未分片的 FP32 量化和反量化结果验收。
 该测试按需运行，整模型服务和 MTP 仍需分别实测。
 
-另在独占的八张同型号 gfx936 或 gfx938 上执行
+普通 CT W4A8 通过本地 AITER 运行。下列按需任务要求八张空闲的同型号 HCU，
+卡型由已安装 Adapter 的 `AITER_MOE_ARCHES` 确认。每个 rank 运行 `test_ct_w4a8_ep8`，
+两次换输入后对照图回放和 eager。本地分片和归约后总输出的相对均方根误差均不得超过
+3%。总参考输出的均方根不得低于 0.001，分片下限按该分片路由权重与全体路由权重的
+L2 范数之比缩放。每个分片都必须有有效路由。长预填充仍由单卡测试单独覆盖。
+
+```bash
+python -I tools/run_v036_ci.py --tier ct-w4a8-ep8 --junit ct-w4a8-ep8.xml
+```
+
+MegaMoE 另在独占的八张同型号 gfx936 或 gfx938 上执行
 
 ```bash
 python -I tools/run_v036_ci.py --tier w4a8-megamoe-ep8 --junit ep8.xml
 ```
 
-W4A8 EP8 每个 rank 必须运行 `test_w4a8_megamoe_ep8`。每项八卡任务分别检查 0–7 号
+MegaMoE EP8 每个 rank 必须运行 `test_w4a8_megamoe_ep8`。每项八卡任务分别检查 0–7 号
 rank 的报告名、模块、用例名和计数。漏项、重复、跳过、失败和误选其他测试都会导致
 任务失败。保留退出码和报告。每个八卡任务算一次分布式测试，整模型 PD 另行验收。
 
