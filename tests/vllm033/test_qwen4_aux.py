@@ -33,6 +33,7 @@ def patched(monkeypatch):
         Qwen4ExpForConditionalGenerationConfig as Config,
     )
 
+    monkeypatch.delenv("VLLM_HCU_GDN_REPLAY_DP2", raising=False)
     platform = NS(is_rocm=lambda: True, device_name="hcu")
     monkeypatch.setattr(vllm.platforms, "current_platform", platform)
     calls = []
@@ -531,6 +532,92 @@ def test_replay_rejects_unsupported_configs_without_mutation(part, key, value):
         configure(cfg)
     assert cfg.additional_config == {"existing": True}
     assert cfg.cache_config.use_replayssm
+
+
+@pytest.mark.parametrize("benchmark", [False, True])
+def test_replay_dp2_explicit_opt_in(patched, monkeypatch, benchmark):
+    verify, compute, _, _ = patched
+    cfg = _replay_config()
+    cfg.speculative_config = spec("dflash", "hc_mix")
+    cfg.speculative_config.num_speculative_tokens = 3
+    cfg.parallel_config.data_parallel_size = 2
+    cfg.cache_config.use_replayssm = False
+    if benchmark:
+        cfg.kv_transfer_config = NS(kv_connector="DecodeBenchConnector", kv_role="kv_both")
+    verify(cfg)
+    draft = cfg.speculative_config
+    assert not hasattr(draft, "_hcu_qwen4_replay")
+    direct = compute(draft)
+    monkeypatch.setenv("VLLM_HCU_GDN_REPLAY_DP2", "1")
+    verify(cfg)
+    assert draft._hcu_qwen4_replay and draft._hcu_qwen4_replay_dp2
+    assert not cfg.cache_config.use_replayssm
+    rank_local = compute(draft)
+    draft._hcu_qwen4_replay_dp2 = False
+    assert len({direct, rank_local, compute(draft)}) == 3
+
+
+@pytest.mark.parametrize(
+    "part,key,value",
+    [
+        ("parallel_config", "data_parallel_size", 1),
+        ("parallel_config", "data_parallel_size", 3),
+        ("parallel_config", "enable_dbo", True),
+        ("parallel_config", "prefill_context_parallel_size", 2),
+        ("parallel_config", "decode_context_parallel_size", 2),
+        ("speculative_config", "num_speculative_tokens", 7),
+        ("speculative_config", "enable_adaptive_verification", True),
+        ("kv_transfer_config", "kv_role", "kv_producer"),
+        ("kv_transfer_config", "kv_connector_module_path", "third.party"),
+        ("kv_transfer_config", "kv_connector", "MooncakeConnector"),
+    ],
+)
+def test_replay_dp2_rejects_unsupported_config(part, key, value):
+    from hcu_vllm_das.qwen4_gdn_replay import configure
+
+    cfg = _replay_config()
+    cfg.parallel_config.data_parallel_size = 2
+    cfg.kv_transfer_config = NS(kv_connector="DecodeBenchConnector", kv_role="kv_both")
+    setattr(getattr(cfg, part), key, value)
+    with pytest.raises(ValueError, match="Qwen4|VLLM_HCU_GDN_REPLAY_DP2"):
+        configure(cfg, dp2=True)
+    assert not hasattr(cfg.speculative_config, "_hcu_qwen4_replay")
+    assert cfg.cache_config.use_replayssm
+
+
+def test_replay_dp2_local_rows_and_empty_peer():
+    import numpy as np
+    from hcu_vllm_das.qwen4_gdn_replay import _RankLocalReplay
+
+    ranks = [_RankLocalReplay.__new__(_RankLocalReplay) for _ in range(2)]
+    for rank in ranks:
+        rank.rows = torch.ones(30, 64, 5, dtype=torch.int64)
+        rank.calls = []
+        rank._commit = lambda *args, r=rank: r.calls.append(args)
+    computed = torch.arange(64, dtype=torch.int32) + 2176
+    for local_sizes in ((14, 14), (15, 13), (8, 0), (0, 8), (7, 8)):
+        for rank, n in zip(ranks, local_sizes):
+            # A dummy FULL graph can leave pointers but has no pre/post hooks.
+            rank.rows.fill_(1)
+            ids = torch.arange(n) * 3 + 1
+            mask = np.arange(n) == 1
+            rank.begin(NS(num_reqs=n, idx_mapping_np=ids.numpy(), prefill_runs_as_decode_np=mask))
+            assert not rank.rows.any()
+            counts = torch.zeros(n, dtype=torch.int32)
+            before = len(rank.calls)
+            rank.finish(ids, counts, computed, 2176)
+            rank.finish(ids, counts, computed, 2176)
+            assert not rank.active and len(rank.calls) == before + bool(n)
+            if n:
+                mapping, corrected, pool, size = rank.calls[-1]
+                assert mapping is ids and pool is computed and size == 2176
+                assert torch.equal(corrected, torch.from_numpy(mask).int())
+                assert not counts.any()
+    # A sparse remap needs the full request pool, not just the active prefix.
+    rank.begin(NS(num_reqs=1, idx_mapping_np=np.array([63]), prefill_runs_as_decode_np=None))
+    with pytest.raises(RuntimeError, match="acceptance metadata"):
+        rank.finish(torch.tensor([63]), torch.tensor([3]), computed[:1], 2176)
+    assert not rank.active
 
 
 def test_replay_layout_and_padded_graph():
