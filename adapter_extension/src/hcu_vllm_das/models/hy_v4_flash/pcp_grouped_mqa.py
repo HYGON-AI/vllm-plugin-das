@@ -75,7 +75,9 @@ def admit(mode, km, q, cache, width, budget):
     )
 
 
-@triton.jit
+# The request table stride and number of pages vary with the batch. They
+# affect scalar table indexing and bounds checks, not the dot product layout.
+@triton.jit(do_not_specialize=["BT_STRIDE", "PAGES"])
 def _score(Q, KV, SC, W, LENS, OWNERS, TABLE, OUT, VALID,
            PITCH, WIDTH, BT_STRIDE, PAGES):
     group = tl.program_id(0)

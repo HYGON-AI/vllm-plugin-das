@@ -21,7 +21,9 @@ def _request_limits(Owner, Upper, Limit, Rows):
     tl.store(Limit + req, tl.max(tl.where(owner == req, upper, 0), 0))
 
 
-@triton.jit
+# Columns changes with the visible context. It only determines scalar page
+# coordinates, not vector memory alignment. Reuse the kernel across widths.
+@triton.jit(do_not_specialize=["Columns"])
 def _visible_pages(KV, Scale, Table, Limit, K16, SC, Valid, Pitch, TableRow,
                    Pages, Columns):
     slot = tl.program_id(0)

@@ -23,10 +23,14 @@ class TestAdmission(unittest.TestCase):
         )
         self.torch = NS(cuda=self.cuda, uint8="uint8", int32="int32", float8_e4m3fn="fp8")
         self.modes = NS(NONE=0, PIECEWISE=1, FULL=2)
+
+        def jit(fn=None, **kwargs):
+            return fn if fn is not None else lambda kernel: kernel
+
         mods = {
             "vllm": NS(envs=NS(VLLM_BATCH_INVARIANT=False)),
             "vllm.config": NS(CUDAGraphMode=self.modes),
-            "vllm.triton_utils": NS(tl=NS(), triton=NS(jit=lambda fn: fn)),
+            "vllm.triton_utils": NS(tl=NS(), triton=NS(jit=jit)),
             "torch": self.torch,
             "_hy4_test.environment": NS(fp8_fusions_enabled=lambda: True),
         }
