@@ -125,6 +125,7 @@ def test_forward_uses_exact_core_arguments(config, monkeypatch, length, shuffle_
 def test_registration_is_process_local(case, monkeypatch):
     from hcu_adapter.extensions import ExtensionCommitError, ExtensionContext
     from vllm import envs, platforms
+    from vllm.config import VllmConfig
 
     from hcu_vllm_das import glm5next_kpool_activation as hook
 
@@ -150,8 +151,13 @@ def test_registration_is_process_local(case, monkeypatch):
             hook.activate(context)
         assert mapping[slot] is existing and len(registry) + len(factors) == 1
         return
-    hook.activate(context)
-    hook.activate(context)
+    policy = "_uses_breakable_cudagraph_by_default"
+    with patch.object(VllmConfig, policy, getattr(VllmConfig, policy)):
+        hook.activate(context)
+        hook.activate(context)
+        if case == "success":
+            assert any(when is owner.use_packed_breakable
+                       for _, when in getattr(VllmConfig, policy)._hcu_breakable_rules)
     if case != "success":
         assert not registry and not factors
         return
@@ -161,6 +167,67 @@ def test_registration_is_process_local(case, monkeypatch):
     del registry[key]
     with pytest.raises(ExtensionCommitError, match="changed owner"):
         hook.check_health()
+
+
+@pytest.mark.parametrize("case", [
+    "automatic", "inner", "unknown", "eager", "master", "opt-out", "compiled",
+    "decode", "o0", "o1", "no-reader", "foreign", "vendor", "transfer", "topk",
+])
+def test_breakable_default_requires_core_and_packed_reader(config, monkeypatch, case):
+    from inspect import unwrap
+    from hcu_adapter.infra.native_namespace import bind_native
+    from hcu_adapter.kernels import vllm_sparse_flashmla_dtk as dtk
+    from hcu_vllm_das.graph_defaults import register_breakable_architectures
+    from vllm.config import vllm as core
+    from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
+
+    class Config:
+        _uses_breakable_cudagraph_by_default = bind_native(
+            unwrap(core.VllmConfig._uses_breakable_cudagraph_by_default),
+            {"default_breakable_cudagraph_architectures": lambda: frozenset({"native"})},
+        )
+
+    hcu = type("HCU", (), {"__module__": "hcu_adapter.bridges.vllm"})
+    module = NS(VllmConfig=Config, current_platform=object() if case == "foreign" else hcu())
+    register_breakable_architectures(
+        module, core.DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES, when=owner.use_packed_breakable,
+    )
+    cfg = Config()
+    vars(cfg).update(vars(config))
+    cfg.compilation_config = cc = CompilationConfig()
+    cfg.optimization_level = core.OptimizationLevel[case.upper() if case in ("o0", "o1") else "O2"]
+    cfg.model_config.enforce_eager = case == "eager"
+    cfg.model_config.architectures = ["Glm5NextForConditionalGeneration"]
+    monkeypatch.delenv("VLLM_USE_BREAKABLE_CUDAGRAPH", raising=False)
+    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
+    monkeypatch.setattr(dtk, "supports_packed_nope", lambda c: True, raising=False)
+    if case in ("inner", "unknown"):
+        cfg.model_config.architectures = ["Other"]
+        if case == "inner":
+            cfg.model_config.hf_text_config.architectures = ["Glm5NextForCausalLM"]
+    elif case == "compiled":
+        cc.mode = CompilationMode.VLLM_COMPILE
+    elif case == "decode":
+        cc.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+    elif case == "no-reader":
+        monkeypatch.delattr(dtk, "supports_packed_nope")
+    elif case == "master":
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    elif case == "opt-out":
+        monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "0")
+    elif case == "vendor":
+        monkeypatch.setattr(owner.native.rocm_aiter_ops, "is_enabled", lambda: True)
+    elif case == "transfer":
+        cfg.kv_transfer_config = object()
+    elif case == "topk":
+        cfg.kernel_config.sparse_indexer_topk_backend = "other"
+    enabled = case in ("automatic", "inner", "o1")
+    assert core.VllmConfig._maybe_enable_breakable_cudagraph(cfg) is enabled
+    if enabled:
+        cc.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+        assert core.VllmConfig._maybe_enable_breakable_cudagraph(cfg)
+    cfg.model_config.architectures = ["native"]
+    assert cfg._uses_breakable_cudagraph_by_default()
 
 
 @pytest.mark.parametrize("split", [4095, 4096, 4097, 4098])

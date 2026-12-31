@@ -181,6 +181,9 @@ description: 审查 HYGON-AI/vllm-plugin-das 面向 v0.36.0 的 GitHub PR、工�
   图片请求、FULL 解码与 PIECEWISE 预填充的回放记录，并检查退出前的 VM fault。
   FULL_DECODE_ONLY 仅作对照，单列 HumanEval 32 的结果。
 - 双节点检查 P、D 各 8 卡，核对两端日志和 Mooncake 传输增量。逐项确认默认图模式、思考和工具调用，分开记录 Hy4-preview MTP3 和正式版 DFly5。
+- 图模式降级时分别查 Core 通用集合、平台集合和插件生效后的可中断图策略。
+  记录请求模式、最终模式和同一请求窗口内的实际调度。只做单变量对照时，
+  不把原轮精度记到新模式上。自动选择须保留总控、显式关闭和其他路径的默认值。
 - V4.1 W4A8 在 gfx936 上先查默认延迟 mHC、实际索引器和 Core 解析的可中断图设置。
   FP8 参考索引器的 D 端核对 PIECEWISE 的新增调度，P 端 Layer Split 单列 eager。
   DSpark 提议与接受、目标模型图和草稿图分别取证。安装 FULL 桥接或显存估算时的临时捕获均不能证明真实重放。

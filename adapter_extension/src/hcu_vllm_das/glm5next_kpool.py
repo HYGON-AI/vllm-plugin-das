@@ -38,6 +38,34 @@ def _eligible(cfg):
     return legacy is not None and legacy(cfg, _device_architecture())
 
 
+def use_packed_breakable(cfg):
+    """Reuse Core's breakable default only for the packed Kpool reader."""
+    from vllm.config import CompilationMode
+    from vllm.config.utils import is_runtime_default
+    from vllm.config.vllm import OPTIMIZATION_LEVEL_TO_CONFIG
+
+    model = cfg.model_config
+    if (not getattr(getattr(model, "hf_text_config", None), "index_kpool_compress", False)
+            or model.enforce_eager or cfg.kernel_config.sparse_indexer_topk_backend != "auto"):
+        return False
+    # Do not run the legacy Adapter's device probe during engine configuration.
+    from hcu_adapter.kernels import vllm_sparse_flashmla_dtk as dtk
+    if not hasattr(dtk, "supports_packed_nope"):
+        return False
+    cc = cfg.compilation_config
+    # Core resolves breakable graphs before applying the optimization level.
+    # A copied configuration may already carry the result of that decision.
+    if not is_runtime_default(cc.mode) and not (
+        cc.mode == CompilationMode.NONE and cc.use_breakable_cudagraph
+    ):
+        return False
+    mode = cc.cudagraph_mode
+    if is_runtime_default(mode):
+        defaults = OPTIMIZATION_LEVEL_TO_CONFIG[cfg.optimization_level]
+        mode = defaults["compilation_config"]["cudagraph_mode"]
+    return mode.requires_piecewise_compilation() and _eligible(cfg)
+
+
 def _tiles(chunk, heads, budget):
     # Core budgets the reduced [Q, K] logits. The Torch fallback also holds
     # [H, Q, K] score, relu and weighted scores. Leave a fourth plane for

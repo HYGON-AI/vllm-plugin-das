@@ -40,8 +40,10 @@ def activate(context):
         from .extension import _require_vllm_release_line
         _require_vllm_release_line(context.vllm_version)
         from vllm import envs
+        from vllm.config import vllm as core
         from vllm.model_executor.custom_op import op_registry_oot
         from . import glm5next_kpool as impl
+        from .graph_defaults import register_breakable_architectures
         original = impl.native.SparseAttnIndexerKpool
         replacement = impl.HcuGlm5NextKpool
         factors = envs.environment_variables
@@ -59,6 +61,10 @@ def activate(context):
             replacement.name = original.name
             from hcu_adapter.bridges.vllm_model_load import register_post_model_load
             register_post_model_load("glm5next-pd", _pd_loaded, applies_to=_pd_applies)
+            register_breakable_architectures(
+                core, core.DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES,
+                when=impl.use_packed_breakable,
+            )
             factors[FACTOR] = compile_factor
             _state = op_registry_oot, factors, original, replacement, digest.hexdigest()
             check_health()

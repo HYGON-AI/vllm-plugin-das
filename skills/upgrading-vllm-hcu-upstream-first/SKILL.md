@@ -78,6 +78,11 @@ tokens and compare cache formats with identical prompts and sampling budgets.
   eager breaks. Test the official VLLM_USE_BREAKABLE_CUDAGRAPH switch in a
   separate run. Record the change in automatic context length as well as
   accuracy. Never apply a single-model experiment as a global default.
+  Compare Core's common breakable set with the active platform set and the
+  final Plugin policy. For packed NoPE Kpool, reuse the common set only when
+  the local reader and graph mode qualify. Preserve explicit compilation,
+  opt-out, eager, native indexer and disaggregated paths. Verify the resolved
+  config without the environment override, then inspect actual dispatches.
 
 ## Preserve multimodal serving by default
 
