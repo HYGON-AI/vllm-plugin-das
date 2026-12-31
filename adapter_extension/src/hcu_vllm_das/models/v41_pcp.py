@@ -427,16 +427,13 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
     def forward(self, input_ids, positions, intermediate_tensors=None,
                 inputs_embeds=None, lookback_token_ids=None, **kwargs):
         session = getattr(self, '_hcu_static_eplb_session', None)
-        record_step = False
         if session is not None:
             rows = positions.shape[0] if inputs_embeds is None else inputs_embeds.shape[0]
-            record_step = session.prepare(rows)
-        output = super().forward(input_ids, positions, intermediate_tensors,
-                                 inputs_embeds,
-                                 lookback_token_ids=lookback_token_ids, **kwargs)
-        if record_step:
-            session.step()
-        return output
+            return static_eplb.calibration_forward(
+                session, rows, super().forward, input_ids, positions, intermediate_tensors,
+                inputs_embeds, lookback_token_ids=lookback_token_ids, **kwargs)
+        return super().forward(input_ids, positions, intermediate_tensors,
+                               inputs_embeds, lookback_token_ids=lookback_token_ids, **kwargs)
 
 
 def _fp4_attention(cfg):

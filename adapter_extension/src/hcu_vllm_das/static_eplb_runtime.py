@@ -82,10 +82,10 @@ def _absolute_path(value: str | None) -> str | None:
 
 
 def _calibration_paths(cfg, options):
-    from .static_eplb_record import load_summary_path
+    from .static_eplb_record import load_summary_path, writer_lock_path
 
     output = Path(options.expert_map_record_path)
-    paths = (output, load_summary_path(cfg, output),
+    paths = (output, load_summary_path(cfg, output), writer_lock_path(output),
              options.record_start_file, options.record_flush_file)
     return [Path(path) for path in paths if path is not None]
 
@@ -602,6 +602,21 @@ def record_session(model):
     return getattr(moe_model, _SESSION_ATTR, None) if moe_model is not None else None
 
 
+def calibration_forward(session, rows, forward, /, *args, **kwargs):
+    """Count only successful forwards. Marker reads and writes stay retryable."""
+    record_step = session.prepare(rows)
+    try:
+        output = forward(*args, **kwargs)
+    except BaseException:
+        # Routers add directly to cumulative counters. A partially executed
+        # forward cannot be subtracted reliably, even on a later flush.
+        session.close(failed_forward=True)
+        raise
+    if record_step:
+        session.step()
+    return output
+
+
 def install_routing(model, cfg):
     """Publish the fixed routing tensors after checkpoint loading completes."""
     options = read_options(cfg)
@@ -657,6 +672,7 @@ __all__ = [
     'StaticEplbError',
     'StaticEplbOptions',
     'bind_placement',
+    'calibration_forward',
     'enabled',
     'install_routing',
     'moe_eplb_kwargs',
