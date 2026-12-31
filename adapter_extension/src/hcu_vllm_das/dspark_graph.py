@@ -261,12 +261,18 @@ def _load_with_scope(original, target_model, vllm_config):
     from .dspark_agrs import _owned_quant_kind, draft_config
     from .layer_split_config import KEY, layer_split_enabled
 
-    if layer_split_enabled(vllm_config):
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    strip_placement = "hcu_static_eplb" in additional and native_decode_dspark(vllm_config)
+    strip_split = layer_split_enabled(vllm_config)
+    if strip_split or strip_placement:
         # Core validates the PCP1 draft config before constructing the draft
         # model. Drop the target-only switch on a private loader config first.
         vllm_config = copy(vllm_config)
         vllm_config.additional_config = dict(vllm_config.additional_config)
-        del vllm_config.additional_config[KEY]
+        if strip_split:
+            del vllm_config.additional_config[KEY]
+        if strip_placement:
+            del vllm_config.additional_config["hcu_static_eplb"]
 
     spec = getattr(vllm_config, "speculative_config", None)
     # CT W4A8 and Channel-FP8 both own a private AG-RS draft scope so Graph

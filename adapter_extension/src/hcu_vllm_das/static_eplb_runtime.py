@@ -16,7 +16,7 @@ checkpoint weight is read, so this module instead
   HY4 retains all loaded replicas for Core's token hash; V41 keeps its existing
   primary-only dispatch contract.
 
-Scope is fail-closed: the owned PCP target model with expert parallel and a
+Scope is fail-closed: the owned PCP or Decode target model with EP and a
 proposal-complete version-2 map. Anything else raises instead of silently
 routing to the initial placement.
 """
@@ -85,7 +85,7 @@ def _calibration_paths(cfg, options):
     from .static_eplb_record import load_summary_path
 
     output = Path(options.expert_map_record_path)
-    paths = (output, load_summary_path(cfg, output),
+    paths = (options.expert_map_path, output, load_summary_path(cfg, output),
              options.record_start_file, options.record_flush_file)
     return [Path(path) for path in paths if path is not None]
 
@@ -157,7 +157,10 @@ def read_options(cfg):
     record_path = _optional_path(payload, 'expert_map_record_path')
     start_file = _optional_path(payload, 'record_start_file')
     flush_file = _optional_path(payload, 'record_flush_file')
-    if (path is None) == (record_path is None):
+    # Only Decode can verify a deployed permutation against physical counters.
+    verify = (path is not None and record_path is not None
+              and cfg.parallel_config.all2all_backend == 'deepep_low_latency')
+    if (path is None) == (record_path is None) and not verify:
         raise StaticEplbError(
             f'{_CONFIG_KEY} requires exactly one of expert_map_path '
             '(deploy a placement) or expert_map_record_path (calibrate one)')
@@ -215,14 +218,43 @@ def validate_config(cfg) -> bool:
                       'for contiguous physical expert ownership')
     # Core filters by the original logical placement before the static loader
     # can distribute checkpoint weights to the mapped physical slots.
-    if not options.recording and getattr(p, 'enable_ep_weight_filter', False):
+    if options.expert_map_path is not None and getattr(p, 'enable_ep_weight_filter', False):
         errors.append('static EPLB deployment cannot use --enable-ep-weight-filter')
     load_error = pcp_load_error(getattr(cfg, 'load_config', None),
                                 'static EPLB deployment and calibration')
     if load_error:
         errors.append(load_error)
-    if p.all2all_backend != 'deepep_high_throughput':
-        errors.append('static EPLB is validated only with deepep_high_throughput')
+    decode = p.all2all_backend == 'deepep_low_latency'
+    if decode:
+        hf = cfg.model_config.hf_config
+        text = getattr(hf, 'text_config', hf)
+        if (getattr(hf, 'model_type', None) != 'deepseek_v41'
+                or getattr(cfg.model_config, 'quantization', None) != 'hcu_dsv41_ct_w4a8'
+                or cfg.kernel_config.moe_backend != 'deep_gemm'
+                or getattr(text, 'n_routed_experts', None) != 384
+                or getattr(text, 'num_experts_per_tok', None) != 6
+                or getattr(text, 'num_hidden_layers', None) != 40
+                or (p.tensor_parallel_size, p.data_parallel_size,
+                    p.prefill_context_parallel_size, p.pipeline_parallel_size,
+                    p.decode_context_parallel_size) != (1, 8, 1, 1, 1)):
+            errors.append('DeepEP LL static EPLB requires V41 Flash W4A8 DeepGEMM '
+                          'TP1 DP8 EP8 PCP1 PP1 DCP1')
+        if not getattr(cfg, 'use_v2_model_runner', False):
+            errors.append('Decode static EPLB requires the V2 model runner')
+        if p.enable_dbo or getattr(cfg, 'lora_config', None) is not None:
+            errors.append('Decode static EPLB does not support DBO or LoRA')
+        spec = getattr(cfg, 'speculative_config', None)
+        if options.recording and getattr(spec, 'enable_adaptive_verification', False):
+            errors.append('Decode recording requires fixed verification')
+        if options.num_redundant_experts:
+            errors.append('Decode requires num_redundant_experts=0')
+        if options.recording and (options.record_flush_file
+                                  or options.record_step_interval > 2048):
+            errors.append('Decode records blocks of 1..2048 steps without a flush marker')
+        if getattr(envs, 'VLLM_MOE_ROUTING_SIMULATION_STRATEGY', ''):
+            errors.append('simulated routing is incompatible with static Decode')
+    elif p.all2all_backend != 'deepep_high_throughput':
+        errors.append('static EPLB requires deepep_high_throughput or deepep_low_latency')
     # MegaMoE consumes Core's physical expert IDs. Keep each enabled model
     # family and quantization on its own reviewed topology.
     v41_mega = (
@@ -255,6 +287,11 @@ def validate_config(cfg) -> bool:
     # rather than at the first proposal, which would kill one rank mid-run.
     ep_size = p.prefill_context_parallel_size * p.tensor_parallel_size
     hf = cfg.model_config.hf_config
+    if decode:
+        # The LL scope above already fixes both EP width and physical count.
+        if errors:
+            raise StaticEplbError('HCU static EPLB: ' + '; '.join(errors))
+        return True
     if is_hy4_static(cfg):
         from .hy4_static_scope import text_config
 
@@ -314,6 +351,9 @@ def moe_eplb_kwargs(cfg, prefix: str) -> dict:
     """Return the Core MoE construction keywords that size physical experts."""
     options = read_options(cfg)
     if options is None:
+        return {}
+    if cfg.parallel_config.all2all_backend == 'deepep_low_latency':
+        # No sizing override, including during native draft construction.
         return {}
     if not _backbone_layer(cfg, prefix):
         return {}
@@ -446,9 +486,8 @@ def bind_placement(model, cfg, *, bind_weight_loaders=True):
     needs the same validated rows without inspecting already-packed loaders.
     """
     options = read_options(cfg)
-    if options is None or options.recording:
-        # Calibration keeps the identity placement, which the native loaders
-        # already produce; nothing may be rebound.
+    if options is None or options.expert_map_path is None:
+        # Pure calibration uses the identity placement and native loaders.
         return None
     validate_config(cfg)
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
@@ -562,7 +601,7 @@ def _publish(moe_model, cfg, *, logical_to_physical, replica_count,
     return expert_load
 
 
-def _install_recording(moe_model, cfg, options):
+def _install_recording(moe_model, cfg, options, plan=None):
     """Keep the identity placement and switch on Core's load counters."""
     from vllm.logger import init_logger
     from .static_eplb_record import RecordSession
@@ -573,17 +612,28 @@ def _install_recording(moe_model, cfg, options):
     num_logical = moe_model.num_logical_experts
     if moe_model.num_physical_experts != num_logical:
         raise StaticEplbError(
-            'static EPLB calibration must run on the identity placement; '
+            'static EPLB calibration requires a single copy per expert; '
             f'got {moe_model.num_physical_experts} physical experts')
-    identity = torch.arange(num_logical, dtype=torch.long, device=device)
-    logical_to_physical = identity.reshape(1, num_logical, 1).expand(
-        num_layers, -1, -1).contiguous()
+    layout = None if plan is None else plan.physical_to_logical_map
+    if layout is None:
+        identity = torch.arange(num_logical, dtype=torch.long, device=device)
+        logical_to_physical = identity.reshape(1, num_logical, 1).expand(
+            num_layers, -1, -1).contiguous()
+    else:
+        # Calibration keeps Core's combined mapping and counting kernel.
+        logical_to_physical = layout.to(device=device).argsort(dim=1).unsqueeze(-1)
     replica_count = torch.ones((num_layers, num_logical), dtype=torch.long,
                                device=device)
     load = _publish(moe_model, cfg,
                     logical_to_physical=logical_to_physical,
                     replica_count=replica_count, num_physical=num_logical,
                     record=True)
+    if cfg.parallel_config.all2all_backend == 'deepep_low_latency':
+        from .static_eplb_decode import DecodeRecorder
+
+        session = DecodeRecorder(options, load, moe_model.moe_layers[0].eplb_state, layout)
+        setattr(moe_model, _SESSION_ATTR, session)
+        return session
     session = RecordSession(
         model=moe_model, cfg=cfg, options=options, load=load,
         unpadded=moe_model.moe_layers[0].eplb_state.num_unpadded_tokens_tensors,
@@ -617,24 +667,53 @@ def install_routing(model, cfg):
     # routers fresh tensors and discard a calibration run's accumulated load.
     if getattr(moe_model, _INSTALLED_ATTR, False):
         return getattr(moe_model, _SESSION_ATTR, None) or getattr(moe_model, _PLAN_ATTR, None)
+    if cfg.parallel_config.all2all_backend == 'deepep_low_latency':
+        # No construction override is needed for a permutation. Preserve the
+        # native Decode decoder, Engram, router bindings and LL buffer geometry.
+        from vllm.distributed.eplb.eplb_state import EplbLayerState
+
+        for layer in moe_model.moe_layers:
+            routed = layer.routed_experts
+            if (layer.eplb_state is not None or hasattr(routed, 'expert_global_to_physical')
+                    or routed.local_num_experts != 48
+                    or routed.moe_config.num_experts != 384
+                    or routed.moe_config.moe_parallel_config.ep_size != 8):
+                raise StaticEplbError('expected native V41 EP8 target with 48 local experts')
+        for layer in moe_model.moe_layers:
+            layer.router.eplb_state = EplbLayerState()
+    plan = None
+    if options.expert_map_path is not None:
+        plan = getattr(moe_model, _PLAN_ATTR, None)
+        if not isinstance(plan, StaticEplbPlan):
+            raise StaticEplbError('static EPLB routing requires a bound placement plan')
+        for index, layer in enumerate(moe_model.moe_mlp_layers):
+            row = getattr(layer.experts.routed_experts, _ROW_ATTR, None)
+            if row != plan.layer_map(index):
+                raise StaticEplbError('static EPLB consumer row changed after binding')
     if options.recording:
-        session = _install_recording(moe_model, cfg, options)
+        session = _install_recording(moe_model, cfg, options, plan)
         setattr(moe_model, _INSTALLED_ATTR, True)
         return session
-
-    plan = getattr(moe_model, _PLAN_ATTR, None)
-    if not isinstance(plan, StaticEplbPlan):
-        raise StaticEplbError('static EPLB routing requires a bound placement plan')
-    for index, layer in enumerate(moe_model.moe_mlp_layers):
-        row = getattr(layer.experts.routed_experts, _ROW_ATTR, None)
-        if row != plan.layer_map(index):
-            raise StaticEplbError('static EPLB consumer row changed after binding')
 
     device = _real_device(moe_model)
     num_layers = len(plan.physical_to_logical_map)
     num_logical = plan.num_logical_experts
     num_physical = plan.num_physical_experts
     physical_to_logical = plan.physical_to_logical_map.to(device=device)
+
+    if cfg.parallel_config.all2all_backend == 'deepep_low_latency':
+        from .moe.router_stagger import bind_static_topk
+
+        # Every row is a bijection. Publish Core's fallback first, then let
+        # the native Top-6 implementation consume the same inverse in-place.
+        inverse = physical_to_logical.argsort(dim=1)
+        _publish(moe_model, cfg, logical_to_physical=inverse.unsqueeze(-1),
+                 replica_count=torch.ones_like(inverse),
+                 num_physical=num_physical, record=False)
+        for layer in moe_model.moe_layers:
+            bind_static_topk(layer.router)
+        setattr(moe_model, _INSTALLED_ATTR, True)
+        return plan
 
     # Invert the placement without per-slot host syncs: ordering physical slots
     # by (logical id, slot id) makes each logical expert's replicas contiguous,
