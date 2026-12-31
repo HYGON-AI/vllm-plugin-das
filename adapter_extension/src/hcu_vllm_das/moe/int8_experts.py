@@ -61,12 +61,28 @@ def is_glm53_flash_clamped_profile(config):
 
 
 _QWEN3_235B_EP4 = (4, 128, 128, 32, 4096, 1536, 8)
+_QWEN35_397B_EP8 = (8, 512, 512, 64, 4096, 1024, 10)
 
 
 def _ep_geometry(m):
     return (m.moe_parallel_config.ep_size, m.num_experts, m.num_logical_experts,
             m.num_local_experts, m.hidden_dim, m.intermediate_size_per_partition,
             m.experts_per_token)
+
+
+def is_bw1100_qwen35_ep(m):
+    """Shared admission for the gfx938 Qwen3.5 disk and IPC expert layouts."""
+    p = m.moe_parallel_config
+    # With EP, Core maps the outer TP group to EP and keeps each expert whole.
+    return (
+        p.use_ep and _ep_geometry(m) in (
+            (2, 256, 256, 128, 3072, 1024, 8),
+            _QWEN35_397B_EP8,
+        )
+        and m.moe_backend == 'aiter' and m.in_dtype == torch.bfloat16
+        and 0 <= p.ep_rank < p.ep_size and p.sp_size == 1
+        and _parallel_supported(p) and _device_architecture() == 'gfx938'
+    )
 
 
 def config_rejection(config):
@@ -89,19 +105,20 @@ def config_rejection(config):
             (8, 192, 192, 24, 4096, 1536, 8),
             (8, 256, 256, 32, 3072, 1536, 8),
         }
+        bw1100_qwen = is_bw1100_qwen35_ep(m)
         bw1000_qwen = geometry in {
             (4, 256, 256, 64, 3072, 1024, 8),
             _QWEN3_235B_EP4,
-            (8, 512, 512, 64, 4096, 1024, 10),
+            _QWEN35_397B_EP8,
             (8, 160, 160, 20, 6144, 2560, 8),  # Qwen3-Coder-480B W8A8
         }
         if bw1000_qwen and (m.moe_backend != 'aiter' or not 0 <= p.ep_rank < p.ep_size):
             return 'BW1000 INT8 Qwen EP requires explicit AITER and a valid EP rank'
         if (m.in_dtype != torch.bfloat16 or m.elastic_ep_max_dp_size not in (None, 1)
-                or not (geometry in profiles or bw1000_qwen or deepseek_v4)):
+                or not (geometry in profiles or bw1000_qwen or bw1100_qwen or deepseek_v4)):
             return 'INT8 EP requires a qualified BF16 EP2, EP4 or EP8 geometry'
         arches = ('gfx936',) if bw1000_qwen or m.num_experts == 192 else ('gfx936', 'gfx938')
-        if _device_architecture() not in arches:
+        if not bw1100_qwen and _device_architecture() not in arches:
             return 'INT8 EP worker architecture is not qualified for this profile'
     if m.aiter_fmoe_shared_expert_enabled:
         return 'INT8 ASM shared expert fusion is not validated'

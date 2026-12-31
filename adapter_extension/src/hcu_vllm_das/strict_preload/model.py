@@ -16,7 +16,7 @@ def rollback_layout_on_error(model_config):
     # Cohere EAGLE replaces hf_config.layer_types, which need not be the
     # text config's list. Other constructors edit nested RoPE data in place.
     fields = ("layer_types", "mlp_layer_types", "mtp_layer_types",
-              "mtp_mlp_layer_types", "rope_parameters", "rope_scaling")
+              "mtp_mlp_layer_types", "rope_parameters", "rope_scaling", "tie_word_embeddings")
     owners, containers = {}, {}
 
     def remember(value):
@@ -26,12 +26,15 @@ def rollback_layout_on_error(model_config):
         for child in value.values() if isinstance(value, dict) else value:
             remember(child)
 
-    for _, cfg in config_scopes(model_config):
+    # The checkpoint flag lives on ModelConfig, outside the HF scopes.
+    scopes = [(cfg, fields) for _, cfg in config_scopes(model_config)]
+    scopes.append((model_config, ("word_embeddings_untied_by_checkpoint",)))
+    for cfg, names in scopes:
         attrs = cfg if isinstance(cfg, dict) else getattr(cfg, "__dict__", None)
-        if attrs is None or id(attrs) in owners:
+        if attrs is None or (id(attrs), names) in owners:
             continue
-        saved = {name: attrs[name] for name in fields if name in attrs}
-        owners[id(attrs)] = (attrs, saved)
+        saved = {name: attrs[name] for name in names if name in attrs}
+        owners[id(attrs), names] = (attrs, names, saved)
         for value in saved.values():
             remember(value)
     try:
@@ -45,8 +48,8 @@ def rollback_layout_on_error(model_config):
                 for key in value.keys() - saved.keys():
                     del value[key]
                 value.update(saved)
-        for attrs, saved in owners.values():
-            for name in fields:
+        for attrs, names, saved in owners.values():
+            for name in names:
                 if name in saved:
                     attrs[name] = saved[name]
                 else:

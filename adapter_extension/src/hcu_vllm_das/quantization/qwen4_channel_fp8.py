@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Raw channel-FP8 AITER experts for Qwen4 Flash Next TP2 on gfx938."""
+"""Raw Qwen4 Flash Next AITER experts on gfx938: channel FP8 TP2/4 and BF16 TP8."""
+
+from copy import copy
 
 import torch
 from vllm.config import get_current_vllm_config_or_none
@@ -19,6 +21,8 @@ from vllm.model_executor.layers.fused_moe.oracle.unquantized import UnquantizedM
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod,
 )
+from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
 )
@@ -42,6 +46,7 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
 from ..adapter_api import adapter_module
+from ..environment import optional_custom_ops_allowed
 from ..moe import aiter_fp8
 from ..qwen4_channel_fp8_activation import QUANTIZATION
 from .channel_fp8_linear import channel_fp8_linear, is_channel_fp8
@@ -50,7 +55,7 @@ from .channel_kv_cache import channel_kv_method
 logger = init_logger(__name__)
 EXPERTS = 512
 HIDDEN = 2560
-LOCAL_INTERMEDIATE = 320
+INTERMEDIATE = 640
 TOPK = 10
 ARCHITECTURE = "gfx938"
 
@@ -65,33 +70,47 @@ def _is_gfx938():
     )
 
 
-def _validate_moe(moe):
+def _matches_moe(moe, tp_sizes):
+    # All raw AITER paths consume unpadded shards and run ordinary gated
+    # SiLU. Reject unsupported Core options before selecting either method.
     parallel = moe.moe_parallel_config
-    if not (
+    return (
         moe.moe_backend == "aiter"
         and moe.in_dtype == torch.bfloat16
         and moe.activation == MoEActivation.SILU
         and moe.is_act_and_mul
         and not moe.has_bias
         and not moe.is_lora_enabled
-        and parallel.tp_size == 2
+        and parallel.tp_size in tp_sizes
+        and 0 <= parallel.tp_rank < parallel.tp_size
         and parallel.dp_size == parallel.pcp_size == parallel.sp_size == 1
         and not parallel.use_ep
         and not parallel.enable_eplb
-        and moe.num_logical_experts == EXPERTS
+        and moe.num_logical_experts == moe.num_experts == moe.num_local_experts == EXPERTS
+        and not moe.aiter_fmoe_shared_expert_enabled
+        and not moe.apply_router_weight_on_input
         and moe.experts_per_token == TOPK
-        and moe.hidden_dim == HIDDEN
-        and moe.intermediate_size_per_partition == LOCAL_INTERMEDIATE
-    ):
+        and moe.hidden_dim == moe.hidden_dim_unpadded == HIDDEN
+        and moe.intermediate_size_per_partition == INTERMEDIATE // parallel.tp_size
+        and moe.intermediate_size_per_partition_unpadded == moe.intermediate_size_per_partition
+        and moe.intermediate_pad in (None, 0) and not moe.tp_shard_with_padding
+        and moe.swiglu_limit in (None, 0.0)
+        and moe.swiglu_alpha in (None, 1.0) and moe.swiglu_beta in (None, 0.0)
+        and moe.activation_situ_beta is None and moe.activation_situ_linear_beta is None
+    )
+
+
+def _validate_moe(moe):
+    if not _matches_moe(moe, (2, 4)):
         raise ValueError(
-            "Qwen4 Flash Next requires AITER TP2 with BF16 SiLU, "
-            "512 routed experts, top-10, H2560 and local I320"
+            "Qwen4 Flash Next requires AITER TP2 or TP4 with unpadded BF16 SiLU, "
+            "512 routed experts, top-10, H2560 and local I320 (TP2) or I160 (TP4)"
         )
 
 
-def _resolve(tokens):
+def _resolve(tokens, local_intermediate):
     problem = aiter_fp8.Problem(
-        tokens, EXPERTS, 2 * LOCAL_INTERMEDIATE, HIDDEN, HIDDEN, TOPK,
+        tokens, EXPERTS, 2 * local_intermediate, HIDDEN, HIDDEN, TOPK,
         torch.bfloat16, architecture=ARCHITECTURE,
     )
     config = aiter_fp8.shared_config(problem, use_shuffle=False, solution_type=None)
@@ -101,17 +120,19 @@ def _resolve(tokens):
     return config
 
 
-def _shared_bf16(tokens):
+def _shared_bf16(tokens, local_intermediate):
     from aiter import moe as vendor
 
-    return aiter_fp8.shared_plan(vendor.get_aiter_moe_config, _query_bf16, tokens)
+    return aiter_fp8.shared_plan(
+        vendor.get_aiter_moe_config, _query_bf16, tokens, local_intermediate
+    )
 
 
-def _query_bf16(query, tokens):
+def _query_bf16(query, tokens, local_intermediate):
     from aiter import moe as vendor
 
     found, config = query(
-        tokens, EXPERTS, 2 * LOCAL_INTERMEDIATE, HIDDEN, HIDDEN, TOPK, 0,
+        tokens, EXPERTS, 2 * local_intermediate, HIDDEN, HIDDEN, TOPK, 0,
         torch.bfloat16, vendor.MoeQuantType.W16A16, activation="silu", gated=True,
         spec_sol_type=vendor.MoeSolutionType.TRITON, use_shuffle=0,
     )
@@ -124,8 +145,16 @@ def _query_bf16(query, tokens):
         or config.need_shuffle_scale
         or config.dtype not in (None, torch.bfloat16)
     ):
-        raise ValueError("AITER has no canonical BF16 config for Qwen4 Flash Next MTP")
+        raise ValueError("AITER has no canonical BF16 config for Qwen4 Flash Next")
     return config
+
+
+def _raw_layout(*tensors):
+    return all(
+        not getattr(tensor, "is_shuffled", False)
+        and getattr(tensor, "weight_layout", None) in (None, "raw")
+        for tensor in tensors
+    )
 
 
 def _validate_layer(layer):
@@ -159,7 +188,7 @@ class Qwen4ChannelFp8Config(CompressedTensorsConfig):
             hf_quant_cfg.get("quant_method") == "compressed-tensors"
             and hf_quant_cfg.get("format") == "float-quantized"
             and getattr(config, "hidden_size", None) == HIDDEN
-            and getattr(config, "moe_intermediate_size", None) == 2 * LOCAL_INTERMEDIATE
+            and getattr(config, "moe_intermediate_size", None) == INTERMEDIATE
             and getattr(config, "num_experts", None) == EXPERTS
             and getattr(config, "num_experts_per_tok", None) == TOPK
         ):
@@ -289,7 +318,7 @@ class Qwen4ChannelFp8Experts(Qwen4AiterExpertsMixin, AiterFp8ChannelExperts):
         self.prepared.validate_bindings(
             (w1, w2, self.quant_config.w1_scale, self.quant_config.w2_scale)
         )
-        config = _resolve(tokens)
+        config = _resolve(tokens, self.moe_config.intermediate_size_per_partition)
         aiter_fp8.run(
             hidden_states, topk_weights, topk_ids, self.prepared,
             config, output=output,
@@ -301,12 +330,16 @@ class Qwen4MtpBf16Experts(Qwen4AiterExpertsMixin, AiterUnquantizedExperts):
         from aiter import moe as vendor
 
         tokens = hidden_states.shape[0]
-        config = _shared_bf16(tokens)
+        config = _shared_bf16(tokens, self.moe_config.intermediate_size_per_partition)
         result = vendor.aiter_moe(
             hidden_states, w1, w2, topk_weights.to(torch.float32),
             topk_ids.to(torch.int32), config, activation="silu",
             global_num_experts=EXPERTS, output_dtype=torch.bfloat16,
+            inplace=False, use_weight_shuffle=False,
         )
+        if (result.shape != output.shape or result.device != output.device
+                or result.dtype != torch.bfloat16 or output.dtype != torch.bfloat16):
+            raise ValueError("Invalid Qwen4 AITER BF16 output layout")
         output.copy_(result)
 
 
@@ -321,24 +354,93 @@ class Qwen4MtpBf16Method(UnquantizedFusedMoEMethod):
     def maybe_roundup_sizes(
         self, hidden_size, intermediate_size_per_partition, act_dtype, moe_parallel_config,
     ):
-        # AITER's raw W16A16 solution accepts the original TP2 shard widths.
+        # AITER's raw W16A16 solution accepts the original shard widths.
         return hidden_size, intermediate_size_per_partition
 
     def process_weights_after_loading(self, layer):
         _validate_layer(layer)
         w1, w2 = layer.w13_weight, layer.w2_weight
+        local = self.moe.intermediate_size_per_partition
         if (
-            tuple(w1.shape) != (EXPERTS, 2 * LOCAL_INTERMEDIATE, HIDDEN)
-            or tuple(w2.shape) != (EXPERTS, HIDDEN, LOCAL_INTERMEDIATE)
+            tuple(w1.shape) != (EXPERTS, 2 * local, HIDDEN)
+            or tuple(w2.shape) != (EXPERTS, HIDDEN, local)
             or w1.dtype != torch.bfloat16 or w2.dtype != torch.bfloat16
             or not w1.is_contiguous() or not w2.is_contiguous()
+            or w1.device != w2.device
+            or not _raw_layout(w1, w2)
         ):
-            raise ValueError("Qwen4 MTP requires canonical BF16 expert tensors")
-        selected = _shared_bf16(1)
+            raise ValueError("Qwen4 requires canonical BF16 expert tensors")
+        selected = _shared_bf16(1, local)
         self._init_moe_kernel(layer)
         logger.info_once(
-            "Qwen4 MTP bound canonical BF16 tensors to AITER (%s)", selected.solution_type
+            "Qwen4 bound canonical BF16 tensors to AITER (%s)", selected.solution_type
         )
+
+
+class _Tp8Bf16Config(QuantizationConfig):
+    """Block-local method selection only. Keep the checkpoint unquantized."""
+
+    @classmethod
+    def get_name(cls):
+        return "unquantized"
+
+    @classmethod
+    def get_supported_act_dtypes(cls):
+        return [torch.bfloat16]
+
+    @classmethod
+    def get_min_capability(cls):
+        return 0
+
+    @classmethod
+    def get_config_filenames(cls):
+        return []
+
+    @classmethod
+    def from_config(cls, config):
+        raise ValueError("Qwen4 BF16 selection is local to the MoE block")
+
+    def get_quant_method(self, layer, prefix):
+        if isinstance(layer, RoutedExperts):
+            moe = layer.moe_config
+            if not _matches_moe(moe, (8,)):
+                raise ValueError("Qwen4 BF16 requires unpadded TP8 AITER experts with local I80")
+            # The BF16 target and draft have the same raw layout. Bind each
+            # consumer's mapped tensors without invoking the padded oracle.
+            return Qwen4MtpBf16Method(moe)
+        if isinstance(layer, LinearBase):
+            return UnquantizedLinearMethod()
+        return None
+
+
+def local_bf16_config(config):
+    """Select the exact Flash Next BF16 profile for the target and MTP blocks."""
+    model, parallel = config.model_config, config.parallel_config
+    text = model.hf_text_config
+    # Core selects the LoRA backend and folds PCP into the MoE shard count.
+    # Leave both paths untouched before choosing a local expert or PLE method.
+    if not (
+        config.quant_config is None and model.quantization is None
+        and getattr(config, "lora_config", None) is None
+        and config.kernel_config.moe_backend == "aiter"
+        and model.dtype == torch.bfloat16
+        and parallel.tensor_parallel_size == 8
+        and getattr(parallel, "prefill_context_parallel_size", 1) == 1
+        and parallel.pipeline_parallel_size == parallel.data_parallel_size == 1
+        and not parallel.enable_expert_parallel and not parallel.enable_eplb
+        and getattr(text, "model_type", None) in ("qwen4_exp_text", "qwen4_exp_mtp")
+        and getattr(text, "num_hidden_layers", None) == 48
+        and getattr(text, "hidden_size", None) == HIDDEN
+        and getattr(text, "moe_intermediate_size", None) == INTERMEDIATE
+        and getattr(text, "shared_expert_intermediate_size", None) == INTERMEDIATE
+        and getattr(text, "num_experts", None) == EXPERTS
+        and getattr(text, "num_experts_per_tok", None) == TOPK
+        and optional_custom_ops_allowed() and _is_gfx938()
+    ):
+        return config
+    local = copy(config)
+    local.quant_config = _Tp8Bf16Config()
+    return local
 
 
 class Qwen4ChannelFp8Method(CompressedTensorsW8A8Fp8MoEMethod):
@@ -358,11 +460,11 @@ class Qwen4ChannelFp8Method(CompressedTensorsW8A8Fp8MoEMethod):
 
     def process_weights_after_loading(self, layer):
         _validate_layer(layer)
-        selected = _resolve(1)
-        prepared = aiter_fp8.prepare_weights(
-            layer.w13_weight, layer.w2_weight, layer.w13_weight_scale,
-            layer.w2_weight_scale, selected,
-        )
+        tensors = (layer.w13_weight, layer.w2_weight, layer.w13_weight_scale, layer.w2_weight_scale)
+        if not _raw_layout(*tensors):
+            raise ValueError("Qwen4 requires canonical FP8 weights and channel scales")
+        selected = _resolve(1, self.moe.intermediate_size_per_partition)
+        prepared = aiter_fp8.prepare_weights(*tensors, selected)
         self.moe_quant_config = self.get_fused_moe_quant_config(layer)
         self.moe_kernel = make_fp8_moe_kernel(
             self.moe_quant_config, self.moe, self.experts_cls, self.fp8_backend,

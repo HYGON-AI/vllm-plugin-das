@@ -228,3 +228,99 @@ def test_chunked_queries_and_lse_keep_empty_rows_and_padding(monkeypatch, wants_
         assert bool((output[sum(counts):] == -99).all())
     assert len(calls) == (6 if group_size == 1 else 4)
     assert all(2 <= len(c) <= group_size + 1 and c[0] == 0 for c in calls)
+
+
+@pytest.mark.parametrize("chunked", (False, True))
+@pytest.mark.parametrize("strided", (False, True))
+@pytest.mark.parametrize("separate_result", (False, True))
+def test_ragged_prefill_preserves_padding_after_v_descale(
+    monkeypatch, chunked, strided, separate_result,
+):
+    from triton.runtime.interpreter import InterpretedFunction
+    from hcu_vllm_das.attention import e4m3_attention as attention, e5m2_scales
+
+    if not hasattr(e5m2_scales._scale_rows, "fn"):
+        pytest.skip("Triton JIT is unavailable")
+    monkeypatch.setattr(e5m2_scales, "_scale_rows",
+                        InterpretedFunction(e5m2_scales._scale_rows.fn))
+    if chunked:
+        monkeypatch.setattr(attention, "_PREFILL_SCRATCH_TARGET_BYTES", 1)
+    native = ModuleType("vllm._custom_ops")
+    native.cp_gather_cache = lambda *args: None
+    monkeypatch.setitem(sys.modules, native.__name__, native)
+    q = torch.randn(4, 8, 64, dtype=torch.bfloat16)
+    key = torch.zeros(2, 64, 2, 64, dtype=torch.float8_e4m3fn)
+    backing = torch.empty(4, 16, 64, dtype=q.dtype)
+    out = backing[:, ::2] if strided else backing.view(8, 8, 64)[:4]
+    cu = torch.empty(3, dtype=torch.int32)
+
+    def vendor(**kw):
+        # Only the equal-row workaround may append a query row.
+        assert kw["q"].shape[0] == (3 if chunked else 4)
+        valid = int(kw["cu_seqlens_q"][-1])
+        result = torch.empty_like(kw["q"]) if separate_result else kw["out"]
+        if result is not out:
+            result.fill_(torch.nan)
+        result[:valid].copy_(kw["q"][:valid])
+        return result
+
+    for first, total in ((1, 1), (0, 0), (0, 2), (3, 4)):
+        cu.copy_(torch.tensor([0, first, total], dtype=cu.dtype))
+        backing.fill_(-99)
+        result = attention.run_e4m3_attention(vendor, dict(
+            q=q, k=key, v=key, out=out, layout="bshd",
+            cu_seqlens_q=cu, seqused_k=torch.tensor([4, 4], dtype=torch.int32),
+            max_seqlen_q=3, max_seqlen_k=4, block_table=torch.arange(2)[:, None],
+            v_descale=torch.tensor(0.5)))
+        assert result is out
+        torch.testing.assert_close(out[:total], q[:total] * 0.5, rtol=0, atol=0)
+        assert (out[total:] == -99).all()
+        if strided:
+            assert (backing[:, 1::2] == -99).all()
+
+
+@pytest.mark.parametrize("counts", [(1, 1), (0, 2), (2, 0), (1, 0), (0, 1), (0, 0)])
+@pytest.mark.parametrize("wants_lse", [True, False])
+@pytest.mark.parametrize("strided", [True, False])
+def test_equal_packed_rows_keep_device_lengths(monkeypatch, counts, wants_lse, strided):
+    from hcu_vllm_das.attention.e4m3_attention import _prefill_chunk
+
+    native = ModuleType("vllm._custom_ops")
+    native.cp_gather_cache = lambda *args: None
+    monkeypatch.setitem(sys.modules, native.__name__, native)
+    q = torch.randn(2, 4, 64, dtype=torch.bfloat16)
+    valid = sum(counts)
+    backing = torch.full((2, 8, 64), -99, dtype=q.dtype)
+    out = backing[:, ::2] if strided else backing.view(4, 4, 64)[:2]
+    key = torch.zeros(2, 64, 2, 64, dtype=torch.float8_e4m3fn)
+    cu = torch.tensor([0, counts[0], valid], dtype=torch.int32)
+    aux = torch.empty(0)
+    slopes = torch.ones(2, 4)
+
+    def vendor(**kw):
+        assert kw["cu_seqlens_q"] is cu
+        assert kw["alibi_slopes"] is slopes
+        assert kw["q"].shape[0] != cu.numel() - 1
+        assert kw["k"].shape[0] != cu.numel() - 1
+        assert kw["out"].is_contiguous() and kw["out"].shape == kw["q"].shape
+        torch.testing.assert_close(kw["q"][:2], q)
+        y = kw["out"].fill_(float("nan"))
+        y[:valid].copy_(q[:valid] + 1)
+        if kw.get("return_attn_probs"):
+            lse = torch.full((4, y.shape[0]), float("nan"))
+            lse[:, :valid] = 3.
+            return y, lse, aux
+        return y
+
+    result = _prefill_chunk(vendor, dict(q=q, k=key, v=key, out=out, layout="bshd",
+        cu_seqlens_q=cu, seqused_k=torch.tensor([4, 4], dtype=torch.int32),
+        max_seqlen_q=2, max_seqlen_k=4, block_table=torch.arange(2)[:, None],
+        alibi_slopes=slopes, return_softmax_lse=wants_lse))
+    assert (result[0] if wants_lse else result) is out
+    torch.testing.assert_close(out[:valid], q[:valid] + 1)
+    assert (out[valid:] == -99).all()
+    if strided:
+        assert (backing[:, 1::2] == -99).all()
+    if wants_lse:
+        torch.testing.assert_close(result[1][:, :valid], torch.full((4, valid), 3.))
+        assert result[2] is aux

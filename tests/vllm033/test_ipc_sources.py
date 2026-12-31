@@ -702,6 +702,159 @@ def test_zero_copy_requires_worker_guard(pair, tmp_path, monkeypatch, fallback):
             client.load_model(pair.runtime, pair.config)
 
 
+def _qwen3_vl_moe_config(cfg):
+    cfg.hf_text_config = NS(model_type="qwen3_vl_moe_text", tie_word_embeddings=True)
+    cfg.hf_config = NS(model_type="qwen3_vl_moe", tie_word_embeddings=False,
+                       architectures=["Qwen3VLMoeForConditionalGeneration"],
+                       text_config=cfg.hf_text_config)
+
+
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+def test_qwen3_vl_moe_forwarded_embeddings(pair, tmp_path, monkeypatch, mode):
+    from hcu_vllm_das.qwen3_vl_tie_embeddings import _forward_to_text_config
+
+    torch.save({"w": torch.ones(1)}, tmp_path / "model.bin")
+    _qwen3_vl_moe_config(pair.config)
+    request = copy.deepcopy(pair.config)
+
+    def construct(cfg):
+        _forward_to_text_config(cfg.hf_config)
+        return _tiny_lm(cfg.hf_text_config.tie_word_embeddings)
+
+    pair.loader.create_model = lambda *a: construct(pair.config)
+    owner, client = pair.start(mode=mode)
+    assert owner.cache_key.tie_word_embeddings == (False, True, True, False)
+    assert owner.model.lm_head.weight is not owner.model.model.embed_tokens.weight
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(ipc_loader.native, "process_weights_after_loading", lambda *a: None)
+    monkeypatch.setattr(client, "_watch_daemon", lambda: None)
+    monkeypatch.setattr(client, "_send_release", lambda: None)
+    for module in (ipc_loader, ipc_loader.native):
+        monkeypatch.setattr(module, "get_current_vllm_config", lambda: pair.runtime)
+
+    if mode == "zero_copy":
+        # CPU socket serialization copies tensors. Reopen each device handle
+        # as the same producer storage on both initial mapping and reload.
+        request_state = client._request_state
+
+        def shared_state(cache_key, *, is_reload=False):
+            state = request_state(cache_key, is_reload=is_reload)
+            for name, entry in state.entries.items():
+                entry.rebuild = lambda device_index, name=name: owner.model.get_parameter(name).detach()
+            return state
+
+        monkeypatch.setattr(client, "_request_state", shared_state)
+        copy_tensor = torch.Tensor.copy_
+        shared = {p.data_ptr() for p in owner.model.parameters()}
+
+        def private_copy(tensor, *args, **kwargs):
+            assert tensor.data_ptr() not in shared, "shared IPC write"
+            return copy_tensor(tensor, *args, **kwargs)
+
+    # Two fresh consumers must both negotiate the unmodified request.
+    for attempt in range(2):
+        cfg = pair.runtime.model_config = copy.deepcopy(request)
+        if attempt == 0:
+            def fail_after_forward(**kw):
+                model = construct(cfg)
+                cfg.word_embeddings_untied_by_checkpoint = True
+                return model
+
+            monkeypatch.setattr(ipc_loader.native, "initialize_model", fail_after_forward)
+            with pytest.raises(CacheConfigMismatchError, match="tie_word_embeddings"):
+                client.load_model(pair.runtime, cfg)
+            assert client._cache_key is None
+            assert cfg.hf_text_config.tie_word_embeddings is True
+            assert not hasattr(cfg, "word_embeddings_untied_by_checkpoint")
+
+        monkeypatch.setattr(ipc_loader.native, "initialize_model", lambda **kw: construct(cfg))
+        target = client.load_model(pair.runtime, cfg)
+        assert target.lm_head.weight is not target.model.embed_tokens.weight
+        assert target._hcu_ipc_layout.tie_word_embeddings == (False, False, False, False)
+        before = {name: (p.data_ptr(), p.detach().clone()) for name, p in target.named_parameters()}
+        for name, source in owner.model.named_parameters():
+            address, value = before[name]
+            assert torch.equal(value, source)
+            assert (address == source.data_ptr()) == (mode == "zero_copy")
+            if mode == "copy":
+                with torch.inference_mode():
+                    source.add_(1)
+
+        cfg.hf_text_config.tie_word_embeddings = True
+        with pytest.raises(CacheConfigMismatchError, match="tie_word_embeddings"):
+            client.load_weights(target, cfg)
+        for name, (address, value) in before.items():
+            assert target.get_parameter(name).data_ptr() == address
+            assert torch.equal(target.get_parameter(name), value)
+
+        cfg.hf_text_config.tie_word_embeddings = False
+        with monkeypatch.context() as patch:
+            if mode == "zero_copy":
+                patch.setattr(torch.Tensor, "copy_", private_copy)
+            client.load_weights(target, cfg)
+        for name, (address, value) in before.items():
+            assert target.get_parameter(name).data_ptr() == address
+            expected = value if mode == "zero_copy" else value + 1
+            assert torch.equal(target.get_parameter(name), expected)
+            assert torch.equal(owner.model.get_parameter(name), expected)
+
+    # A different original request is not interchangeable, even if its
+    # constructor would have produced the same layout.
+    cfg.hf_text_config.tie_word_embeddings = False
+    with pytest.raises(CacheConfigMismatchError, match="tie_word_embeddings"):
+        client.load_model(pair.runtime, cfg)
+    cfg.hf_text_config.tie_word_embeddings = True
+    monkeypatch.setattr(ipc_loader.native, "initialize_model", lambda **kw: _tiny_lm(False))
+    with pytest.raises(CacheConfigMismatchError, match="tie_word_embeddings"):
+        client.load_model(pair.runtime, cfg)
+
+
+@pytest.mark.parametrize("case", ["plain", "distinct", "checkpoint", "missing", "post_load"])
+def test_qwen3_vl_moe_rejects_other_embedding_changes(pair, tmp_path, case):
+    from hcu_vllm_das.qwen3_vl_tie_embeddings import _forward_to_text_config
+
+    torch.save({"w": torch.ones(1)}, tmp_path / "model.bin")
+    cfg = pair.config
+    _qwen3_vl_moe_config(cfg)
+    if case == "plain":
+        cfg.hf_config.model_type = "qwen3_moe"
+        cfg.hf_config.architectures = ["Qwen3MoeForCausalLM"]
+    elif case == "distinct":
+        cfg.hf_text_config = copy.deepcopy(cfg.hf_config.text_config)
+    elif case == "checkpoint":
+        cfg.word_embeddings_untied_by_checkpoint = True
+    elif case == "post_load":
+        pair.loader.load_weights = lambda *a: setattr(cfg.hf_text_config, "tie_word_embeddings", True)
+    if case != "missing":
+        pair.loader.create_model = lambda *a: _forward_to_text_config(cfg.hf_config) or _tiny_lm(False)
+    with pytest.raises(RuntimeError, match="Embedding sharing changed"):
+        pair.start()
+    assert cfg.hf_config.text_config.tie_word_embeddings is True
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_qwen3_vl_moe_failed_load_restores_checkpoint_flag(pair, tmp_path, explicit):
+    from hcu_vllm_das.qwen3_vl_tie_embeddings import _forward_to_text_config
+
+    torch.save({"w": torch.ones(1)}, tmp_path / "model.bin")
+    cfg = pair.config
+    _qwen3_vl_moe_config(cfg)
+    if explicit:
+        cfg.word_embeddings_untied_by_checkpoint = False
+    pair.loader.create_model = lambda *a: _forward_to_text_config(cfg.hf_config) or _tiny_lm(False)
+    pair.loader.load_weights = lambda *a: setattr(cfg, "word_embeddings_untied_by_checkpoint", True)
+    with pytest.raises(RuntimeError, match="Embedding sharing changed"):
+        pair.start()
+    assert hasattr(cfg, "word_embeddings_untied_by_checkpoint") is explicit
+    assert getattr(cfg, "word_embeddings_untied_by_checkpoint", False) is False
+    assert cfg.hf_text_config.tie_word_embeddings is True
+
+    pair.loader.load_weights = lambda *a: None
+    owner, _ = pair.start()
+    assert owner.cache_key.tie_word_embeddings == (False, True, True, False)
+    assert cfg.hf_text_config.tie_word_embeddings is False
+
+
 @pytest.mark.parametrize("field", ["hf_text_config", "text_config", "checkpoint"])
 def test_effective_text_layout_is_in_key(pair, tmp_path, field):
     torch.save({"w": torch.ones(1)}, tmp_path / "model.bin")

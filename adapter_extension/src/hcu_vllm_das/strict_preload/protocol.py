@@ -348,6 +348,26 @@ def embedding_layout(config):
     )
 
 
+def constructed_embedding_layout(config):
+    """Predict the Qwen3-VL-MoE container's forwarding before construction.
+
+    Keep the request key unmodified. Transformers supplies True for an omitted
+    text flag, but Core and the guarded container forward the parent's False.
+    Never normalize the live flags during validation or in-place reload.
+    """
+    layout = embedding_layout(config)
+    hf = getattr(config, "hf_config", None)
+    text = getattr(config, "hf_text_config", None)
+    if (layout[0] is False and layout[1] is True and layout[2] is True
+            and layout[3] is False
+            and getattr(hf, "model_type", None) == "qwen3_vl_moe"
+            and getattr(hf, "architectures", None) == ["Qwen3VLMoeForConditionalGeneration"]
+            and getattr(text, "model_type", None) == "qwen3_vl_moe_text"
+            and text is getattr(hf, "text_config", None)):
+        return (False, False, False, False)
+    return layout
+
+
 def pp_layer_range(
     model_config: ModelConfig, pp_rank: int, pp_size: int,
 ) -> tuple[int, int, int] | None:

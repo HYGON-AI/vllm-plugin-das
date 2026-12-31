@@ -48,9 +48,17 @@ def _prefill_chunk(vendor: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
         cp_gather_cache(value[:, :, head, :], gathered_v[:, head, :],
                         table, cumulative, batch)
     output = kwargs["out"]
-    native_output = (output if output.is_contiguous() else torch.empty_like(
-        output, memory_format=torch.contiguous_format))
-    arguments = dict(kwargs, q=query.contiguous(), out=native_output,
+    # The vendor wrapper reads a device predicate with .item() when the
+    # packed row count equals the batch. That shape also admits ragged
+    # lengths such as [2, 0]. Keep cu_seqlens authoritative and reserve
+    # one unused row, just as the gathered K/V already have tile padding.
+    pad_query = query.shape[0] == batch
+    if pad_query:
+        query = torch.cat((query, query.new_zeros((1, *query.shape[1:]))))
+    else:
+        query = query.contiguous()
+    native_output = output if not pad_query and output.is_contiguous() else torch.empty_like(query)
+    arguments = dict(kwargs, q=query, out=native_output,
                      cu_seqlens_q=kwargs["cu_seqlens_q"].contiguous(),
                      k=gathered_k.to(query.dtype),
                      v=gathered_v.to(query.dtype), cu_seqlens_k=cumulative)
@@ -62,7 +70,13 @@ def _prefill_chunk(vendor: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
     result = vendor(**arguments)
     produced = result[0] if isinstance(result, tuple) else result
     if produced.data_ptr() != output.data_ptr():
-        output.copy_(produced)
+        # Any temporary output can contain unwritten rows, even when Q did
+        # not need an extra row. Only copy the device-side valid prefix.
+        rows = torch.arange(output.shape[0], device=output.device)
+        valid = rows < arguments["cu_seqlens_q"][-1:]
+        torch.where(valid[:, None, None], produced[:output.shape[0]], output, out=output)
+    if pad_query and isinstance(result, tuple):
+        return (output, result[1][:, :output.shape[0]].contiguous(), *result[2:])
     if isinstance(result, tuple):
         return (output, *result[1:])
     return output

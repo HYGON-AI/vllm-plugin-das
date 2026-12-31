@@ -42,15 +42,37 @@ def poison_allocations():
 @pytest.mark.parametrize("layout", ("LBHNC", "LBNHC"))
 @pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16))
 @pytest.mark.parametrize("heads,kv_heads,dim", (
-    (8, 2, 64), (8, 2, 128), (8, 2, 192), (8, 2, 256), (32, 4, 128),
+    (8, 2, 64), (8, 2, 128), (8, 2, 192), (8, 2, 256), (32, 4, 128), (24, 4, 256),
 ))
 @pytest.mark.parametrize("nq,chunked,wants_lse", (
     ((3, 11), False, True), ((1, 1), False, False),
-    ((1, 1), False, True), ((3, 11), True, True), ((0, 14), True, True)))
-@torch.inference_mode()
+    ((1, 1), False, True), ((3, 11), True, True), ((0, 14), True, True),
+    ((2, 0), False, True)))
 def test_native_e4m3_writer_reader_graph(
     monkeypatch, poison_allocations, layout, dtype, heads, kv_heads, dim,
     nq, chunked, wants_lse,
+):
+    ragged = ((1, 1), (0, 1), (0, 0), (1, 0), (0, 2)) if nq == (2, 0) else ()
+    _check_writer_reader_graph(monkeypatch, layout, dtype, heads, kv_heads, dim,
+                               nq, chunked, wants_lse, ragged=ragged)
+
+
+@pytest.mark.parametrize("chunked", (False, True), ids=("direct", "chunked"))
+@pytest.mark.parametrize("strided", (False, True), ids=("contiguous", "strided"))
+def test_native_e4m3_padded_prefill_graph(monkeypatch, poison_allocations, chunked, strided):
+    # Four captured rows for two sequences. Retain max_q=3 through an empty
+    # replay, then refill from the second sequence with a different boundary.
+    _check_writer_reader_graph(
+        monkeypatch, layout="LBHNC", dtype=torch.bfloat16, heads=24, kv_heads=4, dim=256,
+        nq=(3, 1), chunked=chunked, wants_lse=True, strided=strided,
+        ragged=((2, 1), (1, 1), (0, 0), (0, 1), (1, 3)),
+    )
+
+
+@torch.inference_mode()
+def _check_writer_reader_graph(
+    monkeypatch, layout, dtype, heads, kv_heads, dim, nq, chunked, wants_lse,
+    *, ragged, strided=False,
 ):
     import vllm._C_stable_libtorch  # noqa: F401
     if chunked:
@@ -79,7 +101,11 @@ def test_native_e4m3_writer_reader_graph(
     ks = torch.tensor(key_scales, device="cuda")
     vs = torch.tensor(value_scales, device="cuda")
     slots = [torch.empty(n, device="cuda", dtype=torch.int64) for n in nk]
-    output = torch.empty_like(q)
+    if strided:
+        backing = torch.full((q.shape[0], 2 * heads, dim), 99, device=q.device, dtype=dtype)
+        output = backing[:, ::2]
+    else:
+        output = torch.empty_like(q)
     lse = []
     def run():
         for b, n in enumerate(nk):
@@ -94,11 +120,14 @@ def test_native_e4m3_writer_reader_graph(
             return_softmax_lse=wants_lse)
         assert (result[0] if isinstance(result, tuple) else result) is output
         if wants_lse:
-            assert isinstance(result, tuple) and result[1].shape == (heads, sum(nq))
+            assert isinstance(result, tuple) and result[1].shape == (heads, q.shape[0])
             lse[:] = [result[1]]
     def check():
         if lse:
-            assert bool(torch.isfinite(lse[0]).all())
+            assert bool(torch.isfinite(lse[0][:, :sum(nq)]).all())
+        assert bool((output[sum(nq):] == -99).all())
+        if strided:
+            assert bool((backing[:, 1::2] == 99).all())
         start = 0
         for b, n in enumerate(nq):
             quant_k = (keys[b].float() / ks[b, :, None]).clamp(-448, 448).to(torch.float8_e4m3fn)
@@ -132,8 +161,12 @@ def test_native_e4m3_writer_reader_graph(
     graph_lse = tuple(lse)
     pointers = [x.data_ptr() for x in (q, packed, table, cu, lengths, ks, vs, output)]
     previous = output.clone()
-    for wave in range(2):
-        if chunked:
+    # Keep the captured capacity while shrinking and regrowing the valid prefix.
+    for wave in range(len(ragged) or 2):
+        if ragged:
+            nq = ragged[wave]
+            cu.copy_(torch.tensor([0, nq[0], sum(nq)], device=q.device, dtype=cu.dtype))
+        elif chunked:
             # Keep addresses and static maxima, change actual query boundaries
             # and KV lengths. Include empty query rows in the 14-token case.
             nq = (7, 7) if wave == 0 else (max_q, 14 - max_q)
@@ -145,13 +178,17 @@ def test_native_e4m3_writer_reader_graph(
             k.copy_(torch.randn_like(k)); v.copy_(torch.randn_like(v))
         ks.add_(.125); vs.add_(.125)
         table.copy_(table.flip(1))
+        output.fill_(-99)
         graph.replay(); torch.cuda.synchronize()
         lse[:] = graph_lse
         assert not torch.equal(output, previous)
         check()
         observed = output.clone()
+        output.fill_(-99)
         run(); torch.cuda.synchronize()
         assert torch.equal(output, observed)
+        if strided:
+            assert bool((backing[:, 1::2] == 99).all())
         assert pointers == [x.data_ptr() for x in (q, packed, table, cu, lengths, ks, vs, output)]
         previous = observed
 
