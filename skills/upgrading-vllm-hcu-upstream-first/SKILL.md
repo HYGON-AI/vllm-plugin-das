@@ -395,6 +395,16 @@ the master switch, default graph and long prompts on the installed packages.
   both and the standalone MTP reader with
   `python -m pytest -q tests/vllm036/test_indexer_weights_cpu.py`. Preserve
   the original stream when custom ops are disabled or Core owns the scale.
+  Include SlimQuant and compressed-tensors in the load-plan matrix. Record
+  the cold load before planning. Test real shared rows of `wk_weights_proj`,
+  separate allocations and multimodal remapping. A successful plan build
+  alone misses errors in how Core credits writes to shared storage. Check
+  the fused BF16 rows and storage address after two updates with different
+  scales. Omit `weights_proj` in between, require Core to reject the missing
+  parameter, then retry with the same plan. Keep unrelated direct writes.
+  For remapped layers, check ownership at the final module path. Test the
+  GLM Loop coda and damp gates on plan reuse. Planning must never satisfy
+  the model's per-update validation.
 - Report loading, first forward, graph capture, generation and MTP acceptance
   separately. A completed weight load alone does not qualify a topology.
 

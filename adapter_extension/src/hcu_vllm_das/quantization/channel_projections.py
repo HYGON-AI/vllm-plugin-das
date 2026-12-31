@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Read channel-FP8 checkpoints for projections consumed as dense weights."""
+"""Load per-channel projections consumed as dense weights."""
 from __future__ import annotations
 
 import re
@@ -18,11 +18,17 @@ def _dense_weight(name, weight, scale, dtype):
             or scale.dtype != torch.float32
             or scale.shape not in ((weight.shape[0],), (weight.shape[0], 1))):
         raise ValueError(f"{name}: expected FP8 [N,K] and one FP32 scale per row")
+    return dequantize_channel_rows(weight, scale, dtype)
+
+
+def dequantize_channel_rows(weight: torch.Tensor, scale: torch.Tensor,
+                            dtype: torch.dtype) -> torch.Tensor:
+    """Convert a validated FP8 or INT8 matrix with one scale per output row."""
     # Stage the cast and apply the scale in the same bounded FP32 buffer.
     # Both inputs write to scratch, so Core's load planner routes both through
     # load_weights instead of losing the scale behind a fused expression.
     output = torch.empty_like(weight, dtype=dtype)
-    scale = scale.view(-1, 1).to(weight.device)
+    scale = scale.view(-1, 1).to(device=weight.device, dtype=torch.float32)
     chunk_rows = 4096
     scratch = torch.empty(
         (min(weight.shape[0], chunk_rows), weight.shape[1]),

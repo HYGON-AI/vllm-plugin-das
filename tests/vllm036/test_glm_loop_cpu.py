@@ -277,6 +277,69 @@ def test_loop_draft_can_skip_target_half_pair_before_remapping(monkeypatch, orph
         model.load_weights([(draft + "weight", weight), leftover])
 
 
+@torch.no_grad()
+def test_loop_load_plan_preserves_coda_and_gate_ownership(monkeypatch):
+    from hcu_vllm_das.models.glm_loop.hcu import model
+    from vllm.distributed.weight_transfer.base import ParamMeta
+    from vllm.model_executor.model_loader import reload, utils
+    from vllm.model_executor.model_loader.reload import direct, lifecycle
+
+    def load(self, weights):
+        loaded = set()
+        for name, tensor in weights:
+            self.get_parameter(name).copy_(tensor)
+            loaded.add(name)
+        return loaded
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setattr(lifecycle, "_weight_update_active", False)
+    monkeypatch.setattr(model.DeepseekV32ForCausalLM, "load_weights", load)
+    monkeypatch.setattr(utils, "process_weights_after_loading",
+                        lambda reader, *_: reader.process_weights_after_loading())
+    cls = model.GlmLoopForCausalLM
+    reader = object.__new__(cls)
+    torch.nn.Module.__init__(reader)
+    reader.quant_config = None
+    module = reader.model = torch.nn.Module()
+    module.loop_layout = expand_glm_loop_config(text_config())
+    module.loop_damp_gates = torch.nn.ModuleList([torch.nn.Linear(3, 1) for _ in range(2)])
+    idx = module
+    for part in "layers.82.self_attn.indexer".split("."):
+        idx.add_module(part, torch.nn.Module())
+        idx = getattr(idx, part)
+    fused = torch.zeros(3, 3, dtype=torch.bfloat16)
+    for name, rows in (("wk", fused[:2]), ("weights_proj", fused[2:])):
+        layer = torch.nn.Module()
+        layer.weight = torch.nn.Parameter(rows, requires_grad=False)
+        idx.add_module(name, layer)
+    prefix = "model.layers.54.self_attn.indexer."
+    inputs = {prefix + "wk.weight": torch.ones(2, 3, dtype=torch.int8),
+              prefix + "wk.weight_scale": torch.ones(2, 1),
+              prefix + "weights_proj.weight": torch.ones(1, 3, dtype=torch.bfloat16)}
+    inputs.update({f"loop_region_gate_1_{n}": torch.ones_like(t)
+                   for n, t in module.loop_damp_gates.named_parameters()})
+    direct.track_loaded_params(reader)
+    reader.load_weights(inputs.items())
+    direct.record_checkpoint_layout(reader)
+    reader.process_weights_after_loading()
+    for step in (1, 2):
+        reload.start_reload(reader)
+        if step == 1:
+            metadata = [ParamMeta(k, v.dtype, tuple(v.shape)) for k, v in inputs.items()]
+            plan = reload.plan_loads(reader, metadata)
+            assert plan.get_dest(prefix + "weights_proj.weight") is None
+            assert all(plan.get_dest(k) is None for k in inputs if k.startswith("loop_region_gate_"))
+        reader._hcu_ple_weight_update("start")
+        inputs[prefix + "wk.weight_scale"].fill_(step)
+        inputs["loop_region_gate_1_1.bias"].fill_(-step)
+        reload.load_planned(reader, plan, inputs.items())
+        reader._hcu_ple_weight_update("validate")
+        reload.finish_reload(reader, NS(), torch.device("cpu"))
+        reader._hcu_ple_weight_update("end")
+        assert module.loop_damp_gates[1].bias.item() == -step
+        assert torch.all(fused[:2] == step) and torch.all(fused[2:] == 1)
+
+
 @pytest.mark.parametrize("draft", [True, False])
 @pytest.mark.parametrize("scale_first", [True, False])
 def test_loop_update_pairs_before_remapping(monkeypatch, draft, scale_first):

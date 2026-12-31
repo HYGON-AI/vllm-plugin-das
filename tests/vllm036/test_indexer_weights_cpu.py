@@ -148,6 +148,136 @@ def test_slimquant_w4a8_bf16_indexer(monkeypatch, layer, scale_first, source):
     assert model.load_weights(pair)[key + "_scale"] is scale
 
 
+@pytest.mark.parametrize("source", ["root", "text", "compression", "ct"])
+@pytest.mark.parametrize("scale_first", [False, True])
+@pytest.mark.parametrize("layout,shape", [
+    ("shared", (2, 3)), ("shared", (128, 6144)), ("separate", (2, 3)), ("mapped", (2, 3)),
+])
+@torch.no_grad()
+def test_indexer_load_plan(monkeypatch, source, scale_first, layout, shape):
+    """Build before the first callback. Keep the cold-start completeness check."""
+    from vllm.distributed.weight_transfer import nccl_engine as nccl
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+        CompressedTensorsConfig,
+    )
+    from vllm.model_executor.layers.sparse_attn_indexer import fuse_indexer_wk_weights_proj
+    from vllm.model_executor.model_loader import utils
+    from vllm.model_executor.model_loader.reload import direct, lifecycle
+    from vllm.models.glm5next.common.model import Glm5NextForConditionalGeneration
+    from hcu_vllm_das.slimquant import SlimQuantConfig
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setattr(lifecycle, "_weight_update_active", False)
+    monkeypatch.setattr(nccl, "worker_init_process_group", lambda *args: NS())
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: None)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    rows, cols = shape
+    prefix = "model.layers.0.self_attn.indexer."
+    mapper = Glm5NextForConditionalGeneration.hf_to_vllm_mapper if layout == "mapped" else None
+    target = prefix
+    if mapper is not None:
+        prefix = prefix.replace("model.", "model.language_model.")
+        target = "language_model.model.layers.0.self_attn.indexer."
+    key, proj = prefix + "wk.weight", prefix + "weights_proj.weight"
+    scale = key + "_scale"
+
+    class ReplicatedLinear(torch.nn.Module):
+        quant_method = None
+
+    class Reader(torch.nn.Module):
+        def load_weights(self, weights):
+            loaded = set()
+            if mapper is not None:
+                weights = mapper.apply(weights)
+            for name, weight in weights:
+                self.get_parameter(name).copy_(weight)
+                loaded.add(name)
+            return loaded
+
+    bridge._bind_core_loader(Reader)
+    model = Reader()
+    if source == "ct":
+        cfg = _grouped_config("mixed-precision")
+        cfg["config_groups"]["wk"]["targets"] = [prefix + "wk"]
+        model.config = NS(quantization_config=cfg)
+        model.quant_config = CompressedTensorsConfig.from_config(cfg)
+    else:
+        cfg = {"activation_scheme": "dynamic", "quant_method": "slimquant_w4a8"}
+        model.config = {
+            "root": NS(quantization_config=cfg),
+            "text": NS(text_config=NS(quantization_config=cfg)),
+            "compression": NS(compression_config=cfg),
+        }[source]
+        model.quant_config = SlimQuantConfig.from_config(cfg)
+    if mapper is not None:
+        model.hf_to_vllm_mapper = mapper
+        model.quant_config.apply_vllm_mapper(mapper)
+    idx = model
+    for part in target.rstrip(".").split("."):
+        idx.add_module(part, torch.nn.Module())
+        idx = getattr(idx, part)
+    # Core exposes two checkpoint parameters as views of one fused allocation.
+    fused = torch.zeros(rows + 1, cols, dtype=torch.bfloat16)
+    idx.wk_weights_proj = NS(weight=fused)
+    idx.wk, idx.weights_proj = ReplicatedLinear(), ReplicatedLinear()
+    for layer, part in ((idx.wk, fused[:rows]), (idx.weights_proj, fused[rows:])):
+        layer.weight = torch.nn.Parameter(part.clone() if layout == "separate" else part,
+                                          requires_grad=False)
+    model.norm = torch.nn.Parameter(torch.zeros(cols, dtype=torch.bfloat16), requires_grad=False)
+    monkeypatch.setattr(utils, "process_weights_after_loading",
+                        lambda *_: fuse_indexer_wk_weights_proj(idx))
+    direct.track_loaded_params(model)
+    model.load_weights([(key, torch.zeros_like(idx.wk.weight)),
+                        (proj, torch.zeros_like(idx.weights_proj.weight)),
+                        ("norm", torch.zeros_like(model.norm))])
+    direct.record_checkpoint_layout(model)
+    config = NS(model_config=NS(dtype=torch.bfloat16), parallel_config=NS())
+    engine = nccl.NCCLWeightTransferEngine(NS(backend="nccl"), config, torch.device("cpu"), model)
+    metadata = [(key, "int8", list(shape)), (scale, "float32", [rows, 1])]
+    if scale_first:
+        metadata.reverse()
+    metadata.extend([(proj, "bfloat16", [1, cols]), ("norm", "bfloat16", [cols])])
+    engine.init_transfer_engine(nccl.NCCLWeightTransferInitInfo(
+        master_address="localhost", master_port=12345, rank_offset=1, world_size=2,
+        use_load_plan=True, metadata=metadata))
+    previous = None
+    for step in (1, 2, 3):
+        before = fused.clone()
+        engine.start_weight_update()
+        plan = engine._plan
+        assert plan is not None and (previous is None or plan is previous)
+        assert plan.get_dest(key) is None and plan.get_dest(scale) is None
+        if layout == "separate":
+            assert plan.get_dest(proj)
+        else:
+            assert plan.get_dest(proj) is None
+        assert plan.get_dest("norm") and torch.equal(fused, before)
+        model._hcu_ple_weight_update("start")
+        tensors = {key: torch.arange(rows * cols).view(shape).to(torch.int8) - 3,
+                   scale: torch.linspace(0.1, 0.7, rows)[:, None] * step,
+                   proj: torch.full((1, cols), -step, dtype=torch.bfloat16),
+                   "norm": torch.full((cols,), step, dtype=torch.bfloat16)}
+        for name, dtype, size in metadata:
+            if step == 2 and name == proj:
+                continue
+            engine.model_update_group.broadcast = lambda buf, t=tensors[name], **kw: buf.copy_(t)
+            engine.receive_weights(nccl.NCCLWeightTransferUpdateInfo(
+                names=[name], dtype_names=[dtype], shapes=[size]))
+        model._hcu_ple_weight_update("validate")
+        if step == 2:
+            with pytest.raises(RuntimeError, match=r"did not load.*weights_proj"):
+                engine.finish_weight_update()
+            model._hcu_ple_weight_update("abort")
+            continue
+        engine.finish_weight_update()
+        model._hcu_ple_weight_update("end")
+        assert idx.wk_weights_proj.weight.data_ptr() == fused.data_ptr()
+        expected = (tensors[key].float() * tensors[scale]).bfloat16()
+        assert torch.equal(fused, torch.cat([expected, tensors[proj]]))
+        assert torch.equal(model.norm, tensors["norm"])
+        previous = plan
+
+
 @pytest.mark.parametrize("explicit", [{}, {"quant_method": "fp8"}])
 def test_indexer_quantization_config_precedence(monkeypatch, explicit):
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")

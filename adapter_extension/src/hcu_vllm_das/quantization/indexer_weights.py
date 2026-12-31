@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterable, Iterator
 
 import torch
 
+from .channel_projections import dequantize_channel_rows
 from .ct_w4a8_schema import has_channel_w4a8_group, schema_matches
 
 
@@ -31,13 +32,39 @@ def bf16_indexer_weights(
     return _join(weights, selected, update.source if update is not None else None)
 
 
-def _join(weights, selected, update):
+def indexer_plan_input(model, name, tensor, mapper=None):
+    """Let Core credit a shared weights_proj write to its own parameter."""
+    if not name.endswith(".indexer.weights_proj.weight") or not tensor.is_meta:
+        return tensor
+    if mapper is not None:
+        mapped = mapper.apply_list([name])
+        if len(mapped) != 1:
+            return tensor
+        name = mapped[0]
+    try:
+        indexer = model.get_submodule(name.removesuffix(".weights_proj.weight"))
+        wk, proj = indexer.wk.weight, indexer.weights_proj.weight
+    except AttributeError:  # e.g. a layer on a different pipeline stage
+        return tensor
+    # Core 0.36 attributes direct writes to the first name in each storage.
+    # A non-view operation on the zero-data planning trace selects the
+    # standard load_weights fallback without cloning any received tensor.
+    if (isinstance(wk, torch.Tensor) and isinstance(proj, torch.Tensor)
+            and wk.untyped_storage() is proj.untyped_storage()):
+        return tensor.clone()
+    return tensor
+
+
+def _join(weights, selected, update, model=None):
     """Join only INT8 wk pairs. Core filters other stages later in the stream."""
     state = update if update is not None else _Pairs()
     pending, native_scales = state.pending, state.native_scales
     for name, tensor in weights:
         scale = name.endswith(".indexer.wk.weight_scale")
         if not (scale or name.endswith(".indexer.wk.weight")):
+            if model is not None and tensor.is_meta:
+                mapper = getattr(model, "hf_to_vllm_mapper", None)
+                tensor = indexer_plan_input(model, name, tensor, mapper)
             yield name, tensor
             continue
         key = name.removesuffix("_scale")
@@ -71,7 +98,7 @@ def _join(weights, selected, update):
                 or factors.shape != (matrix.shape[0], 1)):
             raise ValueError(f"expected a per-output-channel scale for {key}")
         # The upstream post-load hook fuses wk with its BF16 weights_proj.
-        yield key, (matrix.float() * factors.to(matrix.device, torch.float32)).bfloat16()
+        yield key, dequantize_channel_rows(matrix, factors, torch.bfloat16)
     if update is None:
         state.validate()
 
@@ -210,7 +237,7 @@ def _bind_core_loader(owner):
         update = getattr(self, "_hcu_indexer_update", None)
         selected = update.selected if update is not None else _selection(self)
         if selected is not None:
-            weights = _join(weights, selected, update.core if update is not None else None)
+            weights = _join(weights, selected, update.core if update is not None else None, self)
         return original(self, weights)
 
     load_weights._hcu_indexer_int8 = True

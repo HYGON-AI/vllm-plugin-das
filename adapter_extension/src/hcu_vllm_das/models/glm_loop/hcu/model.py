@@ -41,7 +41,11 @@ from hcu_vllm_das.models.glm_loop.common.layout import (
 )
 from hcu_vllm_das.models.glm_loop.common.mrope import GlmLoopTextMRoPE
 from hcu_vllm_das.models.glm_loop.common.mxfp8 import remap_mxfp8_scales
-from hcu_vllm_das.quantization.indexer_weights import bf16_indexer_weights, with_indexer_updates
+from hcu_vllm_das.quantization.indexer_weights import (
+    bf16_indexer_weights,
+    indexer_plan_input,
+    with_indexer_updates,
+)
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
@@ -407,21 +411,31 @@ class GlmLoopForCausalLM(DeepseekV32ForCausalLM, GlmLoopTextMRoPE):
             check_glm_loop_gate_weights(layout, loaded)
 
     def _hcu_ple_weight_update(self, action):
-        # A missing indexer partner can abort after load_weights returned.
-        if action == "abort":
+        # Only count this update, never the planning trace or an aborted pass.
+        if action in ("start", "abort"):
             self.__dict__.pop("_glm_loop_loaded", None)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         layout = cast(GlmLoopHCUModel, self.model).loop_layout
-        remapped = (
-            (new_name, tensor)
+
+        def remapped():
             for name, tensor in bf16_indexer_weights(
                 remap_mxfp8_scales(weights, self.quant_config), model=self
-            )
-            if (new_name := remap_glm_loop_weight_name(name, layout)) is not None
-        )
+            ):
+                target = remap_glm_loop_weight_name(name, layout)
+                if target is None:
+                    continue
+                if tensor.is_meta:
+                    # Gate validation needs the names returned by load_weights
+                    # on every update. Resolve shared views after the coda shift.
+                    if target.startswith("model.loop_damp_gates."):
+                        tensor = tensor.clone()
+                    else:
+                        tensor = indexer_plan_input(self, target, tensor)
+                yield target, tensor
+
         try:
-            loaded = super().load_weights(remapped)
+            loaded = super().load_weights(remapped())
         except BaseException:
             self.__dict__.pop("_glm_loop_loaded", None)
             raise
