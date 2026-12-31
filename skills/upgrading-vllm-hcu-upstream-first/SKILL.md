@@ -13,6 +13,42 @@ against the declared release. Never derive a trusted checkout from PR code,
 the Plugin build suffix, a moving tag or an unrelated image. Upgrade the
 reviewed metadata and test inventory together.
 
+## Verify shared paths before reporting model coverage
+
+Gate optional transforms at the shared execution point. With
+`VLLM_HCU_USE_CUSTOM_OPS=0`, check the actual fallback inputs and outputs for
+both prefill and decode, including a previously selected graph scope. A G12
+reader must receive the original head count and untrimmed indices on rollback.
+Keep mandatory dtype conversions, validation and cleanup active.
+
+Run the Qwen4 Core HiSparse handle cases in the shared QSA device suite on both
+gfx936 and gfx938. Read the KV dtype from Adapter's architecture map and check
+the actual FlashAttention call, including the padded head count and index width.
+Change the input after capture and verify both a page miss and a hit. Keep
+tests specific to E5M2 storage in their own suite.
+
+Keep one change set per repository on the requested base. Verify the installed
+wheel and PR revision before comparing a known working model with the failing
+one. Separate weight identity, frontend, parallel layout and sampling. Count
+each weight once across retries. Publish clean launch commands and the original
+failures alongside the reruns. Update this skill and the review checklist when
+an upgrade exposes another shared contract.
+
+* Reuse the FP8 reader for ordinary QSA and Core HiSparse. Preserve Core's full
+  logical indices for residency and mapping. Exercise physical decode, staged
+  prefill and mixed batches. Verify 8-to-12 padding on eligible G12 calls and
+  the bounded index width at the actual reader. Never infer a replay bound
+  from the current indexer length. Check unchanged rows and per-layer scales.
+* Check the effective DSpark MoE request on both quantization paths. Inherit
+  only an absent override. Exercise explicit auto and conflicting target and
+  draft choices. Preserve the target configuration.
+* Keep the native Rust service and diagnostic Worker runs separate. Record
+  requested graph mode, any Worker downgrade, dispatch counts during evaluation
+  and shutdown. If Core disables piecewise capture, first verify the model's
+  eager breaks. Test the official VLLM_USE_BREAKABLE_CUDAGRAPH switch in a
+  separate run. Record the change in automatic context length as well as
+  accuracy. Never apply a single-model experiment as a global default.
+
 ## Preserve multimodal serving by default
 
 Check the checkpoint, processor and Core for supported modalities. Keep the
@@ -87,6 +123,27 @@ Verify the target independently before enabling a separate DSpark draft.
 Keep `ling3` reasoning and tools. Confirm the actual language-layer backend,
 graph dispatch, long sparse requests, and HumanEval for the installed model.
 Do not infer W4A8 support from an FP8 recipe or from a passing config probe.
+
+## Check projection storage before reusing a quantized recipe
+
+Compare the actual weight and scale keys, shapes and dtypes in every target
+and draft shard. The same channel-FP8 configuration can store grouped output
+projections and vocabulary heads in BF16 or FP8. Check the consumer's layout
+before applying a linear scheme. For dense consumers, pair FP8 rows with their
+own scales before Core renames the weights. Test both shard orders, incomplete
+pairs and unchanged dense weights. Keep conversion out of graph replay.
+For live updates, test both single-tensor callbacks and packed chunks on
+the target and draft. Keep pending pairs local to the selected model and
+update. Retain independent copies when receive buffers can be reused.
+Validate after the last receive, then clear state on success or abort.
+An incomplete offline iterator must still fail immediately.
+For paired inputs, exercise Core's first target update with use_load_plan
+both enabled and disabled. Verify that both tensors use the full-tensor
+fallback, unrelated BF16 weights keep their direct destinations, and the
+same plan survives abort and retry. Check both metadata orders and avoid
+modifying the Core planner or silently discarding its manifest checks.
+Validate the exact checkpoint with the default graph and a separate draft
+acceptance window. A result for another checkpoint revision does not qualify it.
 
 ## Avoid redundant setup
 
@@ -165,7 +222,12 @@ Resolve each reader from the owner of its cache.
 For reasoning usage, compare every cumulative streaming prefix with the
 complete response. Include a prompt-opened span, a repeated opener, nested
 spans and a later generated span. Counts must never decrease. Keep native
-prompt-aware accounting when available.
+prompt-aware accounting when available. For models whose template opens
+reasoning, verify the rendered token IDs using the native tokenizer, including
+any token suffix. Compare usage with the first generated closing marker for
+a single open span. Check the disabled mode separately. Report structured
+reasoning presence and server token accounting independently. Retain failed
+usage evidence even when all generated answers pass.
 
 ### Mandatory AITER MoE dispatch rule
 
@@ -195,6 +257,17 @@ capture without successful execution as a local AITER kernel result.
 Run FP8 weights on gfx938 only in the current hardware pool.
 
 #### Packed channel W4A8
+
+For SlimQuant, the installed fused API selects a plan inside each call.
+Keep the original prepared weights, scale units and expert mapping. A tuning
+row can exist even though the installed binary rejects its GEMM1 prefill
+mode before launch. Share the CT row-splitting path only for this synchronous
+rejection on prepared MOE_C Marlin weights outside capture. Remember rejected
+row counts per prepared pair and reset them on IPC restore. Never retry a
+launch fault, GEMM2 error or new failure during capture. Compare a long
+prefill and changed-input graph replay with smaller native batches. Remove
+the compatibility path once supported AITER releases guarantee executable
+plans. Do not hardcode a model, mode number or serving batch limit.
 
 Resolve Core targets and ignores for every projection before considering
 aliases or selecting a backend. Keep `auto`, explicit `deep_gemm`, DP+EP and
@@ -358,6 +431,16 @@ the master switch, default graph and long prompts on the installed packages.
   both and the standalone MTP reader with
   `python -m pytest -q tests/vllm036/test_indexer_weights_cpu.py`. Preserve
   the original stream when custom ops are disabled or Core owns the scale.
+  Include SlimQuant and compressed-tensors in the load-plan matrix. Record
+  the cold load before planning. Test real shared rows of `wk_weights_proj`,
+  separate allocations and multimodal remapping. A successful plan build
+  alone misses errors in how Core credits writes to shared storage. Check
+  the fused BF16 rows and storage address after two updates with different
+  scales. Omit `weights_proj` in between, require Core to reject the missing
+  parameter, then retry with the same plan. Keep unrelated direct writes.
+  For remapped layers, check ownership at the final module path. Test the
+  GLM Loop coda and damp gates on plan reuse. Planning must never satisfy
+  the model's per-update validation.
 - Report loading, first forward, graph capture, generation and MTP acceptance
   separately. A completed weight load alone does not qualify a topology.
 
@@ -517,6 +600,15 @@ separate from the capacity and long-context checks.
 
 ### SlimQuant W4A8 storage
 
+Follow Core's checkpoint lookup order for sparse indexers. Read
+`quantization_config`, then `text_config.quantization_config`, then
+`compression_config`, advancing only when the prior value is absent or
+`None`. Check how Core constructed the local target and MTP
+`wk` layers. When Core rebuilt a layer in BF16 without a native scale,
+use the same INT8 selection rules as the linear loader, including exclusions
+and mixed-precision lists. Test both orders of the weight and per-row scale,
+missing pairs, and reload. Leave native scales and `wq_b` to Core.
+
 For the packed AITER backend, test Core's real `replace_parameter` with both
 raw views and a separately allocated shuffle. Core can retain the checkpoint
 storage. Check that each runtime weight uses the installed parameter storage,
@@ -527,6 +619,14 @@ R1 EP8 the two INT4 weights per layer and rank total 672 MiB at local geometry
 provider output. Test IPC restore separately and keep the legacy provider's
 existing eligibility and IPC restrictions. Use `--moe-backend aiter` for the
 packed test and record the auto result separately.
+
+For numbered experts on slow mounts, compare Core's
+`--enable-ep-weight-filter` against the same launch without filtering.
+Verify local expert placement, replicated scales, MTP and generation before
+recommending the flag. Respect incompatible static mappings and draft
+layouts. Record foreground load and readiness times separately from
+background prefetch. Multithreaded safetensors loading in 0.36 bypasses
+this per-expert filter.
 
 ### DSpark checkpoint loading
 
@@ -653,10 +753,12 @@ identity and Core fallback intact. For live vendor Triton, verify the
 actual return, changed-input graph parity and independent raw-weight CPU
 results. Report both absolute and normalized errors across implementations.
 
-Test DFly separately. A fuse012 draft with logit correction requires its
-own validation. Never rewrite it to slot0 or enable hidden correction to
-pass configuration checks. Record target generation and draft acceptance
-as independent results.
+Test Core's slot0 draft with hidden correction separately from fuse012
+with logit correction. Preserve the checkpoint's correction mode and
+Core validation. Record target generation and draft acceptance independently.
+For HY4 Flash with `fp8_ds_mla`, use Core's Flash MLA class for both
+ordinary and direct-projection sliding windows. Test both paths and
+keep the generic MLA sliding-window restriction intact.
 For [the 0.36 backport](../../docs/hy41_dfly_hcu.md), verify both
 compressed-tensors and HCU W4A8 targets on gfx938 and gfx936. On gfx936
 check the serialized CT groups in Core's model architecture config.
@@ -1404,6 +1506,11 @@ PP2 + MTP3 单独运行，保持默认图模式。核对两阶段 worker、Specu
 
 v0.36 的 Qwen4 QSA 从官方 qsa_indexer 取得元数据和缓存，沿用 get_kv_cache_config 的 manager_config，仅替换必要的 spec。图调度分别验按解码宽度和按 token 数索引的路径。HCU FP8 KV 匹配复用 Adapter 的 FP8_KV_DTYPE。架构匹配后还要检查本地算子可用性。配置测试、设备测试、模型精度分开记录。
 
+Qwen4 QSA 优先用 Core 的 `--attention-config.hisparse_config.auto_total_host_mem_gib`。
+沿用 Core 分页、预填充和换入管理。旧 `hcu_qwen4_hisparse` 仅供兼容，不同时启用。
+HCU 选点已展开，物理行号已计入页间填充。用非零偏移和非紧凑页复测，禁止二次展开或重复计算填充。
+对照相同权重、TP、KV 精度的开关两组。短请求和 HumanEval 通过后仍需另验主机换入字节、长上下文与 MTP。
+
 Qwen4 W8A8 先核对 Core 加载后的 `text_config.layer_types` 和 `indexer_n_heads`。
 正式架构 `Qwen4MoeForConditionalGeneration` 沿用 Core 的 Qwen4Exp 实现。
 用真实主注意力 builder 复测，长度取自 raw indexer，KV 页地址取自主层。
@@ -1419,6 +1526,14 @@ HiSparse 在捕图前同时绑定驻留解析和紧凑搬运算子。保留 Core
 仅当 Adapter 已选私有解析器且配套搬运可用时才使用同一套实现。
 分别测试冷缺页、命中、重写、捕图及改变输入后的重放，并记录实际载入的算子来源。
 验收服务另查 FULL 和 PIECEWISE 实际执行、热前缀与真实主机页搬运。
+投机解码按真实选点宽度和最大并集核算设备容量。只有 Core 明确拒绝该几何、
+总控开启且配套算子已验证时，才在当前索引组内切换实现。计划和失效仍归 Core。
+覆盖最大无重叠并集，回放时改变有效行数和选点，逐字节核对换入数据及无效行。
+将不依赖 KV 精度的 Core 回放用例放在 `tests/vllm036/test_core_hisparse_hcu.py`，
+同时纳入 gfx936 和 gfx938 设备测试。单独保留 gfx936 的 E5M2 读取用例。
+用字节行验证搬运只能证明驻留与回放正确，不能据此判定整模精度或服务换入通过。
+按当前 Core 的采集间隔跑足解码步数，再核对同一服务的缺页与主机到设备字节增量。
+区分预留容量、前缀命中和真实换入。强制长度的压测与自然停止的精度评测分开记录。
 
 Qwen4 W4A8、W8A8 的 Python 和 Rust 前端分别记录完整的 HumanEval 轮次。
 同一题分数变化时，先对齐用户提示、采样参数、模型、KV、MTP 和并发数。
@@ -1460,6 +1575,7 @@ HCU_AITER_AR=1 python -m torch.distributed.run --standalone --nproc_per_node=2 -
 3. 每个主要模型族先走默认图模式，再用相同权重、输入、预算、并行度做 eager 对照。Adapter 仓库运行 `python -m tools.vllm_model_suite --compare-graphs --manifest tests/manifests/vllm_frontends_v036.json --model-root /llm-models-2 --out results/graphs`。默认进程仅加官方 `--cudagraph-metrics` 采集证据。短预填充、解码、变更输入和长请求都要测。核对捕获完成、实际运行模式、FULL/PIECEWISE 调度计数和输出。降级、仅完成捕获、超时或缺少指标均须单列，不得计为双模式通过。统计反映调度次数，不能当作底层 HIP 图 launch 次数。
 4. MR 分开列出实际运行命令、硬件、两仓提交、对应结果与限制。HumanEval 32 题保留题号级记录，分数变化必须回查。算子图重放、模型图调度、端到端精度是三种独立证据。
 5. `--max-model-len -1` 和 `auto` 由官方做容量适配。普通启动可省略长度。专项验证分别覆盖完整上下文可容纳、受限 KV 池缩短、可扩展 KV 预热后二次计算。核对引擎决策、`/v1/models` 的最终正整数和长请求。用 Adapter 的 `python -m tools.vllm_model_suite --manifest tests/manifests/vllm_autofit_v036.json --model-root /models --out results/autofit`，只在缩短用例中单独施加 2 GiB KV 上限。
+6. 面向用户的命令优先使用 `--max-model-len -1`。即使开启自动适配，也要排查固定 KV 字节数、过小的 HiSparse 主机预算等间接上限。普通命令省略压力测试参数。启用 HiSparse 时按实际 KV 格式、并行布局和目标并发核算主机预算，比较开启前后的自动长度。若能容纳模型上限，优先验证完整窗口。自动适配不可用时再给出实测最大可用长度和限制原因。分别报告模型上限、服务上报长度和实际成功的最长输入。
 
 ### Kernel and loader checks on 0.36
 
@@ -1491,6 +1607,12 @@ device and collected cases, then compare the merged JUnit with the serial
 inventory for the same optional inputs. Keep qualification and distributed
 tests separate. Report per-rank coverage without counting repeated validation
 or the dedicated qualification subset as additional device cases.
+
+For a cancelled single-card job, check the last file start, completed
+file durations, and the runner allocation. Preserve fresh processes for
+import and Graph contracts. A partial progress line cannot replace a
+validated JUnit report. Check the timeout on the trusted workflow ref,
+including the parent job that waits for both device jobs.
 
 For V4.1 CT W4A8, resolve MegaMoE through `native_w4a8_provider()` and expert projections through `ct_w4a8_runtime.get_ops()`. Check the installed `deepgemm.mega` ABI and the tiled gate/up scales separately from standalone HIPC projections. The contiguous GEMM requires 128-row expert tiles and `hipc_channel_scale`. Keep the original channel scales for MegaMoE, which applies its own conversion.
 
@@ -1645,6 +1767,37 @@ execution. Keep its real-weight serving and full-evaluation gates separate.
 For V4 DeepEP auto transport and the Core breakable Graph boundary, read
 [transport ownership and gates](references/dsv4-deepep-auto-v033.md).
 Retain the official capture descriptors and the shared-expert replay lifetime.
+
+For V4 Pro mixed W4A8 on two HCU nodes, check the installed provider against
+the checkpoint before adapting any cookbook command. The current Pro route
+uses TP16 with local BoltOps experts and Core DSpark. Keep the target and
+draft graph records separate. Check the real prefill and decode dispatches
+after capture. A draft limited to FULL decode does not certify or invalidate
+the target's piecewise path. Keep user graph settings and the global switch
+authoritative. Exercise the Core default, explicit opt-out and eager separately.
+
+For V4 Pro TP16 on two nodes, compare the current cookbook with the
+installed communication library. Check `NCCL_GRAPH_MIXING_SUPPORT=1`
+on both ranks' launch environments when mixing captured and uncaptured
+collectives on this stack. Keep it scoped to the validated recipe. Check
+staggered prompts, eight concurrent requests and a full accuracy window.
+Capture completion and short arithmetic alone cannot establish correctness.
+If generation degrades, compare V4 ragged decode with Core's standalone
+inverse RoPE before changing expert selection or speculation.
+
+For hybrid KV groups, record the final API length and the tightest rank's
+post-warmup cache size. A physical block count spans several block sizes.
+Compare chunked prefill budgets under the same graph settings and check a
+cold long request before claiming support for a context length.
+
+Before invoking packed expert kernels, verify whether the sorter can index
+Core's padding sentinel safely. For sorters that require valid IDs, share
+`prepare_packed_provider_inputs` at the provider boundary. Preserve active
+routes and weights, assign unique unused IDs to padding, and zero fully
+inactive hidden rows. Keep Core padding enabled. Replay the same graph with
+all-padding, partial and valid rows. Retain a real service test with draft
+decoding and the normal capture range. A reduced capture cap or a mocked
+expert does not cover large batches, padding changes or actual kernel safety.
 
 For V4 mixed SlimQuant INT4 experts and INT8 attention/shared projections, read
 [the scoped implementation and qualification](references/dsv4-mixed-slimquant-v033.md).
@@ -2562,6 +2715,8 @@ Read the two Git commits and group findings by module and symbol. Conditional im
 
 ### HCU validation placement and native preload
 
+- For ordinary compressed-tensors channel FP8 MoE, use the common selector with the master switch and explicit AITER. Derive the local expert count from Core. With TP plus EP, Core gives each routed rank whole experts and sets the routed TP size to one. Do not match a model name, launcher TP size or EP size. Require a verified linear, equal partition, enough local experts for top-k, and compatible local AITER plans at actual token counts. Preserve Core selection outside this contract.
+- Test mixed, local-only, remote-only and padded routing, including INT64 IDs. Check changed-input graph replay against eager and independent FP32 QDQ with the selected kernel’s BF16 rounding order. Report simulated ranks separately from live multi-rank generation. Verify both main and MTP layer selection, FULL and PIECEWISE dispatch counts, and all draft positions on the same evaluation window.
 - Run FP8 **weight** checkpoints only on gfx938. Never start one on gfx936. Inspect quantization_config (including text_config) and safetensors weight dtypes before allocating devices. A BF16 compute dtype or model name alone does not imply BF16 weights. Run BF16, W4A8 (integer weights) and INT8 checkpoints on both gfx936 and gfx938. Do not confuse 8-bit activations or KV with FP8 weights.
 - KV cache precision is independent. Test BF16 weights with fp8_e5m2 KV on gfx928/gfx936 and fp8_e4m3 KV on gfx92a/gfx938/gfx946 when available. Use fp8_ds_mla only with a compatible backend and checkpoint. Keep gfx946 pending until toolchain and hardware validation.
 - Prefer upstream vllm preload and --load-format ipc_cache. Verify both metadata and shared backing storage, daemon lifetime, and worker cleanup. Keep host-only test isolation out of serve commands. Record device, weight type, KV type, graph mode, CLI and measured results in the existing PR.
@@ -2607,6 +2762,7 @@ Read the two Git commits and group findings by module and symbol. Conditional im
 ## vLLM 0.36 权重加载和升级验证
 
 - 日常使用官方 `vllm serve /models/Qwen3-8B`。不要默认加加载参数、平台选择变量或可见卡掩码。CI 仅在隔离并发作业时指定分配的卡。按实际挂载点确认文件系统，不能根据目录名或卡型猜测。
+- 分开计时主干加载、MTP 加载和服务就绪，预取结束仅代表预取完成。先查 Core 的 `is_unused_checkpoint_weight`，已有实现则沿用。补充时由 Core 的 `get_spec_layer_idx_from_weight_name` 识别草稿层，按真实加载器保留共享嵌入、输出头、量化尺度和混合分片。禁止按目录、固定层号或分片编号裁剪。总控关闭或层范围不确定时保留完整加载路径。用真实索引和 Core 加载器核对过滤前后的有效权重集合。
 - 对同一个 checkpoint、精度、TP、图模式和 KV 预算轮换四组。默认不传参数，多线程只传 `--model-loader-extra-config '{"enable_multithread_load":true}'`，预取只传 `--safetensors-load-strategy prefetch`，顺序读只传 `--safetensors-load-strategy eager`。多线程默认 8 个线程，受分片数限制。禁止与 prefetch 或 eager 组合。加载 eager 不关闭图，不能换成 `--enforce-eager`。
 - 本地 NVMe 保留默认。两台机器 Qwen3-8B 的 8 线程比预取快 0.01–0.72 秒，35B MoE 换卡后排序会反转。ParaStor 上 8B 预取约 137–140 秒，多线程约 140–185 秒，主机内存足够时优先试顺序读（11–17 秒）。按并发 rank、同时启动实例和最大分片预留主机内存。更换文件系统、存储负载、分片或版本后重测。
 - 区分权重读取、模型初始化、编译、就绪和第一条有效回复。记录实际命中日志、缓存冷热和 HumanEval 32 逐题差异，不能相加重叠阶段或把预取线程耗时当权重耗时。单次最快不改变全局默认。新策略必须通过同一批功能和精度检查。

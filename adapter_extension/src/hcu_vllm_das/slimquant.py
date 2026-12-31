@@ -308,10 +308,14 @@ class SlimQuantConfig(CompressedTensorsConfig):
             per_row = Qwen4ExpPLEPerRowEmbeddingMethod
         return per_row(torch.int8)
 
+    def is_quantized_linear(self, prefix: str) -> bool:
+        return not self._matches(prefix, self.ignore) and (
+            self.legacy_format or self._matches(prefix, self.dense_modules)
+        )
+
     def get_quant_method(self, layer: nn.Module, prefix: str):
-        ignored = self._matches(prefix, self.ignore)
         if isinstance(layer, RoutedExperts):
-            if ignored:
+            if self._matches(prefix, self.ignore):
                 return UnquantizedFusedMoEMethod(layer.moe_config)
             projections = [f"{prefix}.{name}" for name in ("gate_up_proj", "down_proj")]
             ignored_projections = [
@@ -341,10 +345,7 @@ class SlimQuantConfig(CompressedTensorsConfig):
             return SlimQuantInt8Experts(
                 self.weight_quant, self.input_quant, layer.moe_config
             )
-        if isinstance(layer, LinearBase) and (
-            ignored
-            or (not self.legacy_format and not self._matches(prefix, self.dense_modules))
-        ):
+        if isinstance(layer, LinearBase) and not self.is_quantized_linear(prefix):
             return UnquantizedLinearMethod()
         method = super().get_quant_method(layer, prefix)
         if type(method) is CompressedTensorsLinearMethod and isinstance(

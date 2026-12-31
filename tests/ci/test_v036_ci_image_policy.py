@@ -314,8 +314,7 @@ curl() {
             self.assertNotIn('volumes:', container)
             for forbidden in ['/dev/kfd', '/dev/dri', '--shm-size', '--privileged', '/opt/hyhal:', 'docker ']:
                 self.assertNotIn(forbidden, block)
-            expected_timeout = 100 if arch == 'gfx936' else 45
-            self.assertIn('timeout-minutes: ' + str(expected_timeout), block)
+            self.assertIn('    timeout-minutes: 100', block.splitlines())
 
     def test_pr_code_jobs_do_not_persist_checkout_credentials(self):
         for name in ['select', 'v036-source-contract', 'v036-device-gfx936', 'v036-device-gfx938']:

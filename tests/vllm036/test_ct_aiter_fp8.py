@@ -2,6 +2,7 @@
 """Check the ordinary CT selector through the Core class on CPU."""
 import inspect
 from types import SimpleNamespace as NS
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -159,3 +160,120 @@ def test_interior_capture_plan_checked_before_pack(case, monkeypatch, missing):
     with pytest.raises(NotImplementedError if missing else ValueError, match="no plan|layout at M=16"):
         method.process_weights_after_loading(layer)
     assert method.prepared is None
+
+
+def _enable_ep(case, rank=1, size=2):
+    from vllm.model_executor.layers.fused_moe import config as core
+    from vllm.model_executor.layers.fused_moe.expert_map_manager import determine_expert_map
+
+    # Core assigns whole experts to each rank with EP, so routed TP is one.
+    pc = NS(enable_expert_parallel=True, all2all_backend="allgather_reducescatter",
+            enable_eplb=False, mori_ep_v2=False)
+    with patch.object(core, "get_tensor_model_parallel_rank", return_value=rank):
+        parallel = core.FusedMoEParallelConfig.make(size, 1, 1, 1, pc)
+    assert (parallel.tp_size, parallel.ep_size, parallel.ep_rank) == (1, size, rank)
+    case.parallel = case.moe.moe_parallel_config = parallel
+    case.layer.expert_placement_strategy = "linear"
+    local, mapping, mask = determine_expert_map(
+        parallel.ep_size, rank, case.moe.num_experts, return_expert_mask=True)
+    case.moe.num_local_experts = local
+    case.layer._expert_map = mapping
+    case.layer.expert_mask = mask
+
+
+@pytest.mark.parametrize("size", [2, 3, 4, 8])
+def test_ep_uses_local_expert_count_for_any_even_partition(case, size):
+    case.moe.num_experts = case.moe.num_logical_experts = 48
+    _enable_ep(case, rank=size - 1, size=size)
+    method = case.quant.get_quant_method(case.layer, PREFIX)
+    assert type(method) is fp8.CTChannelFp8Method
+    assert method.problem.experts == 48 // size
+    mapping = case.layer._expert_map
+    fp8._validate_expert_map(case.moe, mapping, mapping.device)
+
+
+@pytest.mark.parametrize("owner,field,value", [
+    ("parallel", "tp_size", 2), ("parallel", "tp_rank", 1),
+    ("parallel", "ep_rank", -1), ("parallel", "ep_rank", 2),
+    ("parallel", "dp_size", 2), ("parallel", "pcp_size", 2),
+    ("parallel", "sp_size", 2), ("parallel", "enable_eplb", True),
+    ("parallel", "all2all_backend", "passthrough"),
+    ("moe", "num_local_experts", 3), ("moe", "num_logical_experts", 3),
+    ("moe", "experts_per_token", 3), ("moe", "moe_backend", "auto"),
+    ("layer", "expert_placement_strategy", "round_robin"),
+])
+def test_ineligible_ep_preserves_core(case, owner, field, value):
+    _enable_ep(case)
+    setattr(getattr(case, owner), field, value)
+    assert case.quant.get_quant_method(case.layer, PREFIX) == "Core"
+
+
+def test_ep_respects_master_switch_and_remote_expert_rules(case, monkeypatch):
+    _enable_ep(case)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert case.quant.get_quant_method(case.layer, PREFIX) == "Core"
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    case.quant.ignore = [f"{PREFIX}.1.up_proj"]  # on the other EP rank
+    with pytest.raises(ValueError, match="uniform"):
+        case.quant.get_quant_method(case.layer, PREFIX)
+
+
+def test_ep_load_requires_canonical_map_for_this_rank(case):
+    _enable_ep(case)
+    mapping = case.layer._expert_map
+    fp8._validate_expert_map(case.moe, mapping, mapping.device)
+    for invalid in (None, case.layer.expert_mask, mapping.long(), mapping[:-1],
+                    mapping.roll(2), mapping.flip(0), mapping.clamp_max(0),
+                    torch.stack((mapping, mapping), dim=1)[:, 0]):
+        with pytest.raises(ValueError):
+            fp8._validate_expert_map(case.moe, invalid, mapping.device)
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_ep_routes_contribute_once_across_ranks(case, monkeypatch, dtype):
+    # A mixed row, one fully local row per rank, padding and invalid IDs.
+    # Narrowing the last ID first would route a nonfinite weight to expert 1.
+    ids = torch.tensor([[0, 3], [1, 0], [3, 2], [-1, -1],
+                        [-1, 2**32 + 1 if dtype == torch.int64 else 4]], dtype=dtype)
+    weights = torch.tensor([[.25, .75], [.5, .5], [.25, .75], [float("nan")] * 2,
+                            [float("nan")] * 2], dtype=torch.float32)
+    x = torch.ones((len(ids), case.moe.hidden_dim), dtype=torch.bfloat16)
+    x[3:] = float("nan")
+    total = torch.zeros_like(x)
+    calls = []
+
+    def run(hidden, scores, local_ids, prepared, plan, *, output):
+        calls.append((rank, plan))
+        assert local_ids.dtype == torch.int32
+        assert ((local_ids >= 0) & (local_ids < 2)).all()
+        assert (local_ids[:, 0] != local_ids[:, 1]).all()
+        owned = (ids >= rank * 2) & (ids < rank * 2 + 2)
+        assert torch.equal(local_ids[owned].long(), ids[owned].long() - rank * 2)
+        assert torch.equal(scores, torch.where(owned, weights, 0))
+        assert torch.equal(hidden, torch.where(owned.any(-1, keepdim=True), x, 0))
+        output.copy_(hidden * (scores * (local_ids + rank * 2 + 1)).sum(-1, keepdim=True))
+
+    monkeypatch.setattr(fp8, "_plan", lambda problem, tokens: (problem.experts, tokens))
+    monkeypatch.setattr(fp8.aiter_fp8, "run", run)
+    for rank in (0, 1):
+        _enable_ep(case, rank)
+        method = case.quant.get_quant_method(case.layer, PREFIX)
+        assert type(method) is fp8.CTChannelFp8Method
+        assert method.experts_cls._supports_parallel_config(case.parallel)
+        experts = object.__new__(method.experts_cls)
+        experts.moe_config, experts.problem = case.moe, method.problem
+        experts.quant_config = NS(w1_scale=None, w2_scale=None)
+        experts.prepared = NS(validate_bindings=lambda tensors: None)
+        method.moe_kernel = NS(fused_experts=experts)
+        case.layer.quant_method = method
+        # Exercise Core's map-vs-mask selection after kernel installation.
+        assert case.layer.expert_map is case.layer._expert_map
+        for rows in (len(ids), 0):
+            output = torch.empty_like(x[:rows])
+            experts.apply(output, x[:rows], None, None, weights[:rows], ids[:rows],
+                          case.moe.activation, 4, case.layer.expert_map, None, None,
+                          None, None, None, False)
+            total[:rows].add_(output)
+    assert calls == [(0, (2, len(ids))), (1, (2, len(ids)))]
+    expected = torch.tensor([3.25, 1.5, 3.25, 0., 0.], dtype=x.dtype)
+    assert torch.equal(total, expected[:, None].expand_as(total))

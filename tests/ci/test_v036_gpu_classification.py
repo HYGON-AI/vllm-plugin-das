@@ -287,6 +287,15 @@ class HardwareClassificationTests(unittest.TestCase):
         for tier in ('source', 'portable', *runner.MULTI_HCU_TESTS):
             self.assertNotIn(staging, runner.test_files(tier))
 
+    def test_core_hisparse_mtp3_runs_on_both_devices_without_e5m2_cases(self):
+        replay = 'tests/vllm036/test_core_hisparse_hcu.py'
+        e5m2 = 'tests/vllm036/test_qwen4_hisparse_hcu.py'
+        for tier in ('device', 'device-gfx938', 'portable', 'source'):
+            with self.subTest(tier=tier):
+                files = runner.test_files(tier)
+                self.assertEqual(files.count(replay), int(tier in ('device', 'device-gfx938')))
+                self.assertEqual(files.count(e5m2), int(tier == 'device'))
+
     def test_architecture_test_files_reach_only_their_device_tier(self):
         # An unmarked file under gfx*/ misses both the hardware marker filter
         # and portable's non-recursive discovery. Include external-input files

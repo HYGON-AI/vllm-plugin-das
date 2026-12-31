@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Native AITER W4A8 contract shared by CT and SlimQuant expert methods."""
+import re
 from types import SimpleNamespace
 
 import torch
@@ -59,6 +60,18 @@ def resolve_w4a8(query, tokens, experts, intermediate, hidden, topk, quant_type,
     return config
 
 
+_PREFILL_REJECTION = re.compile(r"unsupported w4a8 GEMM1 prefill kernel mode: ([1-9][0-9]*)")
+
+
+def execute_prepared_w4a8(execute, rejected, x, w1, w2, weights, ids, **kwargs):
+    """The prepared API owns dispatch and does not expose its per-call plan."""
+    prepared = kwargs["prepared"]
+    if (prepared.layout != "marlin" or prepared.decision.family != "moe_c"
+            or x.shape[0] <= 1):
+        return execute(x, w1, w2, weights, ids, **kwargs)
+    return execute_w4a8(execute, None, rejected, x, w1, w2, weights, ids, **kwargs)
+
+
 def execute_w4a8(execute, plan_for, rejected, x, w1, w2, weights, ids, **kwargs):
     """Keep the prepared layout when a tuned prefill mode is absent in the binary.
 
@@ -71,23 +84,30 @@ def execute_w4a8(execute, plan_for, rejected, x, w1, w2, weights, ids, **kwargs)
     while start < x.shape[0]:
         stop = min(start + limit, x.shape[0])
         rows = stop - start
-        plan = plan_for(rows)
-        mode = plan.config.get("MODE") if plan.solution_type == "moe_c" else None
-        if mode is not None and mode in rejected and rows > 1:
+        # CT exposes MODE. PreparedMoe resolves it inside AITER, so remember
+        # only actual rejected row counts for this prepared weight pair.
+        key = rows
+        if plan_for is not None:
+            plan = plan_for(rows)
+            kwargs["moe_config"] = plan
+            key = plan.config.get("MODE") if plan.solution_type == "moe_c" else None
+        if key in rejected and rows > 1:
             limit = rows // 2
             continue
         whole = start == 0 and stop == x.shape[0]
         try:
             if whole:
-                return execute(x, w1, w2, weights, ids, moe_config=plan, **kwargs)
+                return execute(x, w1, w2, weights, ids, **kwargs)
             part = execute(x[start:stop], w1, w2, weights[start:stop], ids[start:stop],
-                           moe_config=plan, **kwargs)
+                           **kwargs)
         except RuntimeError as exc:
-            if (rows <= 1 or mode is None or not kwargs["use_weight_shuffle"]
-                    or str(exc).partition("\n")[0] != f"unsupported w4a8 GEMM1 prefill kernel mode: {mode}"
+            match = _PREFILL_REJECTION.fullmatch(str(exc).partition("\n")[0])
+            if (rows <= 1 or not match
+                    or (plan_for is not None and (
+                        not kwargs["use_weight_shuffle"] or str(key) != match[1]))
                     or torch.cuda.is_current_stream_capturing()):
                 raise
-            rejected.add(mode)
+            rejected.add(key)
             limit = rows // 2
             continue
         parts.append(part)

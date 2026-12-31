@@ -19,6 +19,7 @@ import math
 import os
 import stat
 import tempfile
+import weakref
 from collections import Counter
 from enum import IntEnum
 from pathlib import Path
@@ -125,6 +126,12 @@ def _atomic_write(output: Path, raw: bytes) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def writer_lock_path(output: Path) -> Path:
+    # The map and summary are replaced by rename. The lock inode must stay
+    # stable across publications, including after the writer exits.
+    return output.with_name(f'.{output.name}.eplb.lock')
+
+
 def load_summary_path(cfg, output: Path) -> Path | None:
     """The optional calibration artifact shared by path validation and publication."""
     from .models.hy4_standard.pd_policy import is_standard_vl_target
@@ -209,7 +216,9 @@ class RecordSession:
 
     def __init__(self, *, model, cfg, options, load, unpadded, num_logical,
                  num_groups, model_key, logger=None):
-        self.model = model
+        # The model owns this session. Do not retain it in a reference cycle
+        # that could delay releasing a periodic writer after unloading.
+        self._release_writer = None
         self.cfg = cfg
         self.options = options
         self.load = load
@@ -223,12 +232,43 @@ class RecordSession:
         self.flush_file = Path(record_flush_file) if record_flush_file is not None else None
         self._flush_requested = False
         self._finalized = False
+        self._forward_failed = False
         self._empty_rank = False
         self._periodic_steps = 0
         self.steps = 0
         self.writes = 0
         self.last_sha256 = None
         self._logger = logger
+
+    def _claim_writer(self, output: Path) -> None:
+        self._require_valid_load()
+        if self._finalized:
+            raise RuntimeError('Static EPLB calibration is closed')
+        if self._release_writer is not None:
+            return
+        import fcntl
+
+        output.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(writer_lock_path(output), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        release = weakref.finalize(self, os.close, fd)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BaseException as exc:
+            release()
+            if isinstance(exc, BlockingIOError):
+                raise RuntimeError(
+                    f'Static EPLB output already has an active writer: {output}') from exc
+            raise
+        self._release_writer = release
+
+    def close(self, *, failed_forward: bool = False) -> None:
+        """Stop publishing and let another calibration reuse this output."""
+        if failed_forward:
+            self._forward_failed = True
+        else:
+            self._finalized = True
+        if self._release_writer is not None:
+            self._release_writer()
 
     def _read_markers(self, has_attention: bool) -> _MarkerAction:
         if not has_attention:
@@ -265,6 +305,12 @@ class RecordSession:
             raise RuntimeError('Static EPLB calibration marker read failed on EP rank 0') from error
         return action
 
+    def _require_valid_load(self) -> None:
+        if self._forward_failed:
+            raise RuntimeError(
+                'Static EPLB load may be partial after a failed forward. '
+                'Restart calibration before recording or publishing a map.')
+
     def prepare(self, num_rows: int) -> bool:
         """Publish this forward's real token count before the routers run.
 
@@ -277,6 +323,7 @@ class RecordSession:
         """
         from vllm.forward_context import get_forward_context
 
+        self._require_valid_load()
         context = get_forward_context()
         target = self.unpadded[0]
         if self._finalized:
@@ -309,6 +356,9 @@ class RecordSession:
         return True
 
     def step(self) -> None:
+        self._require_valid_load()
+        if self._finalized:
+            return
         if self._flush_requested:
             self._flush_requested = False
             self.flush(terminal=True)
@@ -327,6 +377,9 @@ class RecordSession:
         """Sum load across EP ranks and rewrite the proposal from rank 0."""
         from vllm.distributed import get_ep_group
 
+        self._require_valid_load()
+        if self._finalized:
+            return None
         group = get_ep_group()
         if self.flush_file is not None:
             # A terminal flush stays outside the device collective sequence
@@ -366,6 +419,8 @@ class RecordSession:
                 raise RuntimeError('Static EPLB calibration publication failed on EP rank 0')
         if error is not None:
             raise error
+        if terminal:
+            self.close()
         return digest
 
     def _publish(self, total, *, num_ranks):
@@ -387,6 +442,10 @@ class RecordSession:
             num_redundant=self.options.num_redundant_experts,
         )
         summary_path = load_summary_path(self.cfg, output)
+        # Only EP rank zero claims the output. Contention is a publication
+        # failure shared by the existing status broadcast. Retain ownership
+        # between periodic writes and across retries after an I/O failure.
+        self._claim_writer(output)
         if summary_path is not None:
             summary = summarize_load(total, rows, num_ranks=num_ranks)
             summary.update(map_sha256=digest, ep_rank0_steps=self.steps,

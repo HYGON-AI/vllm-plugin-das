@@ -2,6 +2,7 @@
 """Real-HCU Qwen4 FP8 QSA reader numerics, mixed split, and CUDAGraph parity."""
 
 import os
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -264,3 +265,102 @@ def test_qwen4_fp8_mixed_split_and_cudagraph_changed_input_replay():
             k_scale=k_scale, v_scale=v_scale, kv_cache_dtype=cache_dtype,
         )
         torch.testing.assert_close(out_buf, eager_ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("padding,g12", [(None, False), (0, False), (1, False),
+                                         (32, False), (32, True)])
+@torch.inference_mode()
+def test_qwen4_hisparse_core_handle(padding, g12, monkeypatch):
+    from hcu_adapter.kernels.hisparse import ensure_hisparse_ops
+    from hcu_vllm_das.attention.qwen4_hisparse import QsaPhysicalReader
+    from vllm.v1.hisparse.runtime import (
+        HiSparseCacheHandle, HiSparseRuntime, ResolvedHiSparseConfig,
+    )
+
+    cache_dtype, fp8 = _device_fp8_dtype()
+    ensure_hisparse_ops()
+    page, width, topk = 64, 1024, 2051
+    runtime = HiSparseRuntime(
+        ResolvedHiSparseConfig(topk, 4096, topk), 1, width, torch.uint8, "cuda",
+    )
+    handle = HiSparseCacheHandle(runtime)
+
+    def gpu(data):
+        return torch.tensor(data, device="cuda", dtype=torch.int32)
+
+    host = torch.zeros((4 * page, width), dtype=torch.uint8, pin_memory=True)
+    host[2 * page].view(fp8).fill_(1.0)
+    stride = (page + (padding or 0)) * width
+    hot = torch.zeros(66 * stride, device="cuda", dtype=torch.uint8)
+    binding = dict(byte_offset=0, block_stride=stride, num_blocks=66, block_size=page)
+    runtime.bind_host_cache(host)
+    runtime.bind_hot_cache(hot, block_table=gpu([list(range(2, 66))]), **binding)
+    runtime.request_state_indices = gpu([0])
+    handle.bind_cache(hot, block_table=gpu([[1, 0, 0]]), slot_mapping=gpu([page]), **binding)
+    handle.host_block_table = gpu([[1, 2, 3]])
+    metadata = SimpleNamespace(
+        num_actual_tokens=1, num_decode_tokens=1, num_reqs=1, max_query_len=1,
+        req_id_per_token=gpu([0]), block_size=page, query_start_loc=gpu([0, 1]),
+    )
+    handle.prepare_group_for_batch(metadata)
+    query = torch.zeros((1, 16, 256), device="cuda", dtype=torch.bfloat16)
+    logical = gpu([[0, page] + [-1] * (topk - 2)])
+    original = logical.clone()
+    out = torch.empty_like(query)
+    scale = torch.tensor(1., device="cuda")
+    if padding is None:
+        reader = QsaPhysicalReader(runtime.hot, 1, 2, cache_dtype)
+        reader.decode(handle, query, logical, metadata, out, scale, scale)
+    else:
+        from flash_attn import sparse_gqa_paged_attn_fp8_func
+        from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
+
+        from hcu_vllm_das.attention.qwen4_core_hisparse import attend
+
+        group = HiSparseMLAIndexGroup(
+            logical_topk_indices=torch.empty_like(logical),
+            physical_topk_indices=torch.empty_like(logical),
+            valid_topk_counts=torch.empty_like(logical[:, 0]),
+            side_stream=torch.Stream(device="cuda"),
+            logical_topk_ready=torch.Event(), physical_topk_ready=torch.Event(),
+            has_indexer=False, caches=[handle],
+        )
+        layer = SimpleNamespace(
+            index_group=group, hisparse_cache=handle, topk_indices_buffer=logical,
+            num_kv_heads=2, head_dim=256, kv_cache_dtype=cache_dtype,
+            impl=SimpleNamespace(_hcu_qsa_reader=sparse_gqa_paged_attn_fp8_func),
+            _k_scale=scale, _v_scale=scale,
+        )
+        if g12:
+            from hcu_vllm_das.attention import qwen4_graph_dispatch
+
+            # Simulate Core's target FULL call site. Exercise the real reader,
+            # host swaps and graph replay, including a non-dense block stride.
+            monkeypatch.setattr(qwen4_graph_dispatch, "in_target_full_capture", lambda: True)
+            metadata.max_seq_len = 3 * page
+            metadata.num_prefill_tokens = 0
+            layer.indexer = SimpleNamespace(_metadata=lambda: (metadata,))
+            layer.is_draft_layer = False
+
+            def checked_reader(q, k, v, indices, *args, **kwargs):
+                assert kwargs["kv_cache_dtype"] == cache_dtype
+                assert q.shape == (1, 24, 256)
+                assert indices.shape == (1, 3 * page)
+                return sparse_gqa_paged_attn_fp8_func(q, k, v, indices, *args, **kwargs)
+
+            layer.impl._hcu_qsa_reader = checked_reader
+        attend(layer, query, metadata, out, metadata.req_id_per_token)
+    torch.testing.assert_close(logical, original)
+    torch.testing.assert_close(out, torch.full_like(out, 0.5), rtol=0, atol=0)
+    assert runtime.index_group.shared_topk.swap_counts.item() == 1
+    if padding is not None:
+        host[3 * page].view(fp8).fill_(2.0)
+        graph = torch.cuda.CUDAGraph()
+        runtime.begin_forward()
+        with torch.cuda.graph(graph):
+            attend(layer, query, metadata, out, metadata.req_id_per_token)
+        logical[:, 1] = 2 * page
+        for copies in (1, 0):
+            graph.replay()
+            torch.testing.assert_close(out, torch.ones_like(out), rtol=0, atol=0)
+            assert runtime.index_group.shared_topk.swap_counts.item() == copies

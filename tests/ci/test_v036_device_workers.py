@@ -46,6 +46,20 @@ def write_report(path, files, fault=None):
 
 
 class DeviceWorkers(unittest.TestCase):
+    def test_device_progress_uses_file_boundaries_without_parameter_ids(self):
+        for tier in ('device', 'device-gfx938', 'device-gfx938-1'):
+            session = SimpleNamespace(config=SimpleNamespace(getini=lambda key: tier))
+            with patch.object(runner, 'monotonic', side_effect=[2, 9, 12]), patch('builtins.print') as log:
+                for path in (HEAVY, HEAVY, 'other.py'):
+                    runner.pytest_runtest_protocol(SimpleNamespace(
+                        session=session, nodeid=f'{path}::test_case[private]'))
+                runner.pytest_sessionfinish(session)
+            self.assertEqual([call.args[0].strip() for call in log.call_args_list], [
+                f'{tier} start {HEAVY}', f'{tier} done {HEAVY} 7.0s',
+                f'{tier} start other.py', f'{tier} done other.py 3.0s',
+            ])
+            self.assertTrue(all(call.kwargs['flush'] for call in log.call_args_list))
+
     def test_real_marker_candidates_are_partitioned_exactly_once(self):
         for tier in ('device', 'device-gfx938'):
             files = runner.test_files(tier)

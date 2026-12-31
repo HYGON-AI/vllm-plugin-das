@@ -30,8 +30,12 @@ def publication(monkeypatch):
     from hcu_vllm_das import dsv4_registration as shared, dsv4_graph as graph
     from hcu_vllm_das.adapter_api import adapter_module
     from vllm import envs
+    from vllm.config import VllmConfig
     from vllm.model_executor.models.registry import ModelRegistry
 
+    # Activation registers a graph policy on the shared Core config class.
+    policy = "_uses_breakable_cudagraph_by_default"
+    monkeypatch.setattr(VllmConfig, policy, getattr(VllmConfig, policy))
     monkeypatch.setattr(shared, "_publication", None)
     monkeypatch.setattr(shared, "_failed", False)
     monkeypatch.setattr(runners, "_factories", {})
@@ -216,6 +220,95 @@ def quant_config(name):
     module, cls = _QUANT_CONFIGS[name]
     return getattr(importlib.import_module("hcu_vllm_das.quantization." + module), cls).__new__(
         getattr(importlib.import_module("hcu_vllm_das.quantization." + module), cls))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_pro_tp16_breakable_default(monkeypatch, reverse):
+    from inspect import unwrap
+    import torch
+    from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
+    from vllm.config import vllm as core
+    from hcu_adapter.bridges import vllm as bridge
+    from hcu_vllm_das import dsv4_slimquant_activation as mixed
+    from hcu_vllm_das.graph_defaults import register_breakable_architectures
+
+    class Config(S):
+        _uses_breakable_cudagraph_by_default = unwrap(
+            core.VllmConfig._uses_breakable_cudagraph_by_default)
+
+    hcu = type("HCU", (), {"__module__": "hcu_adapter.bridges.vllm"})
+    module = S(VllmConfig=Config, current_platform=hcu(),
+               default_breakable_cudagraph_architectures=lambda: frozenset({"native"}))
+    monkeypatch.setattr(core, "default_breakable_cudagraph_architectures",
+                        module.default_breakable_cudagraph_architectures)
+    monkeypatch.setattr(bridge, "detect_hcu", lambda: S(detected=True, architecture="gfx936"))
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.delenv("VLLM_USE_BREAKABLE_CUDAGRAPH", raising=False)
+    hf = S(model_type="deepseek_v4", hidden_size=7168, index_topk=1024,
+           index_n_heads=64, index_head_dim=128, n_routed_experts=384,
+           moe_intermediate_size=3072, swiglu_limit=10)
+    model = S(architectures=["DeepseekV4ForCausalLM"], hf_config=hf,
+              dtype=torch.bfloat16, enforce_eager=False)
+    parallel = S(tensor_parallel_size=16, pipeline_parallel_size=1, data_parallel_size=1,
+                 enable_expert_parallel=False, prefill_context_parallel_size=1,
+                 decode_context_parallel_size=1, enable_dbo=False, enable_eplb=False,
+                 enable_elastic_ep=False)
+    quant = quant_config("hcu_dsv4_slimquant_w4a8")
+    cfg = Config(model_config=model, parallel_config=parallel, quant_config=quant,
+                 compilation_config=CompilationConfig(), cache_config=S(cache_dtype="fp8_ds_mla"))
+    assert not cfg._uses_breakable_cudagraph_by_default()
+    if reverse:
+        register_breakable_architectures(module, {"other"})
+    mixed.register_graph_defaults(module)
+    if not reverse:
+        register_breakable_architectures(module, {"other"})
+    policy = Config._uses_breakable_cudagraph_by_default
+    mixed.register_graph_defaults(module)
+    assert Config._uses_breakable_cudagraph_by_default is policy
+    assert policy(cfg)
+    for obj, key, value in (
+        (cfg, "quant_config", S(get_name=quant.get_name)),
+        (cfg, "quant_config", None),
+        (model, "architectures", ["DSparkDraftModel"]),
+        (model, "architectures", ["DeepseekV41ForCausalLM"]),
+        (model, "enforce_eager", True),
+        (hf, "hidden_size", 4096),
+        (hf, "n_routed_experts", 256),
+        (hf, "moe_intermediate_size", 2048),
+        (parallel, "tensor_parallel_size", 8),
+        (parallel, "pipeline_parallel_size", 2),
+        (parallel, "enable_expert_parallel", True),
+        (cfg.cache_config, "cache_dtype", "auto"),
+        (cfg.compilation_config, "mode", CompilationMode.VLLM_COMPILE),
+        (cfg.compilation_config, "cudagraph_mode", CUDAGraphMode.FULL_DECODE_ONLY),
+        (module, "current_platform", object()),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(obj, key, value)
+            assert not policy(cfg), key
+    monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "0")
+    assert not core.VllmConfig._maybe_enable_breakable_cudagraph(cfg)
+    monkeypatch.delenv("VLLM_USE_BREAKABLE_CUDAGRAPH")
+    assert core.VllmConfig._maybe_enable_breakable_cudagraph(cfg)
+    assert cfg.compilation_config.mode == CompilationMode.NONE
+    # DSpark reconstructs VllmConfig using the target's resolved config.
+    cfg.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    draft = Config(**vars(cfg))
+    assert core.VllmConfig._maybe_enable_breakable_cudagraph(draft)
+    assert cfg.compilation_config.use_breakable_cudagraph is True
+    with monkeypatch.context() as patch:
+        patch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "0")
+        assert not core.VllmConfig._maybe_enable_breakable_cudagraph(draft)
+    assert not policy(cfg)
+    cfg.compilation_config = CompilationConfig()
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert not policy(cfg)
+    model.architectures = ["native"]
+    assert policy(cfg)
+    model.architectures = ["other"]
+    assert not policy(cfg)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    assert policy(cfg)
 
 
 @pytest.mark.parametrize("order", [("mixed",), ("fp8",), ("mixed", "fp8"), ("fp8", "mixed")])

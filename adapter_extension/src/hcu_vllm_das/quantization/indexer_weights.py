@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterable, Iterator
 
 import torch
 
+from .channel_projections import dequantize_channel_rows
 from .ct_w4a8_schema import has_channel_w4a8_group, schema_matches
 
 
@@ -31,13 +32,39 @@ def bf16_indexer_weights(
     return _join(weights, selected, update.source if update is not None else None)
 
 
-def _join(weights, selected, update):
+def indexer_plan_input(model, name, tensor, mapper=None):
+    """Let Core credit a shared weights_proj write to its own parameter."""
+    if not name.endswith(".indexer.weights_proj.weight") or not tensor.is_meta:
+        return tensor
+    if mapper is not None:
+        mapped = mapper.apply_list([name])
+        if len(mapped) != 1:
+            return tensor
+        name = mapped[0]
+    try:
+        indexer = model.get_submodule(name.removesuffix(".weights_proj.weight"))
+        wk, proj = indexer.wk.weight, indexer.weights_proj.weight
+    except AttributeError:  # e.g. a layer on a different pipeline stage
+        return tensor
+    # Core 0.36 attributes direct writes to the first name in each storage.
+    # A non-view operation on the zero-data planning trace selects the
+    # standard load_weights fallback without cloning any received tensor.
+    if (isinstance(wk, torch.Tensor) and isinstance(proj, torch.Tensor)
+            and wk.untyped_storage() is proj.untyped_storage()):
+        return tensor.clone()
+    return tensor
+
+
+def _join(weights, selected, update, model=None):
     """Join only INT8 wk pairs. Core filters other stages later in the stream."""
     state = update if update is not None else _Pairs()
     pending, native_scales = state.pending, state.native_scales
     for name, tensor in weights:
         scale = name.endswith(".indexer.wk.weight_scale")
         if not (scale or name.endswith(".indexer.wk.weight")):
+            if model is not None and tensor.is_meta:
+                mapper = getattr(model, "hf_to_vllm_mapper", None)
+                tensor = indexer_plan_input(model, name, tensor, mapper)
             yield name, tensor
             continue
         key = name.removesuffix("_scale")
@@ -71,7 +98,7 @@ def _join(weights, selected, update):
                 or factors.shape != (matrix.shape[0], 1)):
             raise ValueError(f"expected a per-output-channel scale for {key}")
         # The upstream post-load hook fuses wk with its BF16 weights_proj.
-        yield key, (matrix.float() * factors.to(matrix.device, torch.float32)).bfloat16()
+        yield key, dequantize_channel_rows(matrix, factors, torch.bfloat16)
     if update is None:
         state.validate()
 
@@ -91,11 +118,14 @@ def _wk_path(name):
 
 
 def _indexer_selector(model, cfg):
-    packed = cfg.get("format") == "pack-quantized" or has_channel_w4a8_group(cfg)
+    slim = cfg.get("quant_method") == "slimquant_w4a8"
+    packed = not slim and (cfg.get("format") == "pack-quantized" or has_channel_w4a8_group(cfg))
     text = getattr(model, "language_model", None)
     quant = getattr(text, "quant_config", None) or getattr(model, "quant_config", None)
     mapper = getattr(model, "hf_to_vllm_mapper", None) if text is not None else None
     resolve = getattr(quant, "get_scheme_dict", None)
+    if slim and not callable(getattr(quant, "is_quantized_linear", None)):
+        return None
     if not packed and not callable(resolve):
         return None
     local = {
@@ -125,6 +155,11 @@ def _indexer_selector(model, cfg):
         wk = local.get(_wk_path(name))
         if wk is None:
             return False
+        # SlimQuant inherits CT's Linear rule but may limit dense INT8 to
+        # an explicit subset. Keep the checkpoint policy even when Core's
+        # bf16_linear rebuilt wk without its original INT8 method.
+        if slim and not quant.is_quantized_linear(name):
+            return False
         scheme = resolve(wk, name) if callable(resolve) else None
         if scheme is not None or not packed:
             return _channel_w8a8(scheme, cfg.get("format"))
@@ -141,8 +176,14 @@ def _indexer_selector(model, cfg):
 def _selection(model):
     from ..environment import optional_custom_ops_allowed
 
-    cfg = getattr(getattr(model, "config", None), "quantization_config", None)
-    if (isinstance(cfg, dict) and cfg.get("quant_method") == "compressed-tensors"
+    # Match Core's get_quant_config. An explicit empty declaration also wins.
+    hf = getattr(model, "config", None)
+    cfg = getattr(hf, "quantization_config", None)
+    if cfg is None:
+        cfg = getattr(getattr(hf, "text_config", None), "quantization_config", None)
+    if cfg is None:
+        cfg = getattr(hf, "compression_config", None)
+    if (isinstance(cfg, dict) and cfg.get("quant_method") in ("compressed-tensors", "slimquant_w4a8")
             and optional_custom_ops_allowed()):
         return _indexer_selector(model, cfg)
     return None
@@ -196,7 +237,7 @@ def _bind_core_loader(owner):
         update = getattr(self, "_hcu_indexer_update", None)
         selected = update.selected if update is not None else _selection(self)
         if selected is not None:
-            weights = _join(weights, selected, update.core if update is not None else None)
+            weights = _join(weights, selected, update.core if update is not None else None, self)
         return original(self, weights)
 
     load_weights._hcu_indexer_int8 = True

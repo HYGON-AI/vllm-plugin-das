@@ -109,12 +109,21 @@ def draft_config(cfg):
             )
         validate_graph_capacity(cfg)
         token_capacity(cfg)
-    if cfg.kernel_config.moe_backend != 'deep_gemm':
-        raise ValueError('DSpark AG-RS requires the owned DeepGEMM expert path')
     capacity = token_capacity(cfg)
     result = copy.copy(cfg)
     result.parallel_config = copy.copy(p)
     result.parallel_config.all2all_backend = _BACKEND
+    # Core applies explicit draft overrides after this scope is established.
+    # Validate the effective request without changing the target's kernel config.
+    requested = getattr(spec, "moe_backend", None)
+    if requested is None:
+        requested = cfg.kernel_config.moe_backend
+    if kind == "channel_fp8":
+        from .moe.channel_fp8_runtime import select_channel_backend
+
+        select_channel_backend(result.parallel_config, requested=requested)
+    elif requested != 'deep_gemm':
+        raise ValueError('DSpark AG-RS requires the owned DeepGEMM expert path')
     extra = getattr(cfg, "additional_config", None)
     if extra is None:
         extra = {}

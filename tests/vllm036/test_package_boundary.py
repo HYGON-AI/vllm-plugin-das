@@ -165,6 +165,17 @@ def test_built_wheel_contains_only_the_new_plugin_namespace(tmp_path: Path) -> N
     assert len(wheels) == 1
     with ZipFile(wheels[0]) as archive:
         names = set(archive.namelist())
+        # Include lazily registered modules. A source-only import test cannot
+        # catch a missing wheel member or a stale copy after a rename.
+        src = project / "src"
+        source_modules = {
+            path.relative_to(src).as_posix()
+            for path in (src / "hcu_vllm_das").rglob("*.py")
+        }
+        assert {
+            path for path in names
+            if path.startswith("hcu_vllm_das/") and path.endswith(".py")
+        } == source_modules
         prefill_kernel = "hcu_vllm_das/parallel/minimax31_prefill_triton.py"
         assert prefill_kernel in names
         assert "hcu_vllm_das/hy4_tp8_activation.py" in names
@@ -228,7 +239,7 @@ def test_built_wheel_contains_only_the_new_plugin_namespace(tmp_path: Path) -> N
     assert "hcu_vllm_das/models/dsv41_pcp.py" in names
     assert "hcu_vllm_das/dsv41/pcp_attention.py" in names
     assert "hcu_vllm_das/dsv41/worker.py" in names
-    assert "hcu_vllm_das/quantization/dsv41_channel_fp8.py" in names
+    assert "hcu_vllm_das/quantization/channel_projections.py" in names
     assert "hcu_vllm_das/attention/flash_attn.py" in names
     assert "hcu_vllm_das/moe/__init__.py" in names
     assert "hcu_vllm_das/moe/fused_moe_aiter.py" in names

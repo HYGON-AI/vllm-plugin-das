@@ -197,7 +197,6 @@ def test_production_window_prefix_native_replay(tmp_path, monkeypatch):
                     impl._hcu_small_head_device = None
                     impl._indexer = owner if width == 512 else None
                     impl._topk_indices_buffer = source
-                    impl.fp8_decode_padded_heads = 64
                     impl.softmax_scale = 576 ** -.5
                     impl.sinks = sinks[:real_heads]
                     impls[width] = impl

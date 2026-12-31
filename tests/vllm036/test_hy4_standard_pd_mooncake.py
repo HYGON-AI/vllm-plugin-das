@@ -313,6 +313,45 @@ def test_flash_dfly_requires_the_upstream_draft_and_retains_providers(monkeypatc
     assert ct._adapt(lambda _, s: s, cls, spec) is spec
 
 
+@pytest.mark.parametrize("arch", ["gfx936", "gfx938"])
+@pytest.mark.parametrize("method", ["hcu_channel_w4a8", "compressed-tensors"])
+def test_flash_dfly_slot0_preserves_core_hidden_correction(monkeypatch, method, arch):
+    from hcu_vllm_das import hy4_dfly_ct as ct
+
+    monkeypatch.setattr(ct.hcu_env, "arch_name", lambda: arch)
+    monkeypatch.setattr(ct.hcu_env, "vllm_custom_ops_allowed", lambda: True)
+    spec = _flash_spec(method, arch)
+    config = NS(model_type="hy_v4_dfly", mtp_fusion="slot0", enable_hidden_correction=True)
+    spec.draft_model_config.hf_config = config
+    cls = NS(target_model_type="hy_v4_flash")
+
+    def validate(kind, shadow):
+        assert kind is cls
+        assert shadow.target_model_config.quantization == "compressed-tensors"
+        assert shadow.draft_model_config.quantization == "compressed-tensors"
+        assert shadow.draft_model_config.hf_config is config
+        shadow.draft_model_config.model_weights = "verified"
+
+    assert ct._flash_ct(spec)
+    ct._adapt(validate, cls, spec)
+    assert spec.draft_model_config.model_weights == "verified"
+    assert spec.target_model_config.quantization == spec.draft_model_config.quantization == method
+    for field, value in (("enable_logit_correction", True),
+                         ("enable_hidden_correction", False), ("mtp_fusion", "other")):
+        with monkeypatch.context() as m:
+            m.setattr(config, field, value, raising=False)
+            assert not ct._flash_ct(spec)
+    source = spec.target_model_config.hf_config = NS(dfly_enable_logit_correction=True)
+    assert not ct._flash_ct(spec)
+    source.dfly_enable_logit_correction = False
+    source.dfly_use_mtp_fuse012 = True
+    assert not ct._flash_ct(spec)
+    source.dfly_mtp_fusion = "slot0"
+    assert ct._flash_ct(spec)
+    monkeypatch.setattr(ct.hcu_env, "vllm_custom_ops_allowed", lambda: False)
+    assert not ct._flash_ct(spec)
+
+
 @pytest.mark.parametrize("method", ["hcu_channel_w4a8", "compressed-tensors"])
 def test_gfx936_flash_dfly_requires_integer_ct_on_every_group(monkeypatch, method):
     from hcu_vllm_das import hy4_dfly_ct as ct

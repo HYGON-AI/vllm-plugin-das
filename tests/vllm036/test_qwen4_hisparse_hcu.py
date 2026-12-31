@@ -89,49 +89,6 @@ def test_qwen4_hisparse_e5m2_host_misses_and_replay():
         expected = (scores.softmax(-1) @ v).transpose(0, 1)
         torch.testing.assert_close(out.cpu().double(), expected, atol=0.01, rtol=0.01)
 
-@torch.inference_mode()
-def test_qwen4_hisparse_core_handle():
-    from hcu_adapter.kernels.hisparse import ensure_hisparse_ops
-    from hcu_vllm_das.attention.qwen4_hisparse import QsaPhysicalReader
-    from vllm.v1.hisparse.runtime import (
-        HiSparseCacheHandle, HiSparseRuntime, ResolvedHiSparseConfig,
-    )
-
-    ensure_hisparse_ops()
-    page, width, topk = 64, 1024, 2051
-    runtime = HiSparseRuntime(
-        ResolvedHiSparseConfig(topk, 4096, topk), 1, width, torch.uint8, "cuda",
-    )
-    handle = HiSparseCacheHandle(runtime)
-
-    def gpu(data):
-        return torch.tensor(data, device="cuda", dtype=torch.int32)
-
-    host = torch.zeros((4 * page, width), dtype=torch.uint8, pin_memory=True)
-    host[2 * page].view(torch.float8_e5m2).fill_(1.0)
-    hot = torch.zeros(66 * page * width, device="cuda", dtype=torch.uint8)
-    binding = dict(byte_offset=0, block_stride=page * width, num_blocks=66, block_size=page)
-    runtime.bind_host_cache(host)
-    runtime.bind_hot_cache(hot, block_table=gpu([list(range(2, 66))]), **binding)
-    runtime.request_state_indices = gpu([0])
-    handle.bind_cache(hot, block_table=gpu([[1, 0, 0]]), slot_mapping=gpu([page]), **binding)
-    handle.host_block_table = gpu([[1, 2, 3]])
-    metadata = SimpleNamespace(
-        num_actual_tokens=1, num_decode_tokens=1, num_reqs=1, max_query_len=1,
-        req_id_per_token=gpu([0]), block_size=page, query_start_loc=gpu([0, 1]),
-    )
-    handle.prepare_group_for_batch(metadata)
-    reader = QsaPhysicalReader(runtime.hot, 1, 2, "fp8_e5m2")
-    query = torch.zeros((1, 16, 256), device="cuda", dtype=torch.bfloat16)
-    logical = gpu([[0, page] + [-1] * (topk - 2)])
-    original = logical.clone()
-    out = torch.empty_like(query)
-    scale = torch.tensor(1., device="cuda")
-    reader.decode(handle, query, logical, metadata, out, scale, scale)
-    torch.testing.assert_close(logical, original)
-    torch.testing.assert_close(out, torch.full_like(out, 0.5), rtol=0, atol=0)
-    assert runtime.index_group.shared_topk.swap_counts.item() == 1
-
 
 @torch.inference_mode()
 def test_qwen4_host_cache_replay_rewrite_and_padding():

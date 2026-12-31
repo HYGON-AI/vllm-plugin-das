@@ -1,6 +1,7 @@
-"""Native DeepSeek TP8-local FP8 MoE geometry, independent FP32 QDQ and Graph."""
+"""Native channel FP8 MoE, independent FP32 QDQ and graph replay."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -20,11 +21,15 @@ def quantize_fp8(values):
 
 
 @pytest.fixture(scope="module")
-def weights():
+def idle_gfx938():
     assert torch.version.hip and torch.cuda.is_available()
     assert torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] == "gfx938"
     free, total = torch.cuda.mem_get_info()
     assert free > total * 0.9, "The standalone test requires an unoccupied device"
+
+
+@pytest.fixture(scope="module")
+def weights(idle_gfx938):
     torch.manual_seed(20261210)
     expert_factors = torch.linspace(
         0.75, 1.25, 256, device="cuda", dtype=torch.float32,
@@ -64,7 +69,7 @@ def inputs(tokens):
     return hidden, routing, indices
 
 
-def reference(hidden, routing, indices, raw):
+def reference(hidden, routing, indices, raw, *, round_silu=False):
     quantized_input, input_scale = quantize_fp8(hidden)
     result = torch.zeros_like(hidden, dtype=torch.float32)
     for expert in indices.unique().tolist():
@@ -74,7 +79,12 @@ def reference(hidden, routing, indices, raw):
             projected * input_scale[rows] * raw[2][expert].flatten()
         ).bfloat16().float()
         gate, up = projected.chunk(2, dim=-1)
-        activated, activation_scale = quantize_fp8((functional.silu(gate) * up).bfloat16())
+        gate = functional.silu(gate)
+        # MOE_C rounds both the SiLU output and the product to BF16.
+        # ASM keeps the gate in FP32 until after the multiply.
+        if round_silu:
+            gate = gate.bfloat16().float()
+        activated, activation_scale = quantize_fp8((gate * up).bfloat16())
         down = activated @ raw[1][expert].float().t()
         down = down * activation_scale * raw[3][expert].flatten()
         result.index_add_(0, rows, down * routing[rows, slots, None])
@@ -86,6 +96,74 @@ def assert_numerics(actual, expected):
     torch.testing.assert_close(actual.float(), expected.float(), rtol=0.02, atol=0.02)
     relative = (actual.float() - expected.float()).norm() / expected.float().norm()
     assert relative < 0.02, f"relative L2={relative.item()} exceeds the fixed 0.02 gate"
+
+
+def test_channel_fp8_ep_partition_and_replay(idle_gfx938):
+    """Sum two expert shards and compare to independent unsharded FP32 QDQ."""
+    from hcu_vllm_das.quantization import ct_aiter_fp8 as ct
+
+    torch.manual_seed(193)
+    local, hidden, intermediate, k = 128, 2048, 512, 8
+    problem = api.Problem(1, local, 2 * intermediate, hidden, hidden, k, torch.bfloat16,
+                          architecture="gfx938")
+    raw = tuple(
+        torch.randn(2 * local, n, m, device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+        for n, m in ((2 * intermediate, hidden), (hidden, intermediate))
+    ) + tuple(
+        torch.empty(2 * local, n, 1, device="cuda", dtype=torch.float32).uniform_(0.8, 1.2)
+        * fan_in ** -0.5
+        for n, fan_in in ((2 * intermediate, hidden), (hidden, intermediate))
+    )
+    ids = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 127],
+                        [128, 129, 130, 131, 132, 133, 134, 255],
+                        [0, 128, 1, 129, 3, 131, 127, 255],
+                        [128, 0, 130, 2, 132, 4, 133, 5]],
+                       device="cuda", dtype=torch.int64)
+    x = torch.randn(len(ids), hidden, device="cuda", dtype=torch.bfloat16)
+    scores = torch.randn(ids.shape, device="cuda", dtype=torch.float32).softmax(-1)
+    shards = []
+    for rank in range(2):
+        p = SimpleNamespace(use_ep=True, ep_rank=rank)
+        moe = SimpleNamespace(moe_parallel_config=p, num_experts=2 * local, num_local_experts=local)
+        mapping = torch.full((2 * local,), -1, device="cuda", dtype=torch.int32)
+        sl = slice(rank * local, (rank + 1) * local)
+        mapping[sl] = torch.arange(local, dtype=torch.int32, device="cuda")
+        ct._validate_expert_map(moe, mapping, x.device)
+        expert = object.__new__(ct.CTChannelFp8Experts)
+        expert.moe_config, expert.problem = moe, problem
+        expert.prepared = api.prepare_weights(*(w[sl].clone() for w in raw), ct._plan(problem, 1))
+        expert.quant_config = SimpleNamespace(w1_scale=expert.prepared.s1, w2_scale=expert.prepared.s2)
+        shards.append((expert, mapping, torch.empty_like(x)))
+
+    def run():
+        for expert, mapping, output in shards:
+            expert.apply(output, x, expert.prepared.w1, expert.prepared.w2, scores, ids,
+                         ct.MoEActivation.SILU, 2 * local, mapping, None, None, None, None,
+                         None, False)
+
+    solution = ct._plan(problem, len(ids)).vendor_config.solution_type
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            run()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        run()
+    for _ in range(2):
+        ids.copy_(ids.roll(1, 0))
+        x.normal_()
+        scores.copy_(torch.randn_like(scores).softmax(-1))
+        graph.replay()
+        torch.cuda.synchronize()
+        for rank, (_, _, partial) in enumerate(shards):
+            remote = (ids // local != rank).all(-1)
+            assert not torch.count_nonzero(partial[remote])
+        actual = shards[0][2] + shards[1][2]
+        run()
+        torch.testing.assert_close(actual, shards[0][2] + shards[1][2], rtol=0, atol=0)
+        assert_numerics(actual, reference(x, scores, ids, raw, round_silu=solution == "moe_c"))
 
 
 @pytest.mark.parametrize("scale_index", [2, 3])

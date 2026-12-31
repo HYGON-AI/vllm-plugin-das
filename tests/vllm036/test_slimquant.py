@@ -342,6 +342,62 @@ native = pytest.mark.skipif(
 
 @pytest.mark.hcu
 @native
+def test_prepared_ep_prefill_and_changed_input_graph(native_parallel):
+    """Compare one long EP prefill against independent small native calls."""
+    from types import SimpleNamespace as NS
+
+    import torch
+    from aiter import QuantType
+    from aiter.fused_moe import fused_moe
+    from aiter.fused_moe_layout import fused_moe_prepare_weights
+    from hcu_vllm_das.slimquant_packed_aiter import SlimQuantPackedAiterExperts
+
+    e, k, n, topk, rows = 64, 6144, 2048, 8, 8192
+    dev = "cuda"
+    gen = torch.Generator(device=dev).manual_seed(17)
+    params = dict(quant_type=QuantType.per_Token, quant_dtype_a=torch.int8,
+                  dtype=torch.bfloat16, activation="silu")
+    w1, w2, prepared = fused_moe_prepare_weights(
+        torch.randint(256, (e, 2*n, k//2), generator=gen, dtype=torch.uint8, device=dev),
+        torch.randint(256, (e, k, n//2), generator=gen, dtype=torch.uint8, device=dev),
+        w1_scale=torch.full((e, 2*n, 1), 0.002, device=dev),
+        w2_scale=torch.full((e, k, 1), 0.002, device=dev),
+        topk=topk, backend="auto", **params,
+    )
+    method = NS(_use_ep=True, _provider=fused_moe, _quant_type=params["quant_type"],
+                _legacy_moec=None, _prepared=(w1, w2, prepared), _rejected_prefill_rows=set())
+    # A non-identity expert map catches accidental double remapping on retries.
+    layer = NS(_slimquant_geometry=(e, k, n), _slimquant_ready=True,
+               expert_map=torch.arange(e, device=dev, dtype=torch.int32).roll(5))
+    x = torch.randn(rows, k, device=dev, generator=gen, dtype=torch.bfloat16) * 0.3
+    scores, indices = torch.randn(rows, e, device=dev, generator=gen).topk(topk, dim=1)
+    weights, ids = scores.softmax(1), indices.int()
+
+    def run():
+        return SlimQuantPackedAiterExperts.apply(method, layer, x, weights, ids)
+
+    def check(result):
+        local = layer.expert_map[ids.long()]
+        ref = torch.cat([
+            fused_moe(a, w1, w2, b, i, prepared=prepared, **params)
+            for a, b, i in zip(x.split(512), weights.split(512), local.split(512))
+        ])
+        assert ref.abs().max().item() > 0 and torch.isfinite(result).all().item()
+        error = (result.float() - ref.float()).norm() / ref.float().norm()
+        assert error.item() < 0.03
+
+    check(run())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = run()
+    x.neg_()
+    ids.copy_(ids.roll(1, dims=0))
+    graph.replay()
+    check(result)
+
+
+@pytest.mark.hcu
+@native
 @pytest.mark.parametrize("activation", ["bfloat16", "float16"])
 def test_legacy_dense_official_loader_and_changed_input_graph(
     native_parallel, activation

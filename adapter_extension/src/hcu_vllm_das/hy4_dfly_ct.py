@@ -42,16 +42,29 @@ def _flash_platform(target):
 
 
 def _flash_ct(spec):
-    """Require the Flash contract derived by the upstream fuse012 implementation."""
+    """Use the correction mode from Core's derived Flash draft."""
     target = getattr(spec, "target_model_config", None)
     text = getattr(target, "hf_text_config", None)
     draft = getattr(getattr(spec, "draft_model_config", None), "hf_config", None)
+    fusion = getattr(draft, "mtp_fusion", None)
+    logit = getattr(draft, "enable_logit_correction", False)
+    correction = fusion == "fuse012" and logit is True
+    if fusion == "slot0":
+        # Core 0.36 predates the logit and fuse012 flags. Its defaults
+        # must not reinterpret a newer checkpoint as a hidden-only draft.
+        source = getattr(target, "hf_config", text)
+        default = "fuse012" if getattr(source, "dfly_use_mtp_fuse012", False) else "slot0"
+        correction = (
+            logit is False
+            and getattr(draft, "enable_hidden_correction", False) is True
+            and getattr(source, "dfly_enable_logit_correction", False) is False
+            and getattr(source, "dfly_mtp_fusion", default) == fusion
+        )
     return (
         getattr(text, "model_type", None) == "hy_v4_flash"
         and target.quantization in ("hcu_channel_w4a8", "compressed-tensors")
         and getattr(draft, "model_type", None) == "hy_v4_dfly"
-        and getattr(draft, "mtp_fusion", None) == "fuse012"
-        and getattr(draft, "enable_logit_correction", False) is True
+        and correction
         and hcu_env.vllm_custom_ops_allowed()
         and _flash_platform(target)
     )

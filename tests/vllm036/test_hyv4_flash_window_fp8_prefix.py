@@ -129,7 +129,7 @@ def setup(monkeypatch):
             self._topk_indices_buffer = kwargs.get('topk_indices_buffer')
             self.kv_cache_dtype = 'fp8_ds_mla'
             self.num_heads = kwargs.get('num_heads', 16)
-            self.fp8_decode_padded_heads = 64 if self.num_heads <= 64 else 128
+            self._compute_fp8_decode_padded_heads = lambda heads: 64 if heads <= 64 else 128
             self.softmax_scale = .25
 
         @property
@@ -231,6 +231,33 @@ def test_window_uses_private512_clone_and_fresh_scheduler(setup):
     invoke(values)
     assert setup.provider.calls[-1]['tile_scheduler_metadata'] is not first
     assert setup.cuda.property_reads == reads, 'No per-leaf device query'
+
+
+@pytest.mark.parametrize("with_metadata", [False, True])
+def test_compacted_rows_forward_lengths_without_reusing_window_schedule(setup, with_metadata):
+    obj, q, cache, indices, metadata = setup.make()
+    lengths = Tensor((1,), "int32")
+    for _ in range(2):
+        obj._fp8_flash_mla_kernel(
+            q, cache, indices, metadata if with_metadata else None, topk_length=lengths
+        )
+        call = setup.provider.calls[-1]
+        assert call["topk_length"] is lengths
+        assert call["indices"].shape == indices.shape
+        assert call["tile_scheduler_metadata"] is not metadata.scheduler_metadata
+        assert call["block_table"] is (metadata.dummy_block_table if with_metadata else None)
+    assert len(setup.provider.fresh) == 2
+    assert setup.provider.fresh[0] is not setup.provider.fresh[1]
+
+
+def test_core_dispatch_preserves_optional_length(setup, monkeypatch):
+    obj, q, cache, indices, metadata = setup.make()
+    obj._hcu_ops = None
+    lengths = Tensor((1,), "int32")
+    monkeypatch.setattr(setup.cls.__base__, "_fp8_flash_mla_kernel",
+                        lambda self, *args: args[-1])
+    assert obj._fp8_flash_mla_kernel(q, cache, indices, metadata, topk_length=lengths) is lengths
+    assert not setup.provider.calls
 
 
 def test_constructor_qualifies_current_device_not_zero(setup):

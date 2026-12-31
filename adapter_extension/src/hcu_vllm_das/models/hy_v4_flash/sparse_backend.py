@@ -628,7 +628,7 @@ class FlashSparseImpl(CoreSinkImpl):
             and q.shape[2] in getattr(self, "_hcu_small_head_counts", (8, 16))
             and q.shape[3] == 576
             and q.dtype == torch.bfloat16
-            and self.fp8_decode_padded_heads == 64
+            and self._compute_fp8_decode_padded_heads(q.shape[2]) == 64
             and cache.device == q.device and cache.dtype == torch.uint8
             and cache.ndim == 3 and cache.shape[-1] == 656
             and source.ndim == 2 and source.shape[-1] == 2048
@@ -654,7 +654,7 @@ class FlashSparseImpl(CoreSinkImpl):
             and q.shape[2] in getattr(self, "_hcu_small_head_counts", (8, 16))
             and q.shape[3] == 576
             and q.dtype == torch.bfloat16
-            and self.fp8_decode_padded_heads == 64
+            and self._compute_fp8_decode_padded_heads(q.shape[2]) == 64
             and cache.device == q.device and cache.dtype == torch.uint8
             and cache.ndim == 3 and cache.shape[1:] == (64, 656)
             and (cache.is_contiguous() or (
@@ -700,19 +700,22 @@ class FlashSparseImpl(CoreSinkImpl):
         kv_c_and_k_pe_cache: torch.Tensor,
         topk_indices: torch.Tensor,
         kernel_metadata: FlashMLASparseMetadata.FP8KernelMetadata | None,
+        topk_length: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self._hcu_ops is None:
             return super()._fp8_flash_mla_kernel(
-                q, kv_c_and_k_pe_cache, topk_indices, kernel_metadata
+                q, kv_c_and_k_pe_cache, topk_indices, kernel_metadata, topk_length
             )
-        use_window_prefix = self._use_window_fp8_prefix(
+        # Compacted rows have a device-side length. Only fixed-width rows
+        # qualify for the shortened window and shape-only schedule reuse.
+        use_window_prefix = topk_length is None and self._use_window_fp8_prefix(
             q, kv_c_and_k_pe_cache, topk_indices
         )
-        use_small_heads = self._use_fp8_small_heads(
+        use_small_heads = topk_length is None and self._use_fp8_small_heads(
             q, kv_c_and_k_pe_cache, topk_indices
         )
         heads = q.shape[2]
-        padded = heads if use_small_heads else self.fp8_decode_padded_heads
+        padded = heads if use_small_heads else self._compute_fp8_decode_padded_heads(heads)
         sinks = self._sinks_for_query(q, 2, padded)
         if use_small_heads:
             # Core's query workspace can retain a padded 64-head row stride.
@@ -721,17 +724,8 @@ class FlashSparseImpl(CoreSinkImpl):
                 sinks = sinks.contiguous()
         elif heads < padded:
             q = F.pad(q, (0, 0, 0, padded - heads))
-        # IndexGroup paths may deliberately omit kernel metadata. A fresh
-        # vendor scheduler is valid for sparse decode (no dummy tables needed).
-        if kernel_metadata is None or use_small_heads:
-            width = 512 if use_window_prefix else topk_indices.shape[-1]
-            scheduler = (
-                self._small_head_schedule(q, kv_c_and_k_pe_cache, width)
-                if use_small_heads else self._hcu_ops.get_metadata()[0]
-            )
-            table = lengths = None
-        else:
-            scheduler = kernel_metadata.scheduler_metadata
+        table = lengths = None
+        if kernel_metadata is not None and not use_small_heads:
             table = kernel_metadata.dummy_block_table
             lengths = kernel_metadata.cache_lens
         if use_window_prefix:
@@ -739,8 +733,12 @@ class FlashSparseImpl(CoreSinkImpl):
             # populate only the first 512 columns; preserve the shared 2048
             # source and its scheduler for compressed attention.
             topk_indices = topk_indices[..., :512]
-            if kernel_metadata is not None and not use_small_heads:
-                scheduler, _ = self._hcu_ops.get_metadata()
+        if use_small_heads:
+            scheduler = self._small_head_schedule(q, kv_c_and_k_pe_cache, topk_indices.shape[-1])
+        elif kernel_metadata is None or use_window_prefix or topk_length is not None:
+            scheduler, _ = self._hcu_ops.get_metadata()
+        else:
+            scheduler = kernel_metadata.scheduler_metadata
         result, lse = self._hcu_ops.with_kvcache(
             q=q,
             k_cache=kv_c_and_k_pe_cache.view(torch.uint8).unsqueeze(-2),
@@ -752,6 +750,7 @@ class FlashSparseImpl(CoreSinkImpl):
             is_fp8_kvcache=True,
             indices=topk_indices.clone(),
             attn_sink=sinks,
+            topk_length=topk_length,
         )
         return result[:, :, :heads], lse[:, :heads]
 

@@ -132,6 +132,127 @@ class HcuFP8QSAFlashAttentionBackend(qsa.Qwen4ExpQSABackend):
         return None
 
 
+def read_fp8(impl, layer, query, key_cache, value_cache, indices, read_table,
+             token_to_req, attn_metadata, output, *, kv_cache_dtype, row_offset=0,
+             host=None, raw=None):
+    """Apply the same FP8 reader policy after each cache owner resolves addresses."""
+    vendor = impl._hcu_qsa_reader
+    # HiSparse stages the prefill separately. Indexer offsets still refer to
+    # the whole batch, while requests and output are local to this span.
+    n = query.shape[0]
+    total = attn_metadata.num_actual_tokens
+    # FP8 storage still needs the dtype-specific reader. Gate only the
+    # optional transforms here, after either cache owner resolved addresses.
+    optimize = kv_cache_dtype in _FP8_ARCHES and optional_custom_ops_allowed()
+    # Only crop when the main cache provides its own bound. Do not
+    # specialize a captured decode graph to an indexer's current step.
+    max_seq_len = getattr(attn_metadata, "max_seq_len", 0)
+    if optimize and 0 < max_seq_len < indices.shape[1]:
+        # The native selector packs valid tokens, including the causal
+        # tail, before padding. FULL capture uses the model length bound.
+        width = (max_seq_len + 15) // 16 * 16
+        indices = indices[:, :width]
+    attention_query, attention_output = query, output
+    kv_heads = key_cache.shape[-2]
+    target_mmac = (
+        getattr(layer, "is_draft_layer", None) is False
+        and kv_heads in (1, 2)
+        and key_cache.shape[-1] == 256
+        and query.shape[1:] == (8 * kv_heads, 256)
+    )
+    start = 0
+    use_mmac = False
+    if (
+        optimize
+        and n >= MIN_QUERY_LENGTH
+        and row_offset + n == total
+        and getattr(attn_metadata, "max_query_len", 0) >= MIN_QUERY_LENGTH
+        and target_mmac
+    ):
+        if raw is None:
+            raw = _prefill_metadata(layer, attn_metadata)
+        # 0.36 keeps the host-side sequence bound on the raw indexer.
+        long_context = (max_seq_len or getattr(raw, "max_seq_len", 0)) >= MIN_CONTEXT_LENGTH
+        use_mmac = long_context and raw is not None and n == total and raw.num_prefill_tokens == n
+        if long_context and raw is not None and not use_mmac:
+            offset = getattr(raw, "_hcu_mixed_prefill_start", None)
+            if (
+                type(offset) is int
+                and raw.num_actual_tokens == total
+                and 0 < offset <= total - MIN_QUERY_LENGTH
+                and offset >= row_offset
+                and not qwen4_graph_dispatch.in_target_full_capture()
+                and (not query.is_cuda or not torch.cuda.is_current_stream_capturing())
+            ):
+                start = offset - row_offset
+                use_mmac = True
+    if (
+        optimize
+        and qwen4_graph_dispatch.in_target_full_capture()
+        and n == total
+        and 1 <= n <= qwen4_graph_dispatch.TARGET_FULL_G12_MAX_TOKENS
+        and target_mmac
+        and 1 <= getattr(attn_metadata, "max_query_len", 0) <= 4
+    ):
+        raw = _prefill_metadata(layer, attn_metadata)
+        use_mmac = (
+            raw is not None
+            and getattr(raw, "num_prefill_tokens", None) == 0
+            and getattr(raw, "num_decode_tokens", None) == n
+        )
+    requests = token_to_req[start:n]
+    if start:
+        vendor(
+            attention_query[:start], key_cache, value_cache,
+            indices[:start], read_table,
+            token_to_req[:start], out=attention_output[:start],
+            k_scale=layer._k_scale, v_scale=layer._v_scale,
+            kv_cache_dtype=kv_cache_dtype,
+        )
+        attention_query = attention_query[start:]
+        indices = indices[start:]
+        if host is not None and host.resident_size:
+            # Splitting G12 by request changes the reader's reduction
+            # order. Reuse resident pages only for the entire suffix.
+            staged = host.prefill_suffix(attn_metadata, raw, start)
+            if staged is not None:
+                first, (key_cache, value_cache, read_table) = staged
+                requests = requests - first
+    if use_mmac:
+        # The native FP8 MMAC reader takes twelve query heads per
+        # KV head. Pad each group separately to preserve the Q-to-KV
+        # mapping for TP1 (16 Q / 2 KV) and TP2 (8 Q / 1 KV).
+        attention_query = torch.nn.functional.pad(
+            attention_query.unflatten(1, (kv_heads, 8)), (0, 0, 0, 4),
+        ).flatten(1, 2)
+        attention_output = torch.empty_like(attention_query)
+    vendor(
+        attention_query, key_cache, value_cache, indices,
+        read_table, requests, out=attention_output,
+        k_scale=layer._k_scale, v_scale=layer._v_scale,
+        kv_cache_dtype=kv_cache_dtype,
+    )
+    if use_mmac:
+        output[start:n].unflatten(1, (kv_heads, 8)).copy_(
+            attention_output.unflatten(1, (kv_heads, 12))[:, :, :8],
+        )
+        if (
+            n <= qwen4_graph_dispatch.TARGET_FULL_G12_MAX_TOKENS
+            and qwen4_graph_dispatch.in_target_full_warmup()
+            and query.device.type == "cuda"
+            and not getattr(impl, "_hcu_qsa_g12_warmup_logged", False)
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            qwen4_graph_dispatch.logger.info(
+                "Qwen4 G12 warmup vendor receipt layer=%s n=%s heads=%s "
+                "side_decode=%s side_prefill=%s scope=%s",
+                getattr(layer, "layer_name", None), n, attention_query.shape[1],
+                raw.num_decode_tokens, raw.num_prefill_tokens,
+                qwen4_graph_dispatch.in_target_full_capture(),
+            )
+            impl._hcu_qsa_g12_warmup_logged = True
+
+
 def install():
     attention = qsa.Qwen4ExpQSAAttention
     impl = qsa.Qwen4ExpQSAImpl
@@ -152,6 +273,12 @@ def install():
         options = _checked_hisparse(
             (getattr(vllm_config, "additional_config", None) or {}).get("hcu_qwen4_hisparse")
         )
+        official = getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None)
+        if official is not None and options is not None:
+            raise ValueError("Choose either Core HiSparse or the legacy QSA mirror")
+        if official is not None and not optional_custom_ops_allowed():
+            raise ValueError("HCU QSA HiSparse requires custom ops")
+        original_cfg = vllm_config
         if options is not None:
             from .qwen4_host_cache import QsaHostCache, geometry, select_layer
 
@@ -209,9 +336,18 @@ def install():
             if getattr(device, "gcnArchName", "").split(":")[0] == "gfx938":
                 self.indexer._hcu_qsa_large_batch_selector = _load_native_selector()
 
+        if official is not None:
+            from . import qwen4_core_hisparse
+
+            qwen4_core_hisparse.bind(self, original_cfg, config)
+
     @wraps(cache_spec)
     def get_spec(self, vllm_config):
         spec = cache_spec(self, vllm_config)
+        if getattr(self, "hisparse_cache", None) is not None:
+            from .qwen4_core_hisparse import sparse_spec
+
+            return sparse_spec(self, spec)
         host = _checked_hisparse(getattr(self.impl, "_hcu_hisparse", None))
         if host is None or not host.resident_size:
             return spec
@@ -243,6 +379,13 @@ def install():
 
     @wraps(update_cache)
     def update(self, layer, key, value, kv_cache, slot_mapping, *, positions=None):
+        if getattr(layer, "hisparse_cache", None) is not None:
+            from .qwen4_core_hisparse import write
+
+            return write(layer, key, value, slot_mapping, positions, write_cache)
+        return write_cache(self, layer, key, value, kv_cache, slot_mapping, positions=positions)
+
+    def write_cache(self, layer, key, value, kv_cache, slot_mapping, *, positions=None):
         if getattr(self, "_hcu_qsa_reader", None) is None or self.kv_cache_dtype != _E5M2:
             return update_cache(self, layer, key, value, kv_cache, slot_mapping, positions=positions)
         if slot_mapping.numel():
@@ -265,8 +408,11 @@ def install():
 
     @wraps(run_attention)
     def attend(self, layer, query, kv_cache, attn_metadata, output, *, token_to_req):
-        vendor = getattr(self, "_hcu_qsa_reader", None)
-        if vendor is None:
+        if getattr(layer, "hisparse_cache", None) is not None:
+            from .qwen4_core_hisparse import attend as run_hisparse
+
+            return run_hisparse(layer, query, attn_metadata, output, token_to_req)
+        if getattr(self, "_hcu_qsa_reader", None) is None:
             return run_attention(
                 self, layer, query, kv_cache, attn_metadata, output, token_to_req=token_to_req
             )
@@ -291,111 +437,11 @@ def install():
                 if host.resident_size:
                     raw = _prefill_metadata(layer, attn_metadata)
                     key_cache, value_cache, read_table = host.prefill(attn_metadata, indexer=raw)
-            # Only crop when the main cache provides its own bound. Do not
-            # specialize a captured decode graph to an indexer's current step.
-            max_seq_len = getattr(attn_metadata, "max_seq_len", 0)
-            if self.kv_cache_dtype in _FP8_ARCHES and 0 < max_seq_len < logical_indices.shape[1]:
-                # The native selector packs valid tokens, including the causal
-                # tail, before padding. FULL capture uses the model length bound.
-                width = (max_seq_len + 15) // 16 * 16
-                logical_indices = logical_indices[:, :width]
-            attention_query, attention_output = query[:n], output[:n]
-            kv_heads = key_cache.shape[-2]
-            target_mmac = (
-                getattr(layer, "is_draft_layer", None) is False
-                and kv_heads in (1, 2)
-                and key_cache.shape[-1] == 256
-                and query.shape[1:] == (8 * kv_heads, 256)
+            read_fp8(
+                self, layer, query[:n], key_cache, value_cache, logical_indices,
+                read_table, token_to_req, attn_metadata, output[:n],
+                kv_cache_dtype=self.kv_cache_dtype, host=host, raw=raw,
             )
-            start = 0
-            use_mmac = False
-            if (
-                self.kv_cache_dtype in _FP8_ARCHES
-                and n >= MIN_QUERY_LENGTH
-                and attn_metadata.max_query_len >= MIN_QUERY_LENGTH
-                and target_mmac
-                and optional_custom_ops_allowed()
-            ):
-                if raw is None:
-                    raw = _prefill_metadata(layer, attn_metadata)
-                # 0.36 keeps the host-side sequence bound on the raw indexer.
-                long_context = (max_seq_len or getattr(raw, "max_seq_len", 0)) >= MIN_CONTEXT_LENGTH
-                use_mmac = long_context and raw is not None and raw.num_prefill_tokens == n
-                if long_context and raw is not None and not use_mmac:
-                    offset = getattr(raw, "_hcu_mixed_prefill_start", None)
-                    if (
-                        type(offset) is int
-                        and raw.num_actual_tokens == n
-                        and 0 < offset <= n - MIN_QUERY_LENGTH
-                        and not qwen4_graph_dispatch.in_target_full_capture()
-                        and (not query.is_cuda or not torch.cuda.is_current_stream_capturing())
-                    ):
-                        start = offset
-                        use_mmac = True
-            if (
-                qwen4_graph_dispatch.in_target_full_capture()
-                and self.kv_cache_dtype in _FP8_ARCHES
-                and 1 <= n <= qwen4_graph_dispatch.TARGET_FULL_G12_MAX_TOKENS
-                and target_mmac
-                and 1 <= getattr(attn_metadata, "max_query_len", 0) <= 4
-            ):
-                raw = _prefill_metadata(layer, attn_metadata)
-                use_mmac = (
-                    raw is not None
-                    and getattr(raw, "num_prefill_tokens", None) == 0
-                    and getattr(raw, "num_decode_tokens", None) == n
-                )
-            requests = token_to_req[start:n]
-            if start:
-                vendor(
-                    attention_query[:start], key_cache, value_cache,
-                    logical_indices[:start], read_table,
-                    token_to_req[:start], out=attention_output[:start],
-                    k_scale=layer._k_scale, v_scale=layer._v_scale,
-                    kv_cache_dtype=self.kv_cache_dtype,
-                )
-                attention_query = attention_query[start:]
-                logical_indices = logical_indices[start:]
-                if host is not None and host.resident_size:
-                    # Splitting G12 by request changes the reader's reduction
-                    # order. Reuse resident pages only for the entire suffix.
-                    staged = host.prefill_suffix(attn_metadata, raw, start)
-                    if staged is not None:
-                        first, (key_cache, value_cache, read_table) = staged
-                        requests = requests - first
-            if use_mmac:
-                # The native FP8 MMAC reader takes twelve query heads per
-                # KV head. Pad each group separately to preserve the Q-to-KV
-                # mapping for TP1 (16 Q / 2 KV) and TP2 (8 Q / 1 KV).
-                attention_query = torch.nn.functional.pad(
-                    attention_query.unflatten(1, (kv_heads, 8)), (0, 0, 0, 4),
-                ).flatten(1, 2)
-                attention_output = torch.empty_like(attention_query)
-            vendor(
-                attention_query, key_cache, value_cache, logical_indices,
-                read_table, requests, out=attention_output,
-                k_scale=layer._k_scale, v_scale=layer._v_scale,
-                kv_cache_dtype=self.kv_cache_dtype,
-            )
-            if use_mmac:
-                output[start:n].unflatten(1, (kv_heads, 8)).copy_(
-                    attention_output.unflatten(1, (kv_heads, 12))[:, :, :8],
-                )
-                if (
-                    n <= qwen4_graph_dispatch.TARGET_FULL_G12_MAX_TOKENS
-                    and qwen4_graph_dispatch.in_target_full_warmup()
-                    and query.device.type == "cuda"
-                    and not getattr(self, "_hcu_qsa_g12_warmup_logged", False)
-                    and not torch.cuda.is_current_stream_capturing()
-                ):
-                    qwen4_graph_dispatch.logger.info(
-                        "Qwen4 G12 warmup vendor receipt layer=%s n=%s heads=%s "
-                        "side_decode=%s side_prefill=%s scope=%s",
-                        getattr(layer, "layer_name", None), n, attention_query.shape[1],
-                        raw.num_decode_tokens, raw.num_prefill_tokens,
-                        qwen4_graph_dispatch.in_target_full_capture(),
-                    )
-                    self._hcu_qsa_g12_warmup_logged = True
         return output
 
     qwen4_graph_dispatch.install(

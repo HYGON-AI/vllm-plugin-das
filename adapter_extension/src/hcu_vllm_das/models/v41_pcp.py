@@ -361,8 +361,15 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
         install_model_entry_reset(self, vllm_config, 384)
         self._hcu_int8_lm_head = False
         from ..quantization.ct_w4a8 import HcuDSV41CTW4A8Config
+        from ..quantization.dsv41_channel_fp8 import HcuDSV41ChannelFP8Config
 
         quant_config = vllm_config.quant_config
+        if isinstance(quant_config, HcuDSV41ChannelFP8Config):
+            from ..quantization.channel_projections import ChannelProjections
+
+            self._hcu_channel_projections = ChannelProjections(
+                self, draft=False, dtype=vllm_config.model_config.dtype
+            )
         if isinstance(quant_config, HcuDSV41CTW4A8Config):
             from ..moe.ct_w4a8_overlap import bind_shared_overlap
             from ..w4a8_projections import bind_vocab_head, bind_wo_a
@@ -379,6 +386,9 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
                     native.logger.info("DSV4.1 HCU PCP compressor pointer compatibility enabled")
 
     def load_weights(self, weights):
+        convert = getattr(self, "_hcu_channel_projections", None)
+        if convert is not None:
+            weights = convert(weights)
         if getattr(self, "_hcu_int4_engram", False):
             from ..v41_engram_int4 import map_embedding_weights
 
@@ -417,16 +427,13 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
     def forward(self, input_ids, positions, intermediate_tensors=None,
                 inputs_embeds=None, lookback_token_ids=None, **kwargs):
         session = getattr(self, '_hcu_static_eplb_session', None)
-        record_step = False
         if session is not None:
             rows = positions.shape[0] if inputs_embeds is None else inputs_embeds.shape[0]
-            record_step = session.prepare(rows)
-        output = super().forward(input_ids, positions, intermediate_tensors,
-                                 inputs_embeds,
-                                 lookback_token_ids=lookback_token_ids, **kwargs)
-        if record_step:
-            session.step()
-        return output
+            return static_eplb.calibration_forward(
+                session, rows, super().forward, input_ids, positions, intermediate_tensors,
+                inputs_embeds, lookback_token_ids=lookback_token_ids, **kwargs)
+        return super().forward(input_ids, positions, intermediate_tensors,
+                               inputs_embeds, lookback_token_ids=lookback_token_ids, **kwargs)
 
 
 def _fp4_attention(cfg):

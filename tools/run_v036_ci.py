@@ -19,6 +19,7 @@ import shutil
 import tempfile
 import subprocess
 import sys
+from time import monotonic
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -67,6 +68,7 @@ MIXED_GFX938_TESTS = ('tests/vllm036/test_hy4_standalone_gate_flags.py',
                       'tests/vllm036/test_minimax31_online_markov.py',
                       'tests/vllm036/test_dsv4_decode.py',
                       'tests/vllm036/test_dsv4_prefill.py',
+                      'tests/vllm036/test_dsv4_slimquant.py',
                       'tests/vllm036/test_hy4_dfly_synthetic_config.py')
 DFLY_QUERY_TEST = 'tests/models/hy_v4/test_flash_dfly_expanded_query.py'
 HY4_GFX938_TESTS = ('tests/vllm036/test_hy4_fused_routing_padding_gpu.py',
@@ -86,6 +88,7 @@ ATTENTION_DEVICE_TESTS = ('tests/vllm036/test_flash_attention_hcu.py',
                           'tests/vllm036/test_glm_loop_sparse_hcu.py',
                           'tests/vllm036/test_ling_csa_hcu.py',
                           E4M3_ATTENTION_TEST,
+                          'tests/vllm036/test_core_hisparse_hcu.py',
                           'tests/vllm036/test_qwen4_qsa_hcu.py')
 QWEN_DEVICE_TESTS = ('tests/vllm036/test_gdn_prefill_hcu.py',
                      'tests/vllm036/test_gdn_decode_hcu.py',
@@ -496,6 +499,28 @@ def pytest_sessionstart(session):
         raise ValueError(f'{tier}: unexpected visible architectures: {visible}')
     if session.config.getini('junit_suite_name') != tier and len(visible) != 1:
         raise ValueError('device shard must see exactly one HCU of the selected architecture')
+
+
+def _device_file_progress(session, path=None):
+    """Report file boundaries even if a timeout prevents the final JUnit write."""
+    previous, started = getattr(session, '_v036_file', (None, None))
+    if path == previous:
+        return
+    tier = session.config.getini('junit_suite_name')
+    now = monotonic()
+    if previous:
+        print(f'\n{tier} done {previous} {now - started:.1f}s', flush=True)
+    if path:
+        print(f'{tier} start {path}', flush=True)
+    session._v036_file = path, now
+
+
+def pytest_runtest_protocol(item):
+    _device_file_progress(item.session, item.nodeid.partition('::')[0])
+
+
+def pytest_sessionfinish(session):
+    _device_file_progress(session)
 
 
 def pytest_deselected(items):

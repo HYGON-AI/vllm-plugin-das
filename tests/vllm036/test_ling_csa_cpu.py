@@ -26,7 +26,7 @@ def test_csa_text_rope_strided_decode_positions():
 
     load_general_plugins()
     config = BailingMoeV3TextConfig(max_position_embeddings=32)
-    device = "cuda" if current_platform.is_cuda_alike() else "cpu"
+    device = "cuda" if current_platform.is_cuda_alike() and torch.cuda.is_available() else "cpu"
     with set_current_vllm_config(VllmConfig(device_config=DeviceConfig(device))):
         rotary = LingCSARotary(config).to(device)
         anchors = torch.tensor([[4, 4, 4], [12, 12, 12]], device=device)
@@ -165,17 +165,23 @@ def test_split_mla_interleaved_and_missing():
     with pytest.raises(ValueError, match="Duplicate"):
         list(merge_ling_mla_weights(stream+[(a+"kv_b_proj.weight", k)]))
 
-def test_ling_config_through_core():
-    from vllm.plugins import load_general_plugins
+def test_ling_config_through_core(monkeypatch):
     from hcu_adapter.infra import hcu_env
+    from vllm.plugins import load_general_plugins
+    from vllm.transformers_utils.configs import bailing_moe_v3_vl
+
+    from tests.vllm036.ling_csa_utils import bind_ling
 
     load_general_plugins()
     if not hcu_env.vllm_custom_ops_allowed():
         pytest.skip("HCU model backports disabled")
-    text = BailingMoeV3TextConfig(num_hidden_layers=4, layer_group_size=[1, 0, 0, 1],
-                                  index_topk=2048, index_compress_ratio=4)
+    bound = bind_ling(monkeypatch, bailing_moe_v3_vl)
+    text = bound.BailingMoeV3TextConfig(
+        num_hidden_layers=4, layer_group_size=[1, 0, 0, 1],
+        index_topk=2048, index_compress_ratio=4,
+    )
     assert text.index_kpool == 4
     assert text.layer_types == layer_types(4, [1, 0, 0, 1])
-    assert BailingMoeV3TextConfig(num_hidden_layers=4, layer_group_size=2).layer_types == [
+    assert bound.BailingMoeV3TextConfig(num_hidden_layers=4, layer_group_size=2).layer_types == [
         "linear_attention", "full_attention", "linear_attention", "full_attention"
     ]

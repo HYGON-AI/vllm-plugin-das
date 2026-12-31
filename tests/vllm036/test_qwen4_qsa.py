@@ -367,3 +367,20 @@ def test_host_decode_preserves_target_reader_policy(monkeypatch, resident_size, 
     assert args[5].data_ptr() == reader.requests.data_ptr()
     assert host.resolve.call_args.args[3] is metadata.block_table
     torch.testing.assert_close(query, out, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_core_config_rejects_conflicts_before_cache_allocation(monkeypatch, enabled):
+    from hcu_vllm_das.attention import qwen4_qsa as provider
+
+    attention = provider.qsa.Qwen4ExpQSAAttention
+    monkeypatch.setattr(provider, "optional_custom_ops_allowed", lambda: enabled)
+    provider.install()
+    cfg = SimpleNamespace(
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+        attention_config=SimpleNamespace(hisparse_config=SimpleNamespace()),
+        additional_config={"hcu_qwen4_hisparse": {}} if enabled else {},
+    )
+    error = "either Core HiSparse" if enabled else "requires custom ops"
+    with pytest.raises(ValueError, match=error):
+        attention.__init__(SimpleNamespace(), vllm_config=cfg, config=SimpleNamespace(), layer_id=0)
