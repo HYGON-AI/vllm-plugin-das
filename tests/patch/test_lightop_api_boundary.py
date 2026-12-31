@@ -62,6 +62,7 @@ LEGACY_TOP_LEVEL_IMPORTS = {
         "lightop_gather",
     ),
 }
+EXPECTED_PCP_TARGET_ASSIGNMENT = 'TARGET_MODULE = "vllm.models.deepseek_v4.amd.rocm"'
 LEGACY_TOP_LEVEL_MODULE_IMPORTS = {
     (
         "vllm_hcu/patch/worker/core_fix/patch_deepseek_v4_pcp.py",
@@ -261,7 +262,7 @@ setattr(cls, _MARKER, True)
             if isinstance(node, ast.Call) and ast.dump(node) == expected_loader
         }
         expected_target = ast.dump(ast.parse(
-            'TARGET_MODULE = "vllm.models.deepseek_v4.amd.rocm"'
+            EXPECTED_PCP_TARGET_ASSIGNMENT
         ).body[0])
         targets = [node for node in tree.body if ast.dump(node) == expected_target]
         if reviewed_exact_loaders and len(targets) != 1:
@@ -1088,7 +1089,7 @@ def test_legacy_owner_rejects_indirect_dependency_updates(
 
 
 @pytest.mark.parametrize("target", [
-    'TARGET_MODULE = "vllm.models.deepseek_v4.amd.rocm"',
+    EXPECTED_PCP_TARGET_ASSIGNMENT,
     "TARGET_MODULE = __name__",
     "",
 ], ids=["canonical", "dynamic", "empty"])
@@ -1106,7 +1107,7 @@ def test_legacy_owner_pins_exact_loader_target(tmp_path: Path, target: str) -> N
     violations = scan_lightop_imports(root)
 
     assert (violations == []) == (
-        target == 'TARGET_MODULE = "vllm.models.deepseek_v4.amd.rocm"'
+        target == EXPECTED_PCP_TARGET_ASSIGNMENT
     )
 
 
