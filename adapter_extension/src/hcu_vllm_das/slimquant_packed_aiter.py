@@ -24,7 +24,7 @@ from vllm.model_executor.utils import set_weight_attrs
 from . import slimquant_activation as lifecycle
 from .moe.aiter_plans import require_local_aiter, resolve_gemm1_limit
 from .moe.aiter_w4a8 import execute_prepared_w4a8
-from .slimquant_routes import prepare_packed_provider_inputs
+from .slimquant_routes import map_packed_ep_expert_ids, prepare_packed_provider_inputs
 from .slimquant_legacy_moec import prepare_legacy_moec, uses_legacy_moec
 
 logger = init_logger("vllm.hcu_vllm_das.slimquant_packed_aiter")
@@ -56,12 +56,6 @@ def _packed_activation(owner):
         "Packed SlimQuant requires SiLU without alpha/beta overrides or "
         "swigluoai_uninterleave with positive alpha, beta=1 and swiglu_limit"
     )
-
-
-def map_packed_ep_expert_ids(topk_ids, expert_map):
-    """Keep Core's coordinate system until each rank runs its local experts."""
-    local_ids = expert_map[topk_ids.clamp_min(0).long()]
-    return torch.where(topk_ids >= 0, local_ids, -1)
 
 
 def _guard_packed_weights(context):

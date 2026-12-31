@@ -552,6 +552,13 @@ class SlimQuantConfig(CompressedTensorsConfig):
                 method = SlimQuantPackedAiterExperts(layer.moe_config)
                 method.prepare()
                 return method
+            activation = getattr(layer.moe_config, "activation", None)
+            if getattr(activation, "value", activation) == "situ":
+                from .moe.slimquant_situ import select_packed_situ
+
+                method = select_packed_situ(layer)
+                if method is not None:
+                    return method
             return SlimQuantInt8Experts(
                 self.weight_quant, self.input_quant, layer.moe_config
             )

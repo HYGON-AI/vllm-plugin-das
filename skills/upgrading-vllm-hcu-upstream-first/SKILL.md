@@ -717,6 +717,15 @@ on real tensors. Verify the sigmoid input, clamp order, signed nibble position
 and both row scales independently. A high-nibble factor observed on one ABI
 does not establish the convention for another. Size the resident weights and
 conversion workspace before planning a multi-node launch.
+Select packed execution once before weight allocation, only for auto with
+custom operators enabled, a compatible provider and an active pre-mutation
+guard. Keep Core routing, shared experts and reductions. Check complete local
+shard ownership and reject partial updates before mutating live weights.
+Test both TP and EP with changed inputs and expert IDs across graph replays.
+For the signed-nibble BoltOps interface, convert the high-bit scale by 16
+once. Keep this conversion out of other providers. Verify zero-filled
+gate/up rows and packed down columns when Core pads the logical TP width.
+Report the number of active routes, local experts and simulated ranks.
 
 When Core renames a DSA projection after applying its public mapper, use the
 active text loader's ordered mapping during layer construction. Replay the

@@ -1631,3 +1631,169 @@ def test_kda_layerwise_reload_validates_children_after_finalize(kda_split, monke
     else:
         finish_reload(layer, None, torch.device("cpu"))
         assert torch.equal(layer.qkv.weight, -before)
+
+
+@pytest.fixture
+def situ_layer(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    import torch
+    from hcu_adapter.bridges import vllm_model_load
+    from hcu_vllm_das import slimquant
+    from hcu_vllm_das.moe import slimquant_situ
+
+    layer = object.__new__(slimquant.RoutedExperts)
+    torch.nn.Module.__init__(layer)
+    layer.moe_config = NS(
+        moe_backend="auto", activation="situ", activation_situ_beta=2.5,
+        activation_situ_linear_beta=13., num_experts=2, num_local_experts=2,
+        num_logical_experts=2, experts_per_token=2, in_dtype=torch.bfloat16,
+        is_act_and_mul=True, has_bias=False, is_lora_enabled=False,
+        has_hash_routing=False, swiglu_limit=None, swiglu_beta=None, swiglu_alpha=None,
+        hidden_dim=8, hidden_dim_unpadded=8,
+        intermediate_size_per_partition=4, intermediate_size_per_partition_unpadded=4,
+        tp_rank=1, tp_shard_with_padding=False,
+        moe_parallel_config=NS(tp_size=2, use_ep=False, enable_eplb=False, sp_size=1,
+                               dp_size=1, pcp_size=1, all2all_backend="allgather_reducescatter"),
+    )
+    layer.quant_config = slimquant.SlimQuantConfig(checkpoint_config(legacy=True))
+    layer.apply_router_weight_on_input = False
+    layer.shared_expert_online_loader = None
+    layer.global_num_experts = 2
+    layer.expert_map_manager = NS(num_fused_shared_experts=0, map_global_to_local=lambda idx: idx)
+    cfg = NS(load_config=NS(load_format="auto"), offload_config=NS(
+        uva=NS(cpu_offload_gb=0), prefetch=NS(offload_group_size=0)))
+    monkeypatch.setattr(slimquant_situ, "get_current_vllm_config_or_none", lambda: cfg)
+    monkeypatch.setattr(vllm_model_load, "model_mutation_guard_unavailable_reason", lambda cfg: None)
+    monkeypatch.setattr(slimquant, "SlimQuantInt8Experts", lambda *args: "fallback")
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    return layer, cfg, slimquant_situ
+
+
+@pytest.mark.parametrize("case", [
+    "off", "explicit", "silu", "legacy_worker", "missing_provider", "bias", "router_input",
+    "offload", "dummy", "ipc_cache", "eplb", "ep_too_few", "deepep", "sp", "pcp",
+    "odd_logical", "odd_padded", "hidden_pad", "short_storage",
+])
+def test_situ_skips_incompatible_route_before_provider_import(situ_layer, monkeypatch, case):
+    from hcu_adapter.bridges import vllm_model_load
+
+    layer, config, impl = situ_layer
+    moe = layer.moe_config
+    p = moe.moe_parallel_config
+    monkeypatch.setattr(impl, "_provider", lambda: pytest.fail("unexpected BoltOps lookup"))
+    if case == "off":
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    elif case == "explicit":
+        moe.moe_backend = "triton"
+    elif case == "silu":
+        moe.activation = "silu"
+    elif case == "legacy_worker":
+        monkeypatch.setattr(vllm_model_load, "validate_model_weight_update", None)
+    elif case == "missing_provider":
+        monkeypatch.setattr(impl, "_provider", lambda: None)
+    elif case == "bias":
+        moe.has_bias = True
+    elif case == "router_input":
+        layer.apply_router_weight_on_input = True
+    elif case == "offload":
+        config.offload_config.uva.cpu_offload_gb = 1
+    elif case in ("dummy", "ipc_cache"):
+        config.load_config.load_format = case
+    elif case == "eplb":
+        p.enable_eplb = True
+    elif case == "ep_too_few":
+        p.use_ep = True
+        moe.num_local_experts = 1
+    elif case == "deepep":
+        p.use_ep, p.all2all_backend = True, "deepep_low_latency"
+    elif case == "sp":
+        p.sp_size = 2
+    elif case == "pcp":
+        p.pcp_size = 2
+    elif case == "odd_logical":
+        moe.intermediate_size_per_partition_unpadded = 3
+    elif case == "odd_padded":
+        moe.intermediate_size_per_partition = 5
+    elif case == "hidden_pad":
+        moe.hidden_dim = 10
+    elif case == "short_storage":
+        moe.intermediate_size_per_partition = 2
+    assert layer.quant_config.get_quant_method(layer, "model.layers.1.mlp.experts") == "fallback"
+
+
+@pytest.mark.parametrize("beta,linear", [
+    (None, 2), (True, 25), (0, None), (-1, 2), (float("nan"), 3), (2, 0), (2, float("inf")),
+])
+def test_situ_rejects_invalid_activation(situ_layer, beta, linear):
+    layer, _, impl = situ_layer
+    layer.moe_config.activation_situ_beta = beta
+    layer.moe_config.activation_situ_linear_beta = linear
+    with pytest.raises(ValueError, match="activation parameters"):
+        impl.select_packed_situ(layer)
+
+
+@pytest.mark.parametrize("linear", [None, 13.])
+@pytest.mark.parametrize("padded", [4, 6])
+def test_situ_packed_core_slices_and_weight_lifetime(situ_layer, monkeypatch, linear, padded):
+    import torch
+
+    layer, _, impl = situ_layer
+    layer.moe_config.activation_situ_linear_beta = linear
+    layer.moe_config.intermediate_size_per_partition = padded
+    calls = []
+
+    def provider(x, w1, w2, scores, ids, **kwargs):
+        calls.append((x, scores, ids, kwargs))
+        return x
+
+    monkeypatch.setattr(impl, "_provider", lambda: provider)
+    method = layer.quant_config.get_quant_method(layer, "model.layers.1.mlp.experts")
+    assert isinstance(method, impl.PackedSituExperts)
+    layer.quant_method = method
+    method.create_weights(layer, 2, 8, padded, torch.bfloat16, weight_loader=layer.weight_loader)
+    pointers = [p.data_ptr() for p in layer.parameters()]
+    for expert in range(2):
+        for shard, value in (("w3", 3), ("w2", 2), ("w1", 1)):
+            name = ("w2" if shard == "w2" else "w13") + "_weight"
+            for scale in (True, False):
+                key = name + ("_scale" if scale else "")
+                param = getattr(layer, key)
+                data = torch.full((8, 1 if scale else 4), value, dtype=param.dtype)
+                if shard != "w2":
+                    data[:4] = -1
+                elif not scale:
+                    data[:, :2] = -1
+                param.weight_loader(param, data, key, shard, expert)
+                with pytest.raises(ValueError, match="Duplicate"):
+                    param.weight_loader(param, data, key, shard, expert)
+    method.process_weights_after_loading(layer)
+    method.process_weights_after_loading(layer)
+    assert [p.data_ptr() for p in layer.parameters()] == pointers
+    assert layer.w13_weight.shape == (2, 2*padded, 4)
+    assert layer.w2_weight.shape == (2, 8, padded//2)
+    for half, value in enumerate((1, 3)):
+        weights = layer.w13_weight.chunk(2, dim=1)[half]
+        scales = layer.w13_weight_scale.chunk(2, dim=1)[half]
+        assert torch.all(weights[:, :4] == value) and torch.all(scales[:, :4] == 16*value)
+        assert not weights[:, 4:].count_nonzero()
+    assert torch.all(layer.w2_weight_scale == 32)
+    assert torch.all(layer.w2_weight[:, :, :2] == 2)
+    assert not layer.w2_weight[:, :, 2:].count_nonzero()
+    x = torch.ones(2, 8, dtype=torch.bfloat16)
+    x[1].fill_(float("nan"))
+    ids = torch.tensor([[1, -1], [-1, -1]], dtype=torch.int32)
+    scores = torch.ones(2, 2)
+    assert layer.forward_modular(x[:0], scores[:0], ids[:0]).shape == (0, 8)
+    layer.forward_modular(x, scores, ids)
+    (clean, probs, indices, options), = calls
+    assert not clean[1].count_nonzero() and not probs[1].count_nonzero()
+    assert indices[0].tolist() == [1, 0] and probs[0].tolist() == [1., 0.]
+    assert options["activation"] == "situ" and options["activation_situ_beta"] == 2.5
+    assert options["activation_situ_linear_beta"] == linear
+    assert options["w1_scale"].data_ptr() == layer.w13_weight_scale.data_ptr()
+    with pytest.raises(RuntimeError, match="weight_transfer"):
+        method.validate_weight_update(layer, operation="weight_transfer")
+    layer.w2_weight = torch.nn.Parameter(layer.w2_weight.clone(), requires_grad=False)
+    with pytest.raises(RuntimeError, match="parameters changed"):
+        layer.forward_modular(x, scores, ids)
