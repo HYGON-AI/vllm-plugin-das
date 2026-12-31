@@ -175,14 +175,21 @@ def _run_decode_start(rank, directory):
             rec = DecodeRecorder(opts, torch.zeros(2, 384, dtype=torch.int32), state)
             rows = 6 if rank else 0
             rec.begin_step(rows)
-            assert rec.rows.item() == 0
+            assert rec.rows.item() == 0 and rec.step == 0
             if rank == 0:
                 start.touch()
             rec.begin_step(rows)
             assert rec.start is None and rec.rows.item() == rows
             with patch.object(dist, 'broadcast', side_effect=AssertionError('already armed')):
                 rec.begin_step(3)
-            assert rec.real_rows == [0, rows, 3]
+            assert rec.real_rows == [rows, 3] and rec.step == 2
+
+            # Only the remote filesystem contains a partial previous run.
+            opts.expert_map_record_path = directory / f'local-{rank}'
+            if rank == 1:
+                (directory / 'local-1.step000000004.ep1.npz').touch()
+            with pytest.raises(runtime.StaticEplbError, match='prefix'):
+                DecodeRecorder(opts, torch.zeros(2, 384, dtype=torch.int32), state)
     finally:
         dist.destroy_process_group()
 
@@ -219,13 +226,14 @@ def cpu_recorder(tmp_path, monkeypatch):
         return DecodeRecorder(opts, torch.zeros(2, 6, dtype=torch.int32), state)
 
 
-def _assert_recorded_steps(tmp_path, steps, interval):
+def _assert_recorded_steps(tmp_path, steps, interval, *, complete=True):
     previous = 0
     for path in sorted(tmp_path.glob('trace.step*.ep1.npz')):
         end = int(path.name.split('.')[1][4:])
         assert end == min(previous + interval, steps)
         expected = np.arange(previous + 1, end + 1)
         with np.load(path, allow_pickle=False) as data:
+            assert data['final_step'].item() == (steps if complete and end == steps else 0)
             np.testing.assert_array_equal(data['decode_rows'], expected)
             counts = np.broadcast_to(expected[:, None, None], (len(expected), 2, 6))
             np.testing.assert_array_equal(data['counts'], counts)
@@ -280,7 +288,7 @@ def test_decode_close_after_writer_backlog(cpu_recorder, tmp_path, monkeypatch, 
         release.set()
         rec.close()
 
-    _assert_recorded_steps(tmp_path, 2 * interval, interval)
+    _assert_recorded_steps(tmp_path, 2 * interval, interval, complete=False)
 
 
 @pytest.mark.parametrize('steps', [1, 201])
@@ -318,32 +326,83 @@ def test_decode_shutdown_propagates_writer_failure(cpu_recorder, monkeypatch, st
 
 
 @torch.inference_mode()
+def test_decode_wait_does_not_queue_writes(cpu_recorder, tmp_path, monkeypatch):
+    rec = cpu_recorder
+    rec.block = rec.block[:1]
+    rec.start = tmp_path / 'start'
+    with monkeypatch.context() as m:
+        m.setattr(rec.writer, 'submit', lambda *args: pytest.fail('write before start'))
+        for _ in range(4):
+            rec.load.fill_(1)
+            rec.begin_step(6)
+            assert not rec.load.any() and rec.rows.item() == 0
+            assert rec.step == 0 and rec.real_rows == []
+        rec.close()
+    assert not list(tmp_path.glob('*.npz'))
+
+
+@torch.inference_mode()
 def test_step_before_replay(cpu_recorder, tmp_path):
     rec = cpu_recorder
-    rec.block = rec.block[:4]
-    rec.load.fill_(1)
+    rec.block = rec.block[:2]
     rec.start = tmp_path / 'start'
     rec.begin_step(6)
-    assert rec.rows.item() == 0
     rec.start.touch()
     rec.begin_step(6)
-    assert rec.rows.item() == 6 and not rec.load.any()
     rec.load[:, 5] = 3
     rec.begin_step(0)
     assert rec.rows.item() == 0 and not rec.load.any()
-    assert torch.all(rec.block[1, :, 5] == 3)
-    assert rec.real_rows == [0, 6, 0]
+    assert torch.all(rec.block[0, :, 5] == 3)
+    assert rec.real_rows == [6, 0]
     rec.begin_step(12)
-    history = []
+    assert rec.real_rows == [12]
+    rec.close()
+    with np.load(tmp_path / 'trace.step000000002.ep1.npz') as data:
+        np.testing.assert_array_equal(data['decode_rows'], [6, 0])
+        assert data['final_step'].item() == 0
+    with np.load(tmp_path / 'trace.step000000003.ep1.npz') as data:
+        np.testing.assert_array_equal(data['decode_rows'], [12])
+        assert data['final_step'].item() == 3
 
-    def flush():
-        history.append(rec.real_rows)
-        rec.real_rows = []
 
-    rec._flush = flush
-    rec.begin_step(18)
-    assert history == [[0, 6, 0, 12]]
-    assert rec.real_rows == [18]
+@torch.inference_mode()
+def test_decode_rejects_reused_prefix(cpu_recorder, tmp_path):
+    rec = cpu_recorder
+    rec.block = rec.block[:2]
+    for _ in range(4):
+        rec.begin_step(4)
+        rec.load.fill_(4)
+    rec.close()
+    opts = decode_config(expert_map_record_path=str(rec.path), record_step_interval=2)
+    state = NS(num_unpadded_tokens_tensors=[rec.rows])
+    with pytest.raises(runtime.StaticEplbError, match='prefix'):
+        DecodeRecorder(runtime.read_options(opts), rec.load, state)
+    with np.load(tmp_path / 'trace.step000000004.ep1.npz') as data:
+        np.testing.assert_array_equal(data['decode_rows'], [4, 4])
+
+
+@pytest.mark.parametrize('method,tokens,adaptive,flag,enabled', [
+    (None, 0, False, '1', False), ('mtp', 5, False, '1', False),
+    ('dspark', 3, False, '1', False), ('dspark', 5, True, '1', False),
+    ('dspark', 5, False, '0', False), ('dspark', 5, False, '1', True)])
+def test_decode_split_k_scope(routing, monkeypatch, method, tokens, adaptive, flag, enabled):
+    cfg = decode_config()
+    if method:
+        cfg.speculative_config = NS(method=method, num_speculative_tokens=tokens,
+                                    enable_adaptive_verification=adaptive)
+    binding = routing.binding
+    provider = NS(supported=lambda *args: False, project_decode=lambda x, w: x + 1)
+    lookup = binding.optional_adapter_module
+    monkeypatch.setattr(binding, 'optional_adapter_module',
+                        lambda name: provider if 'stagger' in name else lookup(name))
+    monkeypatch.setenv('HCU_DSV41_DECODE_GATE_SPLIT_K', flag)
+    monkeypatch.setattr(binding, '_eligible', lambda gate: True)
+    monkeypatch.setattr(binding, '_eligible_bound', lambda gate: True)
+    gate = NS(forward=lambda x: x, weight=None, _return=lambda x: x)
+    routing.moe.gate = gate
+    assert binding.bind_router(cfg, routing.moe)
+    for m in (6, 12, 18):
+        assert torch.all(gate.forward(torch.zeros(m)) == int(enabled and m in (6, 12)))
 
 
 @pytest.mark.parametrize('rank', range(8))

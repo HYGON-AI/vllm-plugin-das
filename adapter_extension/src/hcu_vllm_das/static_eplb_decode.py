@@ -2,6 +2,7 @@
 """V2 Decode calibration. Snapshot Core's target counters outside graph replay."""
 from __future__ import annotations
 
+import re
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
@@ -10,6 +11,34 @@ import numpy as np
 import torch
 
 from .static_eplb_record import _MarkerAction, _atomic_write, _marker_action
+
+
+def _fresh_prefix(value, group):
+    """Each Decode rank writes blocks, possibly on a different filesystem."""
+    from .static_eplb_runtime import StaticEplbError
+
+    error = None
+    try:
+        path = Path(value).expanduser().absolute()
+        pattern = re.compile(re.escape(path.name) + r'\.step[0-9]+\.ep[0-9]+\.npz')
+        try:
+            existing = next((p for p in path.parent.iterdir() if pattern.fullmatch(p.name)), None)
+        except FileNotFoundError:
+            existing = None  # The first atomic write creates the directory.
+        if existing is not None:
+            raise StaticEplbError(f'Decode calibration prefix already in use: {existing}')
+    except Exception as exc:
+        error = exc
+
+    # A local failure must stop all peers before any forward can write data.
+    if torch.distributed.is_initialized():
+        failed = torch.tensor([int(error is not None)], dtype=torch.int32, device='cpu')
+        torch.distributed.all_reduce(failed, group=group.cpu_group)
+        if failed.item() and error is None:
+            raise StaticEplbError('Decode calibration prefix rejected on another EP rank')
+    if error is not None:
+        raise error
+    return path
 
 
 def decode_rows(batch):
@@ -76,8 +105,9 @@ class DecodeRecorder:
     def __init__(self, options, load, state, layout=None):
         from vllm.distributed import get_ep_group
 
-        self.rank = get_ep_group().rank_in_group
-        self.path = Path(options.expert_map_record_path).expanduser().absolute()
+        group = get_ep_group()
+        self.rank = group.rank_in_group
+        self.path = _fresh_prefix(options.expert_map_record_path, group)
         self.start = Path(options.record_start_file).expanduser() if options.record_start_file else None
         # Core counts physical IDs. Tag non-identity blocks so offline tools
         # cannot silently mistake them for logical expert histograms.
@@ -90,30 +120,34 @@ class DecodeRecorder:
         self.writer = ThreadPoolExecutor(max_workers=1)
         self.pending = None
         self._closed = False
+        self._aborted = False
 
-    def _save(self, path, ready, host, real_rows):
+    def _save(self, path, ready, host, real_rows, final_step=0):
         ready.synchronize()  # background writer only, never the replay thread
         data = BytesIO()
         counts = host.numpy()
         rows = np.asarray(real_rows, dtype=np.int32)
         # The counts and the CPU batch metadata must describe the same step.
-        # Ignore kernel warmups and unarmed steps even if a capture touched the buffer.
+        # Ignore idle steps and warmups even if a capture touched the buffer.
         counts[rows == 0] = 0
-        np.savez_compressed(data, counts=counts, decode_rows=rows, **self.metadata)
+        # Only the last atomic block seals this rank's trace. Offline readers
+        # must see the same nonzero final step on all ranks before planning.
+        np.savez_compressed(data, counts=counts, decode_rows=rows,
+                            final_step=final_step, **self.metadata)
         _atomic_write(path, data.getvalue())
 
     def begin_step(self, rows):
         if self._closed:
             raise RuntimeError('Decode recorder is closed')
+        if self.start is not None:
+            # Even idle ranks join the decision. Waiting is not a trace step.
+            if _marker_action(self.start) != _MarkerAction.RECORD:
+                self.load.zero_()
+                self.rows.zero_()
+                return
+            self.start = None
         self._snapshot()
         self.load.zero_()
-        # Idle peers must join the leader's decision before replay too.
-        # Once armed, all ranks skip the marker collective permanently.
-        if self.start is not None:
-            if _marker_action(self.start) == _MarkerAction.RECORD:
-                self.start = None
-            else:
-                rows = 0
         self.rows.fill_(rows)
         self.real_rows.append(rows)
         self.step += 1
@@ -127,6 +161,7 @@ class DecodeRecorder:
         # can then retry the same snapshot without advancing the file suffix.
         if flush and self.pending is not None:
             if not final and not self.pending.done():
+                self._aborted = True
                 raise RuntimeError('Decode recorder cannot keep up; increase record_step_interval')
             self.pending.result()
         self.block[n - 1].copy_(self.load)
@@ -153,5 +188,8 @@ class DecodeRecorder:
         ready = torch.cuda.Event()
         ready.record()
         path = Path(f'{self.path}.step{self.step:09d}.ep{self.rank}.npz')
-        self.pending = self.writer.submit(self._save, path, ready, host, self.real_rows)
+        # Preserve the tail for diagnosis after backpressure, without
+        # advertising a failed calibration as complete.
+        final_step = self.step if self._closed and not self._aborted else 0
+        self.pending = self.writer.submit(self._save, path, ready, host, self.real_rows, final_step)
         self.real_rows = []

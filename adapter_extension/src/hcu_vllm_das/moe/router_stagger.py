@@ -177,7 +177,12 @@ def bind_router(config, moe):
     module = optional_adapter_module('hcu_adapter.kernels.router_stagger_triton')
     if module is None:
         return topk_bound
+    # M=6/12 is qualified only for one/two fixed DSpark5 verification groups.
+    spec = getattr(config, 'speculative_config', None)
     if (_flag('HCU_DSV41_DECODE_GATE_SPLIT_K', default=False)
+            and getattr(spec, 'method', None) == 'dspark'
+            and getattr(spec, 'num_speculative_tokens', None) == 5
+            and not getattr(spec, 'enable_adaptive_verification', False)
             and p.data_parallel_size == 8 and p.enable_expert_parallel
             and p.pipeline_parallel_size == 1 and hasattr(module, 'project_decode')):
         gate._hcu_decode_split_k = True
