@@ -1,0 +1,2 @@
+TABLE_SHA='9c638e193887cb9f925b52c888cf1fa50bbb7b2c922f48dec1fde21e41ff2aec'
+CODE_SHA={'runtime78.py': '425a5ddf7c9a9e13ba022451d7105313dbe43d42d4af936371ff7f05c0e4d32f', 'kernel78.py': 'f7d537af16924a47de99771e9a301df1aec5f860feccc7c4440f970cc8cc4bff'}

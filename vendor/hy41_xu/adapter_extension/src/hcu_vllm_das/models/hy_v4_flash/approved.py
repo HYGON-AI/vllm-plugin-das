@@ -1,0 +1,1 @@
+GOOD={18: (True, (0, 0, True, False)), 15: (True, (0, 0, True, False)), 13: (False, (0, 0, True, False)), 11: (False, (0, 0, True, False)), 9: (True, (0, 0, True, False)), 6: (True, (0, 0, True, False)), 4: (True, (0, 0, True, False)), 2: (False, (0, 0, True, False)), 21: (True, (0, 0, True, False)), 24: (True, (0, 0, True, False)), 36: (True, (0, 0, True, False))}

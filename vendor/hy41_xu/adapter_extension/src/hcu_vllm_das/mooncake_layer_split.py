@@ -1,0 +1,899 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Opt-in V41 PCP Mooncake connector; Core remains installed and unmodified.
+
+TP and PP retain their real meaning. A versioned bootstrap advertises PCP
+owners separately. Every PCP worker acknowledges every pull (including workers
+with no payload), so Core's worker completion aggregation can release P blocks.
+Only persistent owner pages are sent; scratch, row padding and wire buffers
+never appear in a transfer descriptor.
+"""
+from __future__ import annotations
+
+import asyncio
+import copy
+import secrets
+import threading
+import time
+from dataclasses import replace
+from types import SimpleNamespace
+
+import httpx
+import torch
+import zmq
+from fastapi import HTTPException
+from pydantic import BaseModel
+
+from vllm import envs
+from vllm.distributed import get_pcp_group
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorBase_V1, KVConnectorRole,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_connector as core
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_utils import (
+    EngineEntry, MooncakeBootstrapServer,
+)
+from vllm.model_executor.models.utils import extract_layer_index
+from vllm.utils.network_utils import get_ip, make_zmq_path
+from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
+from vllm.v1.kv_cache_interface import CircularBufferSpec, SlidingWindowMLASpec
+
+from .layer_split_config import layer_split_enabled
+from .dsa_cache_layout import _owner, _specs
+from .mooncake_prefill_handoff import (
+    PrefillHandoff, PrefillHandoffPublisher, PrefillHandoffReceiver,
+)
+from .dsv41.mooncake_l3 import (
+    OwnerBuffers, PrefixLayout, SchedulerStore, StoreOptions, WorkerStore, open_l3_store,
+)
+
+PROTOCOL = 'hcu-v41-pcp-owners-v3'
+CONNECTOR = 'HcuLayerSplitMooncakeConnector'
+MODULE = 'hcu_vllm_das.mooncake_layer_split'
+OWNER_QUERY_PATH = '/hcu/pcp-owners/v3/query'
+DRAFT_CONTEXT_KEY = 'hcu_dspark_context'
+
+
+def draft_context_enabled(config):
+    transfer = config.kv_transfer_config
+    if (transfer is None or transfer.kv_connector != CONNECTOR
+            or transfer.kv_connector_module_path != MODULE):
+        return False
+    enabled = transfer.get_from_extra_config(DRAFT_CONTEXT_KEY, False)
+    if type(enabled) is not bool:
+        raise ValueError(f'{DRAFT_CONTEXT_KEY} must be a boolean')
+    return enabled
+
+
+def validate_config(config):
+    p = config.parallel_config
+    transfer = config.kv_transfer_config
+    if transfer is None or transfer.kv_role not in ('kv_producer', 'kv_consumer'):
+        raise ValueError('PCP Mooncake requires an explicit producer or consumer role')
+    if p.tensor_parallel_size != 1 or p.pipeline_parallel_size != 1 or p.decode_context_parallel_size != 1:
+        raise ValueError('PCP Mooncake currently requires TP/PP/DCP=1')
+    if not config.model_config.use_mla:
+        raise ValueError('PCP Mooncake requires V41 MLA')
+    ids = tuple(getattr(config.model_config.hf_config, 'kv_source_layer_ids', ()) or ())
+    if not ids or ids != tuple(sorted(set(ids))):
+        raise ValueError('PCP Mooncake requires ordered V41 KV source layers')
+    spec = config.speculative_config
+    draft_context = draft_context_enabled(config)
+    l3 = StoreOptions.from_transfer(transfer)
+    if l3 and (transfer.kv_role != 'kv_producer' or not layer_split_enabled(config)
+               or not config.cache_config.enable_prefix_caching
+               or not config.cache_config.swa_bounded_replay
+               or transfer.kv_load_failure_policy != 'recompute'):
+        raise ValueError('Mooncake L3 requires a LayerSplit producer with prefix caching, '
+                         'SWA bounded replay, and recompute-on-load-error')
+    if spec is not None and not draft_context:
+        raise ValueError('PCP Mooncake speculation requires explicit DSpark context transfer')
+    if draft_context:
+        draft = getattr(spec, 'draft_model_config', None)
+        if (getattr(spec, 'method', None) != 'dspark'
+                or spec.num_speculative_tokens < 1
+                or spec.enable_adaptive_verification
+                or spec.rejection_sample_method == 'synthetic'
+                or draft is None
+                or draft.hf_config.model_type not in ('deepseek_v41', 'deepseek_v41_text')
+                or not config.use_v2_model_runner
+                or config.scheduler_config.disable_hybrid_kv_cache_manager
+                or (not l3 and transfer.kv_load_failure_policy != 'fail')):
+            raise ValueError('PCP Mooncake draft context requires V41 DSpark, V2, '
+                             'hybrid KV and the role-specific load failure policy')
+    if transfer.kv_role == 'kv_producer':
+        if p.data_parallel_size != 1:
+            raise ValueError('PCP Mooncake producer requires DP=1')
+        if draft_context and (not layer_split_enabled(config) or not draft.enforce_eager):
+            raise ValueError('PCP Mooncake draft producer requires eager Layer Split')
+    elif p.prefill_context_parallel_size != 1 or layer_split_enabled(config):
+        raise ValueError('PCP Mooncake consumer requires PCP=1 and layer split off')
+    return ids
+
+
+def transfer_owner(name, ids, width, split, *, is_draft=False):
+    owner = _owner(name, ids, width, is_draft=is_draft) if split else None
+    # Target SWA follows the planner's cyclic owner. Rank 0 represents
+    # replicated compressor state, DSpark draft pages, and split-off caches.
+    return 0 if owner is None else owner
+
+
+def describe_caches(kv_config, caches):
+    """Keep a descriptor for each named page, even when storages alias.
+
+    The span is the actual dense row, not spec.page_size_bytes (padding),
+    block_stride (other layers), or storage.nbytes (all groups plus scratch).
+    """
+    regions, manifest = [], {}
+    tensors = {n: t for t in kv_config.kv_cache_tensors for n in t.layers}
+    for group_id, group in enumerate(kv_config.transfer_groups):
+        for name, spec in _specs(group):
+            cache = caches[name]
+            count = kv_config.num_blocks_of(tensors[name])
+            if cache.ndim < 2 or cache.shape[0] != count or not cache[0].is_contiguous():
+                raise ValueError(f'PCP Mooncake requires dense per-block views: {name}')
+            size = cache[0].nbytes
+            stride = cache.stride(0) * cache.element_size()
+            offset = cache.data_ptr() - cache.untyped_storage().data_ptr()
+            if not 0 < size <= stride or offset + (cache.shape[0] - 1) * stride + size > cache.untyped_storage().nbytes():
+                raise ValueError(f'PCP Mooncake invalid page bounds: {name}')
+            regions.append(core.TransferRegion(name, extract_layer_index(name),
+                cache.data_ptr(), stride, size, group_id, (), -1))
+            manifest[name] = dict(group=group_id, kind=type(spec).__name__,
+                block_size=spec.block_size, tokens_per_state=getattr(spec, 'tokens_per_state', 1),
+                shape=list(cache.shape[1:]), dtype=str(cache.dtype), bytes=size,
+                sliding_window=getattr(spec, 'sliding_window', None),
+                bounded_replay=getattr(spec, 'bounded_replay', False))
+            if spec.is_draft:
+                manifest[name].update(is_draft=True,
+                                      extra_retained_tokens=spec.extra_retained_tokens)
+    if not regions:
+        raise ValueError('PCP Mooncake has no transferable cache pages')
+    return regions, manifest
+
+
+def validate_manifest(manifest):
+    groups = {}
+    for entry in manifest.values():
+        group = entry.get('group')
+        if type(group) is not int or group < 0:
+            raise ValueError('Invalid KV manifest group index')
+        semantics = tuple(entry.get(k) for k in
+            ('kind', 'block_size', 'sliding_window', 'bounded_replay', 'is_draft'))
+        if group in groups and groups[group] != semantics:
+            raise ValueError('Inconsistent semantics within KV manifest group')
+        groups[group] = semantics
+    if not groups or set(groups) != set(range(len(groups))):
+        raise ValueError('KV manifest groups must be dense and nonempty')
+
+
+def semantic_manifest(manifest):
+    validate_manifest(manifest)
+    return {n: {k: v for k, v in entry.items() if k != 'group'}
+            for n, entry in manifest.items()}
+
+
+class PeerRegions(list):
+    """Keep the complete group count through Core's abbreviated-layout cache."""
+    def __init__(self, regions, group_count):
+        super().__init__(regions)
+        self.group_count = group_count
+
+
+class OwnerRegistration(BaseModel):
+    protocol: str
+    engine_id: str
+    pcp_rank: int
+    pcp_size: int
+    split: bool
+    source_ids: list[int]
+    addr: str
+    manifest: dict[str, dict]
+    sends: list[str]
+
+
+class OwnerBootstrap(MooncakeBootstrapServer):
+    def _register_routes(self):
+        self.app.post('/register')(self.register_worker)
+        self.app.get('/query', response_model=dict[int, EngineEntry])(self.query)
+        self.app.get(OWNER_QUERY_PATH)(self.query_owners)
+
+    async def register_worker(self, payload: OwnerRegistration):
+        data = payload.model_dump()
+        try:
+            validate_manifest(payload.manifest)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if (payload.protocol != PROTOCOL or payload.pcp_size < 1
+                or not 0 <= payload.pcp_rank < payload.pcp_size):
+            raise HTTPException(400, 'Invalid PCP owner protocol/rank')
+        expected = sorted(name for name in payload.manifest if transfer_owner(
+            name, tuple(payload.source_ids), payload.pcp_size, payload.split,
+            is_draft=payload.manifest[name].get('is_draft', False)) == payload.pcp_rank)
+        if sorted(payload.sends) != expected or len(set(payload.sends)) != len(payload.sends):
+            raise HTTPException(400, 'Invalid PCP owner coverage')
+        if self.workers:
+            first = next(iter(self.workers.values()))
+            for key in ('protocol', 'engine_id', 'pcp_size', 'split', 'source_ids', 'manifest'):
+                if first[key] != data[key]:
+                    raise HTTPException(400, f'PCP workers disagree on {key}')
+        old = self.workers.get(payload.pcp_rank)
+        if old is not None and old != data:
+            raise HTTPException(409, 'PCP rank already registered with different state')
+        if any(row['addr'] == payload.addr and rank != payload.pcp_rank for rank, row in self.workers.items()):
+            raise HTTPException(400, 'PCP worker addresses must be distinct')
+        self.workers[payload.pcp_rank] = data
+        return {'status': 'ok'}
+
+    def _require_all_owners(self):
+        if not self.workers or len(self.workers) != next(iter(self.workers.values()))['pcp_size']:
+            raise HTTPException(503, 'Waiting for all PCP owners')
+
+    async def query(self) -> dict[int, EngineEntry]:
+        # Router discovery uses the actual DP=TP=PP=1 producer topology.
+        # PCP ranks are not TP ranks: the consumer discovers every owner via
+        # the versioned endpoint below, never this routing-only leader address.
+        self._require_all_owners()
+        leader = self.workers[0]
+        return {0: EngineEntry(engine_id=leader['engine_id'],
+                               worker_addr={0: {0: leader['addr']}})}
+
+    async def query_owners(self):
+        self._require_all_owners()
+        return {'protocol': PROTOCOL,
+                'workers': [self.workers[rank] for rank in sorted(self.workers)]}
+
+
+def validate_peers(data, manifest):
+    if data.get('protocol') != PROTOCOL:
+        raise ValueError('Peer is not an owner-aware PCP Mooncake endpoint')
+    rows = data.get('workers', [])
+    if not rows:
+        raise ValueError('Empty PCP peer set')
+    first = rows[0]
+    width = first['pcp_size']
+    if len(rows) != width or {row['pcp_rank'] for row in rows} != set(range(width)):
+        raise ValueError('Incomplete PCP peer set')
+    addresses, covered = set(), []
+    for row in rows:
+        for key in ('protocol', 'engine_id', 'pcp_size', 'split', 'source_ids', 'manifest'):
+            if row[key] != first[key]:
+                raise ValueError(f'PCP peers disagree on {key}')
+        if semantic_manifest(row['manifest']) != semantic_manifest(manifest):
+            raise ValueError('P/D KV schemas differ (layers/groups/ring capacity/dtype); no bytes transferred')
+        expected = sorted(name for name in manifest if transfer_owner(
+            name, tuple(row['source_ids']), width, row['split'],
+            is_draft=manifest[name].get('is_draft', False)) == row['pcp_rank'])
+        if sorted(row['sends']) != expected:
+            raise ValueError('Missing or duplicate PCP layer owner')
+        addresses.add(row['addr'])
+        covered.extend(row['sends'])
+    if len(addresses) != width or sorted(covered) != sorted(manifest):
+        raise ValueError('PCP coverage is not exactly once per layer')
+    return first['engine_id'], [row['addr'] for row in sorted(rows, key=lambda row: row['pcp_rank'])]
+
+
+class OwnerWorker(core.MooncakeConnectorWorker):
+    def __init__(self, vllm_config, engine_id, kv_cache_config):
+        self.source_ids = validate_config(vllm_config)
+        self._draft_context = draft_context_enabled(vllm_config)
+        self._draft_groups = draft_transfer_groups(kv_cache_config, self._draft_context)
+        self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
+        self.pcp_rank = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
+        self.split = layer_split_enabled(vllm_config)
+        self._owner_bootstrap = None
+        self._owner_peers = {}
+        self._l3_store: WorkerStore | None = None
+        self._prefill_handoff = None
+        # Core's bootstrap election sees TP=0 on every PCP worker. Point a
+        # private config copy at our explicitly elected rank-0 bootstrap.
+        private = copy.copy(vllm_config)
+        private.kv_transfer_config = copy.copy(vllm_config.kv_transfer_config)
+        private.kv_transfer_config.kv_connector_extra_config = dict(
+            vllm_config.kv_transfer_config.kv_connector_extra_config)
+        self._bootstrap_host, self._bootstrap_port = core.get_mooncake_bootstrap_addr(vllm_config)
+        private.kv_transfer_config.kv_connector_extra_config['bootstrap_server_address'] = (
+            f'{self._bootstrap_host}:{self._bootstrap_port}')
+        super().__init__(private, engine_id, kv_cache_config)
+        if self._physical_blocks_per_logical_kv_block != 1:
+            raise ValueError('PCP Mooncake does not support kernel block splitting')
+        if self.is_kv_producer and self.pcp_rank == 0:
+            if vllm_config.kv_transfer_config.get_from_extra_config('bootstrap_server_address', None):
+                raise ValueError('External PCP bootstrap deployment is not supported')
+            self._owner_bootstrap = OwnerBootstrap('0.0.0.0', self._bootstrap_port)
+            self._owner_bootstrap.start()
+
+    def shutdown(self):
+        handoff = getattr(self, '_prefill_handoff', None)
+        if handoff is not None:
+            self._prefill_handoff = None
+            asyncio.run_coroutine_threadsafe(handoff.close(), self.sender_loop).result()
+        self.close_l3_store()
+        if getattr(self, '_owner_bootstrap', None) is not None:
+            self._owner_bootstrap.shutdown()
+            self._owner_bootstrap = None
+        if hasattr(self, 'async_zmq_ctx'):
+            super().shutdown()
+
+    def close_l3_store(self):
+        l3 = getattr(self, '_l3_store', None)
+        if l3 is not None:
+            self._l3_store = None
+            l3.close()
+
+    def unregister_kv_caches(self):
+        self.close_l3_store()
+        super().unregister_kv_caches()
+
+    def register_kv_caches(self, kv_caches):
+        all_regions, self._manifest = describe_caches(self.kv_cache_config, kv_caches)
+        if getattr(self, '_l3_layout', None) is not None:
+            self._l3_regions = all_regions
+        self._regions = [r for r in all_regions if not self.is_kv_producer or transfer_owner(
+            r.layer_name, self.source_ids, self.pcp_size, self.split,
+            is_draft=self._manifest[r.layer_name].get('is_draft', False)) == self.pcp_rank]
+        self.device_kv_caches = kv_caches
+        storages = {kv_caches[r.layer_name].untyped_storage().data_ptr():
+                    kv_caches[r.layer_name].untyped_storage().nbytes() for r in self._regions}
+        self.seen_base_addresses, self._kv_data_lens = list(storages), list(storages.values())
+        if storages and self.engine.batch_register_memory(self.seen_base_addresses, self._kv_data_lens) != 0:
+            raise RuntimeError('PCP Mooncake memory registration failed')
+        self._kv_unregistered = False
+        self._kv_layout_id = secrets.randbits(63) | 1
+        self._prepared_transfer_regions.clear()
+        self._layout_by_peer.clear()
+        self._acked_layout_peers.clear()
+        self.kv_caches_base_addr = [r.base_addr for r in self._regions]
+        self.block_len_per_layer = [r.block_len for r in self._regions]
+        self.kv_block_len_per_layer = [r.kv_block_len for r in self._regions]
+        self.registered_layer_names = [r.layer_name for r in self._regions]
+        self.registered_layer_indices = [r.layer_index for r in self._regions]
+        self.registered_group_indices = [r.group_index for r in self._regions]
+        self.region_shared_groups = [() for _ in self._regions]
+        self.region_row_offsets = [-1 for _ in self._regions]
+        self.opaque_packed_storages = set()
+        core.logger.info('PCP Mooncake rank %d/%d split=%s sends %s',
+            self.pcp_rank, self.pcp_size, self.split, self.registered_layer_names)
+        if self._draft_context:
+            core.logger.info('DSpark Mooncake groups producer=%s rank=%d draft=%s main=%s',
+                self.is_kv_producer, self.pcp_rank, tuple(self._draft_groups),
+                tuple(i for i in range(len(self.kv_cache_config.transfer_groups))
+                      if i not in self._draft_groups))
+        if self.is_kv_consumer:
+            return
+        ready = threading.Event()
+        future = asyncio.run_coroutine_threadsafe(self._mooncake_sender_listener(ready), self.sender_loop)
+        deadline = time.monotonic() + 4 * core._BOOTSTRAP_MAX_ATTEMPTS * envs.VLLM_MOONCAKE_CONNECTOR_TIMEOUT + 120
+        while not ready.wait(1):
+            if future.done():
+                future.result()
+                raise RuntimeError('PCP Mooncake listener exited before ready')
+            if time.monotonic() > deadline:
+                future.cancel()
+                raise TimeoutError('PCP Mooncake registration timed out')
+
+    async def register_worker_with_bootstrap(self):
+        payload = OwnerRegistration(protocol=PROTOCOL, engine_id=self.engine_id,
+            pcp_rank=self.pcp_rank, pcp_size=self.pcp_size, split=self.split,
+            source_ids=list(self.source_ids), manifest=self._manifest,
+            sends=self.registered_layer_names,
+            addr=make_zmq_path('tcp', self.hostname, self.side_channel_port)).model_dump()
+        url = make_zmq_path('http', self._bootstrap_host, self._bootstrap_port) + '/register'
+        async with httpx.AsyncClient(timeout=envs.VLLM_MOONCAKE_CONNECTOR_TIMEOUT) as client:
+            for attempt in range(core._BOOTSTRAP_MAX_ATTEMPTS):
+                try:
+                    response = await client.post(url, json=payload)
+                    response.raise_for_status()
+                    return
+                except (httpx.ConnectError, httpx.TimeoutException):
+                    if attempt + 1 == core._BOOTSTRAP_MAX_ATTEMPTS:
+                        raise
+                    await asyncio.sleep(min(2 ** attempt, 10))
+
+    async def _connect_to_prefiller_bootstrap(self, remote_bootstrap_addr):
+        try:
+            async with httpx.AsyncClient(timeout=envs.VLLM_MOONCAKE_CONNECTOR_TIMEOUT) as client:
+                response = await client.get(remote_bootstrap_addr + OWNER_QUERY_PATH)
+                response.raise_for_status()
+                engine_id, peers = validate_peers(response.json(), self._manifest)
+                self._owner_peers[engine_id] = peers
+                self._remote_agents[engine_id] = {}  # Core's discovery-ready marker.
+        except Exception:
+            core.logger.exception('PCP Mooncake bootstrap/schema validation failed')
+        finally:
+            self._pending_bootstrap_queries.pop(remote_bootstrap_addr).set()
+
+    def receive_kv(self, remote_engine_id, pull_metas):
+        peers = self._owner_peers[remote_engine_id]
+        valid = pull_metas.copy()
+        for req_id, meta in pull_metas.items():
+            try:
+                self._validate_destination_ids(meta.local_block_ids)
+            except ValueError as exc:
+                self._handle_failed_recv(valid, (req_id,), str(exc))
+                continue
+            meta.pull_tasks_count = len(peers)
+        # Shared PullReqMeta instances preserve Core's sticky failure flag and
+        # counter. Each peer gets its own dict in the inherited receiver.
+        if valid:
+            for peer in peers:
+                asyncio.create_task(self.receive_kv_from_single_worker(peer, valid))
+
+    def _complete_pull_task(self, pull_meta):
+        super()._complete_pull_task(pull_meta)
+        if (self._draft_context and not pull_meta.failed and pull_meta.pull_tasks_count == 0
+                and pull_meta.local_block_ids):
+            sizes = {i: len(pull_meta.local_block_ids[i]) for i in self._draft_groups}
+            draft_bytes = sum(sizes[entry['group']] * entry['bytes']
+                             for entry in self._manifest.values() if entry.get('is_draft'))
+            core.logger.info('DSpark Mooncake received req=%s transfer=%s draft_pages=%s bytes=%d',
+                pull_meta.d_req_id, pull_meta.transfer_id, sizes, draft_bytes)
+
+    def start_load_kv(self, metadata):
+        l3 = getattr(self, '_l3_store', None)
+        if l3 is not None and (metadata.hcu_l3_loads or metadata.hcu_l3_saves):
+            ready = torch.cuda.Event()
+            ready.record()
+            l3.submit(metadata.hcu_l3_loads, metadata.hcu_l3_saves, ready)
+        handoff = getattr(self, '_prefill_handoff', None)
+        retired = getattr(metadata, 'hcu_pd_retired_step', 0)
+        if handoff is not None and retired:
+            fallback = {}
+            steps = metadata.hcu_pd_ready_steps
+            if steps:
+                normal = copy.copy(metadata)
+                normal.reqs_to_send = {}
+                for req_id, table in metadata.reqs_to_send.items():
+                    step = steps.get(req_id)
+                    if step is None:
+                        normal.reqs_to_send[req_id] = table
+                    else:
+                        fallback.setdefault(step, {})[req_id] = table
+                metadata = normal
+            # A queued message can recover even if the earlier step's fence
+            # is absent. This event is ordered after all previously issued writes.
+            written = None
+            if fallback:
+                written = torch.cuda.Event()
+                written.record()
+            self.sender_loop.call_soon_threadsafe(
+                handoff.retire, retired,
+                [PrefillHandoff(step, tables) for step, tables in fallback.items()],
+                written)
+        if self.is_kv_producer and any(ids for _, ids in metadata.reqs_to_send.values()):
+            # Publishing before the next forward must still wait for stores
+            # from the completed request on every owner. This also covers
+            # the draft stores enqueued by sample_tokens on rank 0.
+            written = torch.cuda.Event()
+            written.record()
+            written.synchronize()
+        return super().start_load_kv(metadata)
+
+    def bind_prefill_handoff(self, endpoints):
+        if self._prefill_handoff is None:
+            handoff = self._prefill_handoff = PrefillHandoffReceiver(self._publish_prefill_handoff)
+            self.sender_loop.call_soon_threadsafe(
+                handoff.start, self.async_zmq_ctx, endpoints[self.pcp_rank])
+
+    def record_prefill_fence(self, step):
+        written = torch.cuda.Event()
+        written.record()
+        self.sender_loop.call_soon_threadsafe(self._prefill_handoff.record_fence, step, written)
+
+    async def _publish_prefill_handoff(self, handoff):
+        metadata = core.MooncakeConnectorMetadata()
+        metadata.reqs_to_send = handoff.tables
+        for req_id, (transfer_id, _) in handoff.tables.items():
+            if transfer_id not in self.reqs_need_send:
+                self.reqs_need_send[transfer_id] = core.SendBlockMeta(
+                    p_req_id=req_id, transfer_id=transfer_id, local_block_ids=[],
+                    ready=asyncio.Event())
+        await self.record_send_reqs(metadata)
+        core.logger.debug('PCP Mooncake ready step=%d owner=%d requests=%s',
+                          handoff.step, self.pcp_rank, list(handoff.tables))
+
+    def get_transfer_results(self):
+        results = super().get_transfer_results()
+        l3 = getattr(self, '_l3_store', None)
+        return l3.collect(results) if l3 is not None else results
+
+    def _validate_destination_ids(self, block_ids):
+        # Core uses [] for a release notification with no destination pages.
+        if len(block_ids) == 0:
+            return
+        groups = self.kv_cache_config.transfer_groups
+        if len(block_ids) != len(groups):
+            raise ValueError('Destination KV group count mismatch')
+        for group, ids in zip(groups, block_ids):
+            count = self._cache_page_count(group.layer_names[0])
+            if any(type(i) is not int or not 0 <= i < count for i in ids):
+                raise ValueError('Destination KV block ID exceeds its pool')
+        for index in self._draft_groups:
+            if not block_ids[index] or 0 in block_ids[index]:
+                raise ValueError('Destination DSpark window contains an empty/null page')
+
+    def _prepare_transfer_regions(self, meta):
+        if meta.remote_tp_size != 1 or meta.remote_pp_size != 1:
+            return [], [], 'PCP Mooncake requires TP/PP=1 on D'
+        remote = self._get_transfer_regions(meta.kv_caches_base_addr, meta.block_lens,
+            meta.kv_block_lens, meta.registered_layer_names, meta.registered_layer_indices,
+            meta.registered_group_indices, [tuple(x) for x in meta.registered_shared_group_ids],
+            meta.registered_row_offsets)
+        by_name = {r.layer_name: r for r in remote}
+        if len(by_name) != len(remote) or set(by_name) != set(self._manifest):
+            return [], [], 'D layout must identify every transferable layer exactly once'
+        for region in remote:
+            entry = self._manifest[region.layer_name]
+            if (region.group_index < 0 or region.kv_block_len != entry['bytes']
+                    or region.shared_group_ids or region.block_len < region.kv_block_len):
+                return [], [], 'D page length/group mismatch'
+        remote_manifest = {n: dict(self._manifest[n], group=r.group_index)
+                           for n, r in by_name.items()}
+        try:
+            validate_manifest(remote_manifest)
+        except ValueError as exc:
+            return [], [], str(exc)
+        aligned = PeerRegions([by_name[r.layer_name] for r in self._regions],
+                              len({r.group_index for r in remote}))
+        prepared = (self._regions, aligned, None)
+        # No row promotion/coalescing across layers: P's groups alias scratch.
+        self._remember_peer_layout(meta, prepared)
+        return prepared
+
+    async def _build_transfer_params(self, ready_reqs, agent_meta, local_regions, remote_regions):
+        """Project named layers into matched virtual groups for native transfer.
+
+        P may merge SWA groups while D keeps seven separate block tables. Each
+        layer takes IDs from its own side's group; Core still performs the
+        native suffix alignment and descriptor generation. No shared worker
+        state is mutated while concurrent async transfers are active.
+        """
+        if len(local_regions) != len(remote_regions) or not isinstance(remote_regions, PeerRegions):
+            return [], [], [], [r for r, _ in ready_reqs], 'Region count mismatch'
+        virtual_groups = [self.kv_cache_config.transfer_groups[r.group_index]
+                          for r in local_regions]
+        facade = SimpleNamespace(kv_cache_config=SimpleNamespace(transfer_groups=virtual_groups),
+            _logical_to_kernel_block_ids=lambda ids: ids,
+            _get_sender_transfer_plan=self._get_sender_transfer_plan)
+        left = [replace(r, group_index=i) for i, r in enumerate(local_regions)]
+        right = [replace(r, group_index=i) for i, r in enumerate(remote_regions)]
+        prepared, rejected, projected = [], [], {}
+        remote_group_count = remote_regions.group_count
+        for req_id, send in ready_reqs:
+            transfer_id, remote_ids = agent_meta.req_blocks[req_id]
+            if len(remote_ids) == 0:
+                # Preserve the signal so Core can ACK the request and release
+                # the producer's blocks without building RDMA descriptors.
+                prepared.append((req_id, send))
+                projected[req_id] = (transfer_id, remote_ids)
+                continue
+            local_ids = send.local_block_ids
+            if (len(local_ids) != len(self.kv_cache_config.transfer_groups)
+                    or len(remote_ids) != remote_group_count
+                    or any(a.layer_name != b.layer_name for a, b in zip(local_regions, remote_regions))):
+                rejected.append(req_id)
+                continue
+            if any(type(i) is not int or i < 0 for ids in remote_ids for i in ids):
+                rejected.append(req_id)
+                continue
+            if any(type(i) is not int or i < 0 or i >= self._cache_page_count(r.layer_name)
+                   for r in local_regions for i in local_ids[r.group_index]):
+                rejected.append(req_id)
+                continue
+            # A partial prefix-cache hit can leave D with a shorter draft
+            # suffix. Core aligns that suffix with the end of P's window.
+            if any(
+                not remote_ids[b.group_index]
+                or len(local_ids[a.group_index]) < len(remote_ids[b.group_index])
+                or 0 in local_ids[a.group_index] or 0 in remote_ids[b.group_index]
+                for a, b in zip(local_regions, remote_regions)
+                if a.group_index in self._draft_groups
+            ):
+                rejected.append(req_id)
+                continue
+            private_send = copy.copy(send)
+            private_send.local_block_ids = [local_ids[r.group_index] for r in local_regions]
+            prepared.append((req_id, private_send))
+            projected[req_id] = (transfer_id, [remote_ids[r.group_index] for r in remote_regions])
+        private_meta = copy.copy(agent_meta)
+        private_meta.req_blocks = projected
+        src, dst, sizes, errors, error = await core.MooncakeConnectorWorker._build_transfer_params(
+            facade, prepared, private_meta, left, right)
+        return src, dst, sizes, rejected + errors, error or ('Invalid pool block table' if rejected else None)
+
+    def _cache_page_count(self, name):
+        tensor = next(t for t in self.kv_cache_config.kv_cache_tensors if name in t.layers)
+        return self.kv_cache_config.num_blocks_of(tensor)
+
+
+def draft_transfer_groups(cache_config, enabled):
+    draft_groups = {}
+    for group_index, group in enumerate(cache_config.transfer_groups):
+        specs = [spec for _, spec in _specs(group)]
+        if not any(spec.is_draft for spec in specs):
+            continue
+        first = specs[0]
+        if not enabled or not all(
+            spec.is_draft and isinstance(spec, SlidingWindowMLASpec) and spec == first
+            and spec.tokens_per_state == 1 and not spec.bounded_replay
+            for spec in specs
+        ):
+            raise ValueError('Mooncake DSpark needs a separate native draft SWA group')
+        draft_groups[group_index] = first
+    if enabled and not draft_groups:
+        raise ValueError('Mooncake DSpark draft SWA group missing from transfer layout')
+    return draft_groups
+
+
+class OwnerScheduler(core.MooncakeConnectorScheduler):
+    """Transfer the state before the token D recomputes for its first logits.
+
+    PCP only retains the open ratio-2 compressor row. Computing all N tokens
+    on P can close/discard the row needed when D recomputes token N-1. The
+    native recurrent-state truncation helper already handles this lifecycle;
+    apply it to CircularBufferSpec as well as Core's Mamba/bounded-SWA cases.
+    """
+    def __init__(self, vllm_config, engine_id, kv_cache_config):
+        super().__init__(vllm_config, engine_id, kv_cache_config)
+        self._l3_store = None
+        self._has_compressor_state = any(isinstance(spec, CircularBufferSpec)
+            for group in kv_cache_config.transfer_groups for _, spec in _specs(group))
+        self._draft_context = draft_context_enabled(vllm_config)
+        self._draft_groups = draft_transfer_groups(kv_cache_config, self._draft_context)
+        self._handoff_publisher = None
+        self._handoff_step = self._handoff_retired_step = 0
+        self._handoff_ready_steps = {}
+        parallel = vllm_config.parallel_config
+        if (self.is_kv_producer and layer_split_enabled(vllm_config)
+                and vllm_config.use_v2_model_runner
+                and vllm_config.scheduler_config.async_scheduling
+                and parallel.distributed_executor_backend == 'mp' and parallel.nnodes == 1):
+            try:
+                self._handoff_publisher = PrefillHandoffPublisher(
+                    parallel.prefill_context_parallel_size)
+            except (OSError, zmq.ZMQError):
+                core.logger.exception('Local KV handoff unavailable. Using queued handoffs')
+
+    def publish_prefill_handoffs(self, step, eligible):
+        tables = {}
+        for req_id, (request, blocks) in self._reqs_need_send.items():
+            if req_id in eligible and blocks:
+                tables[req_id] = request.kv_transfer_params['transfer_id'], blocks
+                self._handoff_ready_steps[req_id] = step
+        self._handoff_retired_step = step
+        if tables:
+            core.logger.debug('PCP Mooncake confirmed step=%d requests=%s', step, list(tables))
+            self._handoff_publisher.send(PrefillHandoff(step, tables))
+
+    def _select_draft_window(self, raw, selected, request, boundary, *, cached_pages=None):
+        """Pick the draft SWA pages covering the live tail of the handoff.
+
+        ``boundary`` is the number of context tokens whose draft KV exists, so
+        both sides derive the same logical page range from the same value: the
+        producer uses its truncated prompt length and the consumer uses the
+        prompt length, never ``num_external_tokens``, which shrinks by the
+        local prefix hit.
+
+        ``cached_pages`` is the leading count of pages the consumer already
+        owns through its prefix cache. Those pages keep the draft KV from the
+        request that filled them, so the transfer covers only the unhashed
+        tail; Core then tail-aligns the producer window to that length.
+        """
+        for i, spec in self._draft_groups.items():
+            # Match SlidingWindowManager's live tail using positions before
+            # discarding null blocks. P and D block IDs are never interchangeable.
+            start = max(0, boundary - spec.sliding_window + 1
+                        - spec.extra_retained_tokens) // spec.block_size
+            end = (boundary + spec.block_size - 1) // spec.block_size
+            if cached_pages is not None:
+                start = max(start, cached_pages[i])
+            if boundary <= 0 or end <= start:
+                raise ValueError('Mooncake DSpark transfer window is fully cached')
+            pages = raw[i][start:end]
+            if len(pages) != end - start or not pages or 0 in pages:
+                raise ValueError('Mooncake DSpark transfer window is missing live pages')
+            selected[i] = pages
+            core.logger.info('DSpark Mooncake window producer=%s transfer=%s group=%d '
+                'context_tokens=%d logical_pages=[%d,%d) block_size=%d',
+                self.is_kv_producer, request.kv_transfer_params['transfer_id'], i,
+                boundary, start, end, spec.block_size)
+
+    def _cached_draft_pages(self, blocks):
+        """Count the leading draft pages this consumer already holds.
+
+        Core hands the consumer only the unhashed tail, so everything before it
+        came from the prefix cache. Without prefix caching that count is zero.
+        """
+        raw = self.kv_cache_config.select_transfer_block_ids(blocks.get_block_ids())
+        unhashed = self.kv_cache_config.select_transfer_block_ids(
+            blocks.get_unhashed_block_ids_all_groups())
+        return {i: len(raw[i]) - len(unhashed[i]) for i in self._draft_groups}
+
+    def update_state_after_alloc(self, request, blocks, num_external_tokens):
+        super().update_state_after_alloc(request, blocks, num_external_tokens)
+        l3 = getattr(self, '_l3_store', None)
+        if l3 is not None:
+            l3.load_after_alloc(request, blocks, num_external_tokens)
+        if self._draft_context and self.is_kv_consumer and num_external_tokens > 0:
+            pending = self._reqs_need_recv.get(request.request_id)
+            if pending is not None:
+                raw = self.kv_cache_config.select_transfer_block_ids(blocks.get_block_ids())
+                self._select_draft_window(
+                    raw, pending[1], request, request.num_prompt_tokens - 1,
+                    cached_pages=self._cached_draft_pages(blocks))
+
+    def on_new_request(self, request):
+        super().on_new_request(request)
+        params = request.kv_transfer_params
+        if self._has_compressor_state and params is not None and params.get('do_remote_decode'):
+            self._truncate_mamba_request_for_prefill(request)
+
+    def request_finished(self, request, block_ids):
+        params = request.kv_transfer_params
+        if (self._has_compressor_state and params
+                and params.get('_p_side_truncated')
+                and params.get('do_remote_decode') and params.get('transfer_id')
+                and request.status == core.RequestStatus.FINISHED_STOPPED):
+            # P samples at N-1 only to finish its internal handoff. That token
+            # is discarded: D recomputes N-1 and applies the user's stopping
+            # rules. An EOS/stop here must not strand D waiting for these pages.
+            # Abort/error and untruncated requests keep Core's cleanup below.
+            assert not self.is_kv_consumer
+            delay_free_blocks = any(block_ids)
+            if delay_free_blocks:
+                self._reqs_need_send[request.request_id] = (
+                    request, self.get_sw_clipped_blocks(block_ids))
+            result = delay_free_blocks, None
+        else:
+            result = super().request_finished(request, block_ids)
+        if self._draft_context and self.is_kv_producer and params and params.get('_p_side_truncated'):
+            pending = self._reqs_need_send.get(request.request_id)
+            if result[0] and pending is not None:
+                raw = self.kv_cache_config.select_transfer_block_ids(block_ids)
+                self._select_draft_window(raw, pending[1], request, request.num_prompt_tokens)
+        l3 = getattr(self, '_l3_store', None)
+        if l3 is not None:
+            save = request.status in (core.RequestStatus.FINISHED_STOPPED,
+                                      core.RequestStatus.FINISHED_LENGTH_CAPPED)
+            lease = l3.finish_request(request, block_ids, result[0], save=save)
+            return lease or result[0], result[1]
+        return result
+
+    def get_num_new_matched_tokens(self, request, num_computed_tokens):
+        l3 = getattr(self, '_l3_store', None)
+        if l3 is not None:
+            return l3.lookup(request, num_computed_tokens)
+        return super().get_num_new_matched_tokens(request, num_computed_tokens)
+
+    def build_connector_meta(self, scheduler_output):
+        metadata = super().build_connector_meta(scheduler_output)
+        if getattr(self, '_handoff_publisher', None) is not None:
+            if scheduler_output.total_num_scheduled_tokens:
+                self._handoff_step += 1
+                metadata.hcu_pd_step = self._handoff_step
+            metadata.hcu_pd_endpoints = self._handoff_publisher.endpoints
+            metadata.hcu_pd_retired_step = self._handoff_retired_step
+            metadata.hcu_pd_ready_steps, self._handoff_ready_steps = self._handoff_ready_steps, {}
+        l3 = getattr(self, '_l3_store', None)
+        if l3 is not None:
+            l3.record_scheduled_forward(scheduler_output)
+            l3.add_metadata(metadata)
+        return metadata
+
+    def _get_remote_prefill_token_count(self, num_prompt_tokens):
+        if self._draft_context:
+            return max(0, num_prompt_tokens - 1)
+        if self._has_compressor_state and num_prompt_tokens > 1:
+            return num_prompt_tokens - 1
+        return super()._get_remote_prefill_token_count(num_prompt_tokens)
+
+
+class HcuLayerSplitMooncakeConnector(core.MooncakeConnector):
+    def __init__(self, vllm_config, role, kv_cache_config):
+        source_ids = validate_config(vllm_config)
+        KVConnectorBase_V1.__init__(self, vllm_config, role, kv_cache_config)
+        transfer = vllm_config.kv_transfer_config
+        self.engine_id = transfer.engine_id
+        self._l3_options = StoreOptions.from_transfer(transfer)
+        self._l3_layout = None
+        if self._l3_options is not None:
+            self._l3_layout = PrefixLayout.from_cache_config(
+                self._l3_options.namespace, kv_cache_config, source_ids,
+                vllm_config.parallel_config.prefill_context_parallel_size)
+        self.connector_scheduler = self.connector_worker = None
+        if role == KVConnectorRole.SCHEDULER:
+            self.connector_scheduler = OwnerScheduler(
+                vllm_config, self.engine_id, kv_cache_config)
+            if self._l3_layout is not None:
+                _, hash_size = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
+                self.connector_scheduler._l3_store = SchedulerStore(
+                    self._l3_layout, hash_size, open_l3_store(self._l3_options.config_path, get_ip()),
+                    keep_prompt_rows=vllm_config.aux_output_config.enable_return_routed_experts)
+        elif role == KVConnectorRole.WORKER:
+            self.connector_worker = OwnerWorker(vllm_config, self.engine_id, kv_cache_config)
+            self.connector_worker._l3_layout = self._l3_layout
+        else:
+            raise ValueError(f'Unknown connector role {role}')
+
+    def bind_connector_metadata(self, connector_metadata):
+        self._early_transfer_metadata = None
+        super().bind_connector_metadata(connector_metadata)
+        worker = self.connector_worker
+        if worker is None or not worker.is_kv_producer:
+            return
+        endpoints = getattr(connector_metadata, 'hcu_pd_endpoints', None)
+        if endpoints is not None:
+            worker.bind_prefill_handoff(endpoints)
+        has_pd_send = any(blocks for _, blocks in connector_metadata.reqs_to_send.values())
+        if (has_pd_send or getattr(connector_metadata, 'hcu_l3_loads', None)
+                or getattr(connector_metadata, 'hcu_l3_saves', None)):
+            # Start Store jobs and publish completed P/D tables before MRV2
+            # launches the next forward. The worker orders both paths after
+            # preceding cache stores.
+            worker.start_load_kv(connector_metadata)
+            self._early_transfer_metadata = connector_metadata
+
+    def start_load_kv(self, forward_context, **kwargs):
+        metadata = self._connector_metadata
+        if metadata is not None and metadata is getattr(self, '_early_transfer_metadata', None):
+            return
+        return super().start_load_kv(forward_context, **kwargs)
+
+    def clear_connector_metadata(self):
+        super().clear_connector_metadata()
+        self._early_transfer_metadata = None
+
+    def wait_for_save(self):
+        # MRV2 finalizes after the DSpark proposer has issued its KV stores.
+        step = getattr(self._connector_metadata, 'hcu_pd_step', 0)
+        if step:
+            self.connector_worker.record_prefill_fence(step)
+
+    def register_kv_caches(self, kv_caches):
+        super().register_kv_caches(kv_caches)
+        if self._l3_layout is not None:
+            from mooncake.store import ReplicateConfig
+
+            worker = self.connector_worker
+            store = open_l3_store(self._l3_options.config_path, get_ip())
+            try:
+                owner = OwnerBuffers.register(store, self._l3_layout, worker.pcp_rank,
+                                              worker._l3_regions, kv_caches)
+                worker._l3_store = WorkerStore(store, owner, ReplicateConfig())
+            except BaseException:
+                store.close()
+                raise
+
+    def get_loaded_kv_cache_group_ids(self, request):
+        if self._l3_layout is not None:
+            # Core replays the SWA tail when these IDs omit the replay groups.
+            return tuple(self._l3_layout.block_sizes)
+        return super().get_loaded_kv_cache_group_ids(request)
+
+    def record_l3_forward(self, scheduler_output, mode):
+        store = self.connector_worker._l3_store
+        if store is not None:
+            store.record_forward(scheduler_output, mode)
+
+    def update_connector_output(self, connector_output):
+        super().update_connector_output(connector_output)
+        if self._l3_layout is not None:
+            self.connector_scheduler._l3_store.update_load_results(connector_output)
+
+    @classmethod
+    def supports_sleep_mode(cls, kv_transfer_config):
+        return (StoreOptions.from_transfer(kv_transfer_config) is None
+                and super().supports_sleep_mode(kv_transfer_config))
+
+    def shutdown(self):
+        if self.connector_scheduler is not None:
+            publisher = self.connector_scheduler._handoff_publisher
+            if publisher is not None:
+                self.connector_scheduler._handoff_publisher = None
+                publisher.close()
+            store = self.connector_scheduler._l3_store
+            if store is not None:
+                self.connector_scheduler._l3_store = None
+                store.close()
+        if self.connector_worker is not None:
+            self.connector_worker.close_l3_store()
+        super().shutdown()

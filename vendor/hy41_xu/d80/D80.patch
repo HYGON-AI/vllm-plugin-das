@@ -1,0 +1,155 @@
+--- a/adapter_extension/src/hcu_vllm_das/models/hy_v4_flash/model.py
++++ b/adapter_extension/src/hcu_vllm_das/models/hy_v4_flash/model.py
+@@ -752,6 +752,8 @@
+                             att._d8_qkv=torch.cat((q.weight,kv.weight),dim=0)
+                             packed_layers+=1
+                 print('D8_QKV_INPUT_PACK',packed_layers,flush=True)
++                from .bind80 import bind as bind80
++                bind80(self.model.layers)
+                 for layer_id in self.model.config.engram_layer_ids or ():
+                     self.model.layers[layer_id-1].engram_layer.prepare_decode()
+                 print("D8_ENGRAM_PACK",sum(bool(getattr(self.model.layers[j-1].engram_layer,'_packed',False)) for j in self.model.config.engram_layer_ids or ()),flush=True)
+--- a/adapter_extension/src/hcu_vllm_das/models/hy_v4_flash/attention.py
++++ b/adapter_extension/src/hcu_vllm_das/models/hy_v4_flash/attention.py
+@@ -390,7 +390,11 @@
+         kv = None
+         if (getattr(self,'_d8_qkv',None) is not None and hidden_states.dtype==torch.bfloat16
+                 and hidden_states.ndim==2 and hidden_states.shape[-1]==3072 and not torch.is_grad_enabled()):
+-            latent,kv=correction.qkv(hidden_states,self._d8_qkv).split((1024,576),dim=-1)
++            if getattr(self,'_use_d80',False):
++                from .bind80 import qkv80
++                latent,kv=qkv80(hidden_states,self._d8_qkv).split((1024,576),dim=-1)
++            else:
++                latent,kv=correction.qkv(hidden_states,self._d8_qkv).split((1024,576),dim=-1)
+         else:
+             latent=self.q_a_proj(hidden_states)[0]
+         if (getattr(self,"_d8_kernels",False) and getattr(self,"_token_q",False)
+--- /dev/null
++++ b/adapter_extension/src/hcu_vllm_das/models/hy_v4_flash/roc80.py
+@@ -0,0 +1,38 @@
++"""Pinned rocBLAS solutions with one serial workspace per device/stream."""
++import os,ctypes as C,torch
++from pathlib import Path
++from functools import lru_cache
++P=C.c_void_p;I=C.c_int
++@lru_cache(None)
++def lib():
++    file=Path(__file__).with_name('roc.so')
++    if not file.exists():file=Path('/workspace/d80/roc.so')
++    obj=C.CDLL(str(file))
++    obj.d74_create.argtypes=[P,I,I,I,I,I,P,C.c_size_t,P]
++    obj.d74_run.argtypes=[P,P,P,P,I]
++    obj.d74_close.argtypes=[P]
++    obj.d74_close.restype=None
++    return obj
++@lru_cache(None)
++def workspace(dev,stream):
++    with torch.inference_mode(False):
++        return torch.empty(64<<20,dtype=torch.uint8,device=dev)
++@lru_cache(None)
++def handle(dev,stream,m,layout,n,k,fp32):
++    p=P()
++    ws=workspace(dev,stream)
++    err=lib().d74_create(C.byref(p),m,int(layout=='NN'),n,k,int(fp32),ws.data_ptr(),ws.numel(),stream)
++    if err:raise RuntimeError('D80 plan failed '+str(err))
++    return p
++def call(x,t,n,k,layout,solution):
++    m=x.shape[0]
++    assert x.is_cuda and x.device==t.device and x.is_contiguous() and t.is_contiguous()
++    assert x.dtype==t.dtype and x.dtype in (torch.bfloat16,torch.float32) and x.shape==(m,k)
++    assert t.shape==((n,k) if layout=='TN' else (k,n))
++    stream=torch.cuda.current_stream(x.device)
++    p=handle(x.device,stream.cuda_stream,m,layout,n,k,x.dtype==torch.float32)
++    y=torch.empty((m,n),device=x.device,dtype=x.dtype)
++    status=lib().d74_run(p,t.data_ptr(),x.data_ptr(),y.data_ptr(),solution)
++    if status:raise RuntimeError('D80 launch failed '+str(status))
++    return y
++
+--- /dev/null
++++ b/adapter_extension/src/hcu_vllm_das/models/hy_v4_flash/bind80.py
+@@ -0,0 +1,81 @@
++"""Only qualified small GEMMs, per-instance, keep the original linear and parameter/bias ownership."""
++import os,copy,torch
++from .roc80 import call
++from .plan80 import RULES
++from torch.nn import functional as F
++_PACK={}
++_SEEN=set()
++def _pack(w,role):
++    # Retain the original weight too. Avoid pointer reuse and keep the transposed
++    # bank valid across all graph replays of this private inference-only service.
++    key=(role,w.device,w.data_ptr(),tuple(w.shape),tuple(w.stride()))
++    if key not in _PACK:
++        if torch.cuda.is_current_stream_capturing():raise RuntimeError('D80 NN packing missed warmup')
++        _PACK[key]=(w,w.T.contiguous())
++    return _PACK[key][1]
++def _do(x,w,role):
++    m,k=x.shape
++    rule=RULES.get((role,m))
++    if (rule is None or w.shape!=(rule[0],rule[1]) or k!=rule[1] or not x.is_contiguous()
++         or x.dtype!=w.dtype or x.dtype!=(torch.float32 if role=='router' else torch.bfloat16)
++         or not x.is_cuda or x.device!=w.device or not w.is_contiguous()
++         or torch.cuda.get_device_properties(x.device).gcnArchName.split(':')[0]!='gfx938'):
++        return None
++    n,k,layout,idx=rule
++    weight=_pack(w,role) if layout=='NN' else w
++    result=call(x,weight,n,k,layout,idx)
++    if torch.cuda.is_current_stream_capturing() and (role,m) not in _SEEN:
++        _SEEN.add((role,m))
++        print('DG80_CAPTURE',role,m,layout,idx,flush=True)
++    return result
++
++@torch.library.custom_op('hy41_d80::linear',mutates_args=(),device_types='cuda')
++def linear(x:torch.Tensor,w:torch.Tensor,role:str)->torch.Tensor:
++    out=_do(x,w,role)
++    return F.linear(x,w) if out is None else out
++@linear.register_fake
++def _(x,w,role):return x.new_empty((x.shape[0],w.shape[0]))
++
++def _dispatch(layer,x,w,bias):
++    if (bias is None and x.is_cuda and x.ndim==2 and w.ndim==2 and x.is_contiguous()
++            and w.is_contiguous() and not torch.is_grad_enabled()):
++        return linear(x,w,layer._d80_role)
++    return layer._d80_base(layer,x,w,bias)
++
++def bind(layers):
++    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
++    _PACK.clear()
++    count={}
++    for layer in layers:
++        if not 1<=layer.layer_idx<=41:continue
++        layer.self_attn._use_d80=True
++        m=layer.mlp
++        for role,module in [('router',m.gate),('latent_down',m.routed_expert_down_proj),
++                            ('latent_up',m.routed_expert_up_proj),('shared_gate_up',m.shared_experts.gate_up_proj),
++                            ('shared_down',m.shared_experts.down_proj)]:
++            if not any(k[0]==role for k in RULES):continue
++            method=module.quant_method
++            assert (isinstance(method,UnquantizedLinearMethod) and module.bias is None
++                    and hasattr(method,'_gemm_impl') and getattr(module,'tp_size',1)==1), (role,type(method))
++            if not hasattr(module,'_d80_role'):
++                module._d80_role=role
++                module._d80_base=method._gemm_impl
++                module.quant_method=copy.copy(method)
++                module.quant_method._gemm_impl=_dispatch
++            count[role]=count.get(role,0)+1
++    assert count and all(n==41 for n in count.values()),count
++    print('DG80_BOUND',count,flush=True)
++
++@torch.library.custom_op('hy41_d80::qkv',mutates_args=(),device_types='cuda')
++def qkv80(x:torch.Tensor,w:torch.Tensor)->torch.Tensor:
++    from .correction import QKV
++    choice=_do(x,w,'qkv')
++    if choice is not None:return choice
++    if x.shape[0] in QKV and x.is_contiguous():return F.linear(x,w)
++    a=_do(x,w[:1024],'qa');b=_do(x,w[1024:],'kv')
++    if a is None:a=F.linear(x,w[:1024])
++    if b is None:b=F.linear(x,w[1024:])
++    return torch.cat((a,b),1)
++@qkv80.register_fake
++def _(x,w):return x.new_empty((x.shape[0],1600))
++
+--- /dev/null
++++ b/adapter_extension/src/hcu_vllm_das/models/hy_v4_flash/plan80.py
+@@ -0,0 +1 @@
++RULES={('kv', 12): (576, 3072, 'TN', -1), ('latent_up', 12): (3072, 1536, 'TN', 24281), ('qa', 12): (1024, 3072, 'TN', -1), ('router', 12): (512, 3072, 'NN', 40396), ('shared_down', 12): (3072, 1536, 'TN', 24281), ('shared_gate_up', 12): (3072, 3072, 'TN', 24281), ('kv', 18): (576, 3072, 'TN', 24313), ('latent_down', 18): (1536, 3072, 'TN', 24281), ('latent_up', 18): (3072, 1536, 'TN', 24317), ('qa', 18): (1024, 3072, 'TN', -1), ('router', 18): (512, 3072, 'NN', 39526), ('shared_down', 18): (3072, 1536, 'TN', 24317), ('shared_gate_up', 18): (3072, 3072, 'TN', 24317), ('kv', 24): (576, 3072, 'TN', 24313), ('latent_down', 24): (1536, 3072, 'TN', 24281), ('latent_up', 24): (3072, 1536, 'TN', 24317), ('qa', 24): (1024, 3072, 'TN', 24180), ('router', 24): (512, 3072, 'NN', 39526), ('shared_down', 24): (3072, 1536, 'TN', 24317), ('shared_gate_up', 24): (3072, 3072, 'TN', 24317), ('latent_down', 6): (1536, 3072, 'TN', 24180), ('latent_up', 6): (3072, 1536, 'TN', 24281), ('qa', 6): (1024, 3072, 'TN', -1), ('router', 6): (512, 3072, 'NN', 40887), ('shared_down', 6): (3072, 1536, 'TN', 24281), ('shared_gate_up', 6): (3072, 3072, 'NN', 3985), ('kv', 48): (576, 3072, 'TN', 24180), ('latent_down', 48): (1536, 3072, 'TN', 24282), ('latent_up', 48): (3072, 1536, 'NN', 3986), ('qa', 48): (1024, 3072, 'TN', 24185), ('qkv', 48): (1600, 3072, 'TN', 24282), ('router', 48): (512, 3072, 'NN', 38564), ('shared_down', 48): (3072, 1536, 'NN', 3986), ('shared_gate_up', 48): (3072, 3072, 'NN', 3986), ('latent_down', 42): (1536, 3072, 'TN', 24282), ('latent_up', 42): (3072, 1536, 'NN', 3986), ('qa', 42): (1024, 3072, 'TN', -1), ('qkv', 42): (1600, 3072, 'TN', 24282), ('router', 42): (512, 3072, 'NN', 38564), ('shared_down', 42): (3072, 1536, 'NN', 3986), ('shared_gate_up', 42): (3072, 3072, 'NN', 3986), ('latent_down', 30): (1536, 3072, 'TN', 24281), ('latent_up', 30): (3072, 1536, 'TN', 24317), ('qa', 30): (1024, 3072, 'TN', 24180), ('qkv', 30): (1600, 3072, 'TN', -1), ('router', 30): (512, 3072, 'NN', 39526), ('shared_down', 30): (3072, 1536, 'TN', 24317), ('shared_gate_up', 30): (3072, 3072, 'TN', 24317), ('latent_down', 36): (1536, 3072, 'TN', 24282), ('latent_up', 36): (3072, 1536, 'NN', 3986), ('qa', 36): (1024, 3072, 'TN', 24185), ('qkv', 36): (1600, 3072, 'TN', 24282), ('router', 36): (512, 3072, 'NN', 39297), ('shared_down', 36): (3072, 1536, 'NN', 3986), ('shared_gate_up', 36): (3072, 3072, 'TN', 24282), ('kv', 54): (576, 3072, 'TN', 24281), ('latent_down', 54): (1536, 3072, 'TN', 24317), ('latent_up', 54): (3072, 1536, 'NN', 3986), ('qa', 54): (1024, 3072, 'TN', -1), ('qkv', 54): (1600, 3072, 'TN', 24317), ('router', 54): (512, 3072, 'NN', 38564), ('shared_down', 54): (3072, 1536, 'NN', 3986), ('shared_gate_up', 54): (3072, 3072, 'NN', 3986), ('kv', 60): (576, 3072, 'TN', 24281), ('latent_down', 60): (1536, 3072, 'TN', 24317), ('latent_up', 60): (3072, 1536, 'NN', 3986), ('qa', 60): (1024, 3072, 'TN', 24185), ('qkv', 60): (1600, 3072, 'TN', 24317), ('router', 60): (512, 3072, 'NN', 38564), ('shared_down', 60): (3072, 1536, 'NN', 3986), ('shared_gate_up', 60): (3072, 3072, 'NN', 3986), ('kv', 66): (576, 3072, 'TN', 24281), ('latent_down', 66): (1536, 3072, 'TN', 24189), ('latent_up', 66): (3072, 1536, 'NN', 3959), ('qa', 66): (1024, 3072, 'TN', 24282), ('qkv', 66): (1600, 3072, 'TN', 24189), ('router', 66): (512, 3072, 'NN', 39449), ('shared_down', 66): (3072, 1536, 'NN', 3959), ('shared_gate_up', 66): (3072, 3072, 'NN', 3950), ('kv', 72): (576, 3072, 'TN', 24281), ('latent_down', 72): (1536, 3072, 'TN', 24189), ('latent_up', 72): (3072, 1536, 'NN', 3959), ('qa', 72): (1024, 3072, 'TN', 24282), ('qkv', 72): (1600, 3072, 'TN', 24189), ('router', 72): (512, 3072, 'NN', 39449), ('shared_down', 72): (3072, 1536, 'NN', 3959), ('shared_gate_up', 72): (3072, 3072, 'NN', 3950), ('kv', 78): (576, 3072, 'TN', 24281), ('latent_up', 78): (3072, 1536, 'NN', 3959), ('qa', 78): (1024, 3072, 'TN', 24282), ('qkv', 78): (1600, 3072, 'TN', 24189), ('router', 78): (512, 3072, 'NN', 39449), ('shared_down', 78): (3072, 1536, 'NN', 3959), ('shared_gate_up', 78): (3072, 3072, 'NN', 3950), ('kv', 84): (576, 3072, 'TN', -1), ('latent_down', 84): (1536, 3072, 'TN', 24281), ('latent_up', 84): (3072, 1536, 'NN', 3959), ('qa', 84): (1024, 3072, 'TN', 24282), ('qkv', 84): (1600, 3072, 'TN', 24317), ('router', 84): (512, 3072, 'NN', 39449), ('shared_down', 84): (3072, 1536, 'NN', 3959), ('shared_gate_up', 84): (3072, 3072, 'NN', 3950), ('kv', 90): (576, 3072, 'TN', -1), ('latent_down', 90): (1536, 3072, 'NN', 3986), ('latent_up', 90): (3072, 1536, 'NN', 3959), ('qa', 90): (1024, 3072, 'TN', 24282), ('router', 90): (512, 3072, 'NN', -1), ('shared_down', 90): (3072, 1536, 'NN', 3959), ('shared_gate_up', 90): (3072, 3072, 'NN', -1), ('latent_down', 96): (1536, 3072, 'NN', 3986), ('latent_up', 96): (3072, 1536, 'NN', 3959), ('qa', 96): (1024, 3072, 'TN', 24282), ('router', 96): (512, 3072, 'NN', 39449), ('shared_down', 96): (3072, 1536, 'NN', 3959), ('shared_gate_up', 96): (3072, 3072, 'NN', -1)}

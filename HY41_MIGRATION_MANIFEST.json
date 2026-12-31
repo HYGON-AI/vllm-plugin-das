@@ -1,0 +1,12 @@
+{
+  "model": "Hy4.1-flash-INT4-PerChannel",
+  "source_snapshot": "Xu /home/xuwq/hy4.1-flash-int4, 2026-12-31",
+  "target_hardware": "gfx938 BW1301_LC, DTK 26.10, 96 GiB/HCU",
+  "ep8": {"dp": 8, "ep": 8, "dfly_tokens": 5, "synthetic_acceptance_length_256k": 4.4575, "acceptance_256k_percent": 69.15},
+  "supernode16": {"dp": 16, "ep": 16, "tp": 1, "pcp": 1, "dcp": 1, "capacity": 128, "experimental_flag": "HCU_HY4_FLASH_EXPERIMENTAL_SUPERNODE16=1"},
+  "required_mounts": ["/workspace/d102", "/workspace/d106", "/workspace/d132", "/workspace/d80", "/workspace/mqa18", "/workspace/mqa19"],
+  "required_external_archive": "/home/chenhw5/hy41_d8_required_libs.tar.gz",
+  "d80": {"full_path_required": true, "one_handle_fix": "vendor/hy41_xu/d80/roc_reuse.cpp", "reason": "per-shape rocBLAS handles returned status 5 on 96 GiB warmup"},
+  "runtime_requirements": {"HIP_GRAPH_ACCUMULATE_DISPATCH": "0", "NCCL_SOCKET_IFNAME": "detect roce01..roce16, do not hard-code ens30np0", "kv_cache_gib_96gb_card": "30 or lower after measured headroom"},
+  "validation": ["compileall", "D80 exact-output checks", "all-rank service ready", "customer client with 69.15% acceptance", "trace with HIP_GRAPH_ACCUMULATE_DISPATCH=0"]
+}
