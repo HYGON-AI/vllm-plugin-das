@@ -44,6 +44,27 @@ For the dense DeepSeek-R1-Distill-Llama-70B W8A8 TP2 port, read
 Qualify the existing E4M3 provider at the model's local 32-Q/4-KV/head-128
 geometry; do not introduce MoE/MLA providers or carry unrelated model commits.
 
+## BGE Reranker Encoder-Only Flash on vLLM 0.33
+
+The `bge-reranker-v2-m3` path uses encoder-only, bidirectional attention. The
+production owner is `adapter_extension/src/hcu_vllm_das/attention/flash_attn.py`.
+The HCU Flash backend admits `encoder` and `encoder_only` only for ordinary
+full attention; the decoder path and its paged KV-cache ABI remain unchanged.
+Encoder execution uses the vendor varlen Flash ABI with identical query/key
+sequence offsets and `causal=False`. Sliding windows, sinks, MLA and sparse
+attention remain rejected.
+
+Validated checkpoint and command:
+
+```text
+/llm-models/BAAI/bge-reranker-v2-m3
+vllm serve /llm-models/BAAI/bge-reranker-v2-m3 --host 127.0.0.1 --port 8253 --trust-remote-code --tensor-parallel-size 1 --dtype bfloat16 --attention-backend FLASH_ATTN --max-model-len 8192 --max-num-batched-tokens 16384 --max-num-seqs 64
+```
+
+The service returned `/v1/models`; the fixed rerank suite produced Top-1
+`3/3` with zero request errors. The validation used the production Flash
+implementation rather than a `sitecustomize` overlay.
+
 ## K100_AI fallback on vLLM 0.33
 
 Port the 0.28 `VLLM_HCU_USE_CUSTOM_OPS=0` startup policy, not its platform
