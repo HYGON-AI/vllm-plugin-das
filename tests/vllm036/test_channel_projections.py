@@ -181,8 +181,77 @@ def test_draft_head_aliases_cannot_pair_or_overwrite_one_another():
                  (last + ".weight", weight), (last + ".scale", scale)], draft=True)
 
 
-@pytest.mark.parametrize("draft", [False, True])
-def test_worker_unpacked_projection_abort_and_reload(monkeypatch, draft):
+@pytest.mark.parametrize("base", ["head", "layers.0.attn.wo_a"])
+@pytest.mark.parametrize("scale_first", [False, True])
+def test_target_load_plan_pairs_and_reuses_direct_entries(monkeypatch, base, scale_first):
+    """Bake the real 0.36 NCCL plan before the Worker starts collecting pairs."""
+    from types import SimpleNamespace as NS
+
+    from vllm.distributed.weight_transfer import nccl_engine as nccl
+    from vllm.model_executor.model_loader import utils
+    from vllm.model_executor.model_loader.reload import direct, lifecycle
+
+    model = _projection_model(monkeypatch, False)
+    model._hcu_channel_projections = ChannelProjections(model, draft=False, dtype=torch.bfloat16)
+    key = base + ".weight"
+    scale_key = base + ".weight_scale_inv"
+    names = {key: "projection", "norm.weight": "norm"}
+    for name in names.values():
+        model.register_parameter(name, torch.nn.Parameter(
+            torch.zeros(2, 3, dtype=torch.bfloat16), requires_grad=False))
+
+    def load(self, weights):
+        loaded = set()
+        for name, weight in weights:
+            getattr(self, names[name]).copy_(weight)
+            loaded.add(names[name])
+        return loaded
+
+    monkeypatch.setattr(type(model).__bases__[0], "load_weights", load)
+    monkeypatch.setattr(lifecycle, "_weight_update_active", False)
+    monkeypatch.setattr(utils, "process_weights_after_loading", lambda *args: None)
+    monkeypatch.setattr(nccl, "worker_init_process_group", lambda *args: NS())
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: None)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    direct.track_loaded_params(model)
+    direct.record_checkpoint_layout(model)
+    cfg = NS(model_config=NS(dtype=torch.bfloat16), parallel_config=NS())
+    engine = nccl.NCCLWeightTransferEngine(NS(backend="nccl"), cfg, torch.device("cpu"), model)
+    metadata = [(key, "float8_e4m3fn", [2, 3]), (scale_key, "float32", [2, 1])]
+    if scale_first:
+        metadata.reverse()
+    metadata.append(("norm.weight", "bfloat16", [2, 3]))
+    engine.init_transfer_engine(nccl.NCCLWeightTransferInitInfo(
+        master_address="localhost", master_port=12345, rank_offset=1, world_size=2,
+        use_load_plan=True, metadata=metadata))
+    previous = None
+    for step in (1, 2):
+        before = model.projection.clone()
+        engine.start_weight_update()
+        plan = engine._plan
+        assert plan is not None and (previous is None or plan is previous)
+        assert plan.get_dest(key) is None and plan.get_dest(scale_key) is None
+        assert plan.get_dest("norm.weight")
+        assert torch.equal(model.projection, before)
+        model._hcu_ple_weight_update("start")
+        tensors = {key: torch.arange(-3, 3).view(2, 3).to(torch.float8_e4m3fn),
+                   scale_key: torch.tensor([[0.25], [2.]]) * step,
+                   "norm.weight": torch.full((2, 3), step, dtype=torch.bfloat16)}
+        for name, dtype, shape in metadata:
+            tensor = tensors[name]
+            engine.model_update_group.broadcast = lambda buf, t=tensor, **kw: buf.copy_(t)
+            engine.receive_weights(nccl.NCCLWeightTransferUpdateInfo(
+                names=[name], dtype_names=[dtype], shapes=[shape]))
+        model._hcu_ple_weight_update("validate")
+        engine.finish_weight_update()
+        model._hcu_ple_weight_update("end")
+        assert torch.equal(model.projection, (tensors[key].float() * tensors[scale_key]).bfloat16())
+        assert torch.equal(model.norm, tensors["norm.weight"])
+        previous = plan
+
+
+@pytest.mark.parametrize("draft,planned", [(False, False), (True, False), (False, True)])
+def test_worker_unpacked_projection_abort_and_reload(monkeypatch, draft, planned):
     """Run the Worker, unpacked NCCL callbacks and native head loaders on CPU."""
     from contextlib import ExitStack
     from types import SimpleNamespace as NS
@@ -254,7 +323,16 @@ def test_worker_unpacked_projection_abort_and_reload(monkeypatch, draft):
     engine = worker.weight_transfer_engine = NCCLWeightTransferEngine(
         cfg.weight_transfer_config, cfg, torch.device("cpu"), target
     )
-    engine.packed = False
+    if planned:
+        from vllm.distributed.weight_transfer import nccl_engine as nccl
+
+        monkeypatch.setattr(nccl, "worker_init_process_group", lambda *args: NS())
+        engine.init_transfer_engine(nccl.NCCLWeightTransferInitInfo(
+            master_address="localhost", master_port=12345, rank_offset=1, world_size=2,
+            use_load_plan=True, metadata=[
+                (raw + ".weight", "float8_e4m3fn", [2, 3]),
+                (raw + ".weight_scale_inv", "float32", [2, 1]),
+            ]))
     start = worker.start_draft_weight_update if draft else worker.start_weight_update
 
     def receive(suffix, tensor):
@@ -263,6 +341,8 @@ def test_worker_unpacked_projection_abort_and_reload(monkeypatch, draft):
                                    shapes=[list(tensor.shape)]))
 
     start()
+    first_plan = engine._plan
+    assert (first_plan is not None) == planned
     assert engine.model is model and cache.torch_memory_limit is None
     receive(".weight_scale_inv", torch.ones(2, 1))
     with pytest.raises(ValueError, match="Incomplete"):
@@ -274,6 +354,7 @@ def test_worker_unpacked_projection_abort_and_reload(monkeypatch, draft):
 
     events.clear()
     start()
+    assert engine._plan is first_plan
     value = torch.arange(-3, 3).reshape(2, 3).to(torch.float8_e4m3fn)
     scale = torch.tensor([[0.25], [2.]])
     receive(".weight", value)

@@ -101,6 +101,11 @@ the target and draft. Keep pending pairs local to the selected model and
 update. Retain independent copies when receive buffers can be reused.
 Validate after the last receive, then clear state on success or abort.
 An incomplete offline iterator must still fail immediately.
+For paired inputs, exercise Core's first target update with use_load_plan
+both enabled and disabled. Verify that both tensors use the full-tensor
+fallback, unrelated BF16 weights keep their direct destinations, and the
+same plan survives abort and retry. Check both metadata orders and avoid
+modifying the Core planner or silently discarding its manifest checks.
 Validate the exact checkpoint with the default graph and a separate draft
 acceptance window. A result for another checkpoint revision does not qualify it.
 

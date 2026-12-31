@@ -18,12 +18,23 @@ def _dense_weight(name, weight, scale, dtype):
             or scale.dtype != torch.float32
             or scale.shape not in ((weight.shape[0],), (weight.shape[0], 1))):
         raise ValueError(f"{name}: expected FP8 [N,K] and one FP32 scale per row")
-    # Bound the FP32 temporary even for the full, unsharded vocabulary matrix.
+    # Stage the cast and apply the scale in the same bounded FP32 buffer.
+    # Both inputs write to scratch, so Core's load planner routes both through
+    # load_weights instead of losing the scale behind a fused expression.
     output = torch.empty_like(weight, dtype=dtype)
     scale = scale.view(-1, 1).to(weight.device)
-    for start in range(0, weight.shape[0], 4096):
-        rows = slice(start, start + 4096)
-        output[rows].copy_(weight[rows].float().mul_(scale[rows]))
+    chunk_rows = 4096
+    scratch = torch.empty(
+        (min(weight.shape[0], chunk_rows), weight.shape[1]),
+        device=weight.device, dtype=torch.float32,
+    )
+    for start in range(0, weight.shape[0], chunk_rows):
+        stop = min(start + chunk_rows, weight.shape[0])
+        rows = slice(start, stop)
+        block = scratch[:stop - start]
+        block.copy_(weight[rows])
+        block.mul_(scale[rows])
+        output[rows].copy_(block)
     return output
 
 
