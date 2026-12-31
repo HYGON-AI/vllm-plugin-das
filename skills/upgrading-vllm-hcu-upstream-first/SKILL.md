@@ -697,10 +697,12 @@ identity and Core fallback intact. For live vendor Triton, verify the
 actual return, changed-input graph parity and independent raw-weight CPU
 results. Report both absolute and normalized errors across implementations.
 
-Test DFly separately. A fuse012 draft with logit correction requires its
-own validation. Never rewrite it to slot0 or enable hidden correction to
-pass configuration checks. Record target generation and draft acceptance
-as independent results.
+Test Core's slot0 draft with hidden correction separately from fuse012
+with logit correction. Preserve the checkpoint's correction mode and
+Core validation. Record target generation and draft acceptance independently.
+For HY4 Flash with `fp8_ds_mla`, use Core's Flash MLA class for both
+ordinary and direct-projection sliding windows. Test both paths and
+keep the generic MLA sliding-window restriction intact.
 For [the 0.36 backport](../../docs/hy41_dfly_hcu.md), verify both
 compressed-tensors and HCU W4A8 targets on gfx938 and gfx936. On gfx936
 check the serialized CT groups in Core's model architecture config.

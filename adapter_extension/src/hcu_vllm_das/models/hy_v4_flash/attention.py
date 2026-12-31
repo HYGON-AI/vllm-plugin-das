@@ -13,7 +13,6 @@ from vllm.config import CompilationMode
 from vllm.forward_context import get_forward_context
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.distributed import get_tensor_model_parallel_world_size
-from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -23,6 +22,7 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.model_loader.weight_utils import make_attention_sink
 from vllm.models.hy_v4.nvidia.attention import HYV4MLAAttention
+from vllm.models.hy_v4_flash.amd.attention import HYV4FlashMLAAttention
 from .configs import SLIDING_ATTENTION
 from .runtime import validate_flash_platform
 
@@ -74,6 +74,14 @@ def _flash_indexer_and_attn_fake(
     # The caller owns the output allocation. No metadata/events may be read
     # during fake propagation; the real leaf writes that same output in place.
     return None
+
+
+def _mla_class(is_window_layer, num_local_heads):
+    if is_window_layer and num_local_heads == 16:
+        from .direct32 import DirectSWA
+
+        return DirectSWA
+    return HYV4FlashMLAAttention
 
 
 class HYV4FlashAttention(HYV4MLAAttention):
@@ -207,10 +215,7 @@ class HYV4FlashAttention(HYV4MLAAttention):
             self.num_local_heads, torch.float32
         )
         self._force_sparse_mqa()
-        attention_cls = MLAAttention
-        if self.is_window_layer and self.num_local_heads == 16:
-            from .direct32 import DirectSWA
-            attention_cls = DirectSWA
+        attention_cls = _mla_class(self.is_window_layer, self.num_local_heads)
         self.mla_attn = attention_cls(
             num_heads=self.num_local_heads,
             scale=self.scaling,

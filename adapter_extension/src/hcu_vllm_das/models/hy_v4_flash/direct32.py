@@ -2,7 +2,7 @@
 """Direct Q projection for unpadded SWA prefill only."""
 
 import torch
-from vllm.model_executor.layers.attention import MLAAttention
+from vllm.models.hy_v4_flash.amd.attention import HYV4FlashMLAAttention
 from hcu_vllm_das.environment import fp8_fusions_enabled
 
 
@@ -63,7 +63,7 @@ def eligible(layer, q, meta, out):
     )
 
 
-class DirectSWA(MLAAttention):
+class DirectSWA(HYV4FlashMLAAttention):
     _direct_prefills = 0
 
     def forward_impl(

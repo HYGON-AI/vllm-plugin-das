@@ -55,6 +55,25 @@ def test_disabled_provider_uses_core(monkeypatch):
     constructor.assert_called_once_with(120832)
 
 
+def test_window_layers_preserve_core_flash_cache_policy():
+    from vllm.model_executor.layers.attention import MLAAttention
+    from vllm.models.hy_v4_flash.amd.attention import HYV4FlashMLAAttention
+    from hcu_vllm_das.models.hy_v4_flash import attention
+    from hcu_vllm_das.models.hy_v4_flash.direct32 import DirectSWA
+
+    assert attention._mla_class(False, 16) is HYV4FlashMLAAttention
+    for heads, expected in ((32, HYV4FlashMLAAttention), (16, DirectSWA)):
+        cls = attention._mla_class(True, heads)
+        assert cls is expected
+        assert issubclass(cls, HYV4FlashMLAAttention)
+        layer = cls.__new__(cls)
+        layer.sliding_window = 128
+        layer._check_sliding_window_kv_cache_dtype("fp8_ds_mla", "fp8_ds_mla")
+        with pytest.raises(ValueError, match="Sliding-window MLA"):
+            layer._check_sliding_window_kv_cache_dtype("nvfp4_ds_mla", "nvfp4_ds_mla")
+    assert not MLAAttention.supports_fp8_ds_mla_sliding_window
+
+
 @pytest.mark.parametrize("rows", [0, 1023, 8193])
 def test_swa_rejects_ineligible_length_before_backend_lookup(rows):
     from types import SimpleNamespace
