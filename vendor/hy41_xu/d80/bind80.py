@@ -15,6 +15,12 @@ def _pack(w,role):
     return _PACK[key][1]
 def _do(x,w,role):
     m,k=x.shape
+    # Optional memory-bounded qualification for 96 GiB gfx938 cards.  Xu's
+    # full table contains many warmup-only row counts.  Keeping the hot decode
+    # rows allows tuned D80 plans without exhausting rocBLAS internal memory.
+    only=os.getenv('D80_ONLY_M','').strip()
+    if only and str(m) not in {v.strip() for v in only.split(',') if v.strip()}:
+        return None
     rule=RULES.get((role,m))
     if (rule is None or w.shape!=(rule[0],rule[1]) or k!=rule[1] or not x.is_contiguous()
          or x.dtype!=w.dtype or x.dtype!=(torch.float32 if role=='router' else torch.bfloat16)
