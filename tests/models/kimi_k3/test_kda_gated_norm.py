@@ -8,7 +8,7 @@ import types
 import pytest
 import torch
 
-from vllm_hcu.models.kimi_k3.amd.ops import kda_gated_norm as norm
+from vllm_hcu.models.kimi_k3.backend.ops import kda_gated_norm as norm
 
 
 def test_invalid_shapes_fail_before_device_launch():
@@ -21,7 +21,7 @@ def test_invalid_shapes_fail_before_device_launch():
 
 def test_kimi_import_keeps_base_class_and_registry_unchanged():
     from vllm.model_executor.layers.fla.ops.kda import FusedRMSNormGated
-    from vllm_hcu.models.kimi_k3.amd.kimi_gdn_linear_attn import (
+    from vllm_hcu.models.kimi_k3.backend.kimi_gdn_linear_attn import (
         FusedRMSNormGated as KimiNorm,
     )
     assert KimiNorm is norm.KimiFusedRMSNormGated
