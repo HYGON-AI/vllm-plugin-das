@@ -17,6 +17,75 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
 PREFIX = "model.layers.2.mlp.experts"
 
 
+@pytest.mark.parametrize("provider", ["fp8", "w4a8"])
+def test_ct_text_exclusions_follow_tower_and_keep_mtp(provider, monkeypatch):
+    import re
+
+    from hcu_vllm_das.quantization.channel_w4a8 import ChannelW4A8Config
+    from hcu_vllm_das.quantization.glm5next_pd import Glm5NextPDConfig
+    from vllm.model_executor.models.utils import WeightsMapper
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    config = Glm5NextPDConfig if provider == "fp8" else ChannelW4A8Config
+    mapper = WeightsMapper(
+        orig_to_new_prefix={"model.language_model.": "language_model.model.",
+                            "model.visual.": "visual."},
+        orig_to_new_regex={re.compile(r"^model\.layers\.(\d+)\.self_attn\."):
+                           r"language_model.model.layers.\1.self_attn."},
+    )
+    ignore = [
+        r"re:^model\.layers\.[012]\..*",
+        r"re:^model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|kv_b_proj)$",
+        r"re:^model\.layers\.\d+\.self_attn\.indexer\..*$",
+        "model.layers.45.mlp.gate", "model.visual.proj",
+    ]
+    cfg = config({"Linear": {"format": provider}}, ignore, provider)
+    cfg.packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+    cfg.apply_vllm_mapper(mapper)
+    initial = cfg.ignore.copy()
+    cfg.apply_vllm_mapper(mapper)
+    assert initial == cfg.ignore and "model.layers." not in mapper.orig_to_new_prefix
+    assert cfg.target_scheme_map == {"Linear": {"format": provider}}
+    layer = torch.nn.Linear(1, 1)
+    for name in ("0.mlp.down_proj", "2.mlp.gate_up_proj", "3.self_attn.kv_b_proj",
+                 "4.self_attn.qkv_proj", "7.self_attn.indexer.wk", "45.mlp.gate"):
+        for prefix in ("model.layers.", "language_model.model.layers."):
+            assert cfg.get_scheme_dict(layer, prefix + name) is None
+    assert cfg.get_scheme_dict(layer, "visual.proj") is None
+    for name in ("3.self_attn.q_b_proj", "3.self_attn.o_proj", "4.mlp.down_proj"):
+        assert cfg.get_scheme_dict(layer, "language_model.model.layers." + name)["format"] == provider
+    name = "language_model.model.layers.0.mlp.down_proj"
+    cfg.target_scheme_map[name] = {"format": "int-quantized"}
+    assert cfg.get_scheme_dict(layer, name)["format"] == "int-quantized"
+    assert cfg.get_scheme_dict(layer, name.replace(".0.", ".1.")) is None
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    cfg.apply_vllm_mapper(mapper)
+    assert cfg.get_scheme_dict(layer, name.replace(".0.", ".1."))["format"] == provider
+
+
+@pytest.mark.parametrize("switch,prefixes", [
+    ("0", {"model.language_model.": "language_model.model."}),
+    ("1", {}), ("1", {"model.language_model.": "language_model.model."}),
+    ("1", {"model.language_model.": "language_model.model.",
+                      "model.layers.": "decoder.layers."}),
+])
+def test_ct_exclusions_native_mapping_wins(switch, prefixes, monkeypatch):
+    from hcu_vllm_das.quantization.glm5next_pd import Glm5NextPDConfig
+    from vllm.model_executor.models.utils import WeightsMapper
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", switch)
+    mapper = WeightsMapper(orig_to_new_prefix=prefixes)
+    ignore = [r"re:^model\.layers\.\d+\.mlp\.gate$", "model.layers.1.self_attn.wk"]
+    cfg = Glm5NextPDConfig({"Linear": {"format": "fp8"}}, ignore, "fp8")
+    baseline = CT({"Linear": {"format": "fp8"}}, ignore, "fp8")
+    cfg.apply_vllm_mapper(mapper)
+    baseline.apply_vllm_mapper(mapper)
+    assert cfg.ignore == baseline.ignore
+    name = "language_model.model.layers.1.self_attn.wk"
+    layer = torch.nn.Linear(1, 1)
+    assert cfg.get_scheme_dict(layer, name) == baseline.get_scheme_dict(layer, name)
+
+
 @pytest.fixture
 def native_case(monkeypatch):
     import vllm.platforms as platforms

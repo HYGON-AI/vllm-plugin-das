@@ -19,6 +19,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
     should_ignore_layer,
 )
 
+from .ct_text import TextTowerExclusions
 from .ct_w4a8_schema import channel_int4_group as _channel_int4
 from .ct_w4a8_schema import has_channel_w4a8_group, schema_matches
 from .ct_w4a8_weights import RawCTParameters
@@ -159,7 +160,7 @@ def _int8_method(scheme, moe, prefix):
         return MaskedChannelInt8Method(weight, activation, moe)
 
 
-class ChannelW4A8Config(CompressedTensorsConfig):
+class ChannelW4A8Config(TextTowerExclusions, CompressedTensorsConfig):
     @classmethod
     def _quantization_scheme_map_from_config(cls, config):
         schemes = super()._quantization_scheme_map_from_config(config)
