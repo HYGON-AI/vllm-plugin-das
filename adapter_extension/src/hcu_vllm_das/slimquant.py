@@ -7,6 +7,7 @@ from dataclasses import replace
 from functools import wraps
 from glob import has_magic
 import re
+import sys
 
 import torch
 from compressed_tensors.quantization import QuantizationArgs
@@ -466,10 +467,50 @@ class SlimQuantConfig(CompressedTensorsConfig):
             per_row = Qwen4ExpPLEPerRowEmbeddingMethod
         return per_row(torch.int8)
 
+    def _dsa_checkpoint_names(self, prefix):
+        # Some Core loaders rename DSA projections only inside load_weights,
+        # after the public mapper has been applied. Consult the current text
+        # model's table without changing a config shared with the draft.
+        context = get_current_vllm_config_or_none()
+        model = getattr(context, "model_config", None)
+        if (getattr(context, "quant_config", None) is not self
+                or getattr(getattr(model, "hf_config", None), "dsa_config", None) is None):
+            return
+        from vllm.model_executor.model_loader.utils import get_model_cls
+
+        owner = sys.modules.get(get_model_cls(model).__module__)
+        rules = getattr(owner, "_DSA_RENAME_PARAMS_MAPPING", ())
+        if not rules:
+            return
+        if not all(isinstance(pair, (list, tuple)) and len(pair) == 2
+                   and all(isinstance(path, str) and path.startswith(".")
+                           and path.endswith(".") and path.strip(".") for path in pair)
+                   for pair in rules):
+            raise ValueError("Unexpected Core DSA projection rename table")
+        runtime = f".{prefix}."
+        for target, source in rules:
+            if target not in runtime:
+                continue
+            candidate = runtime.replace(target, source)
+            # A general rule can overlap a more specific projection. Only
+            # count aliases Core would actually load into this layer.
+            for dst, src in rules:
+                if src in candidate:
+                    if candidate.replace(src, dst) == runtime:
+                        yield candidate[1:-1]
+                    break
+
     def is_quantized_linear(self, prefix: str) -> bool:
-        return not self._ignored(prefix) and (
-            self.legacy_format or self._matches(prefix, self.dense_modules)
-        )
+        if self._ignored(prefix):
+            return False
+        selected = self.legacy_format or self._matches(prefix, self.dense_modules)
+        if selected and not self.ignore and not self.modules_to_not_convert:
+            return True
+        for alias in self._dsa_checkpoint_names(prefix):
+            if self._ignored(alias):
+                return False
+            selected = selected or self._matches(alias, self.dense_modules)
+        return selected
 
     def get_quant_method(self, layer: nn.Module, prefix: str):
         if isinstance(layer, RoutedExperts):

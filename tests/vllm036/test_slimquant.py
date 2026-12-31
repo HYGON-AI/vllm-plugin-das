@@ -169,6 +169,89 @@ def test_projection_rejects_bf16_before_copy(monkeypatch, merged):
     torch.testing.assert_close(weight[1] if merged else weight, source)
 
 
+@pytest.fixture
+def dsa_owner(monkeypatch):
+    from types import SimpleNamespace
+
+    from hcu_vllm_das import slimquant
+    from vllm.model_executor.model_loader import utils
+
+    class TextModel:
+        pass
+
+    context = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(dsa_config={})),
+    )
+    # Core applies this table in load_weights, after the public mapper.
+    monkeypatch.setitem(globals(), "_DSA_RENAME_PARAMS_MAPPING", [
+        (".attn.search.query.", ".attn.lookup.q."),
+        (".attn.search.", ".attn.lookup."),
+    ])
+    monkeypatch.setattr(utils, "get_model_cls", lambda model: TextModel)
+    monkeypatch.setattr(slimquant, "get_current_vllm_config_or_none", lambda: context)
+    return context
+
+
+@pytest.mark.parametrize("scope", [
+    "attn.lookup", "lookup", "lookup.q", "text.layers.3.attn.lookup.q", "attn.search",
+])
+def test_dsa_loader_scopes_follow_the_active_text_model(dsa_owner, scope):
+    from hcu_vllm_das.slimquant import SlimQuantConfig
+
+    raw = checkpoint_config(legacy=True)
+    raw["modules_to_not_convert"] = [scope]
+    cfg = dsa_owner.quant_config = SlimQuantConfig(raw)
+    prefix = "text.layers.3.attn.search"
+    assert not cfg.is_quantized_linear(prefix + ".query")
+    assert cfg.is_quantized_linear(prefix + "_other.query")
+    assert cfg.is_quantized_linear("text.layers.3.attn.query")
+    assert cfg.modules_to_not_convert == raw["modules_to_not_convert"] == [scope]
+    if scope != "attn.search":
+        dsa_owner.quant_config = None
+        assert cfg.is_quantized_linear(prefix + ".query")
+        dsa_owner.quant_config = cfg
+        dsa_owner.model_config.hf_config.dsa_config = None
+        assert cfg.is_quantized_linear(prefix + ".query")
+
+
+def test_dsa_loader_respects_first_match_and_explicit_dense_rules(dsa_owner):
+    from hcu_vllm_das.slimquant import SlimQuantConfig
+
+    raw = checkpoint_config()
+    raw["mixed_precision"]["w8a8_include"]["modules"] = ["text.layers.*.attn.lookup.q"]
+    raw["ignore"] = ["text.layers.8.attn.lookup.q", "text.layers.9.attn.search.query"]
+    cfg = dsa_owner.quant_config = SlimQuantConfig(raw)
+    assert cfg.is_quantized_linear("text.layers.3.attn.search.query")
+    # A generic reverse substitution would match lookup.q, but Core always
+    # sends that checkpoint name to search.query, never to search.q.
+    assert not cfg.is_quantized_linear("text.layers.3.attn.search.q")
+    assert not cfg.is_quantized_linear("text.layers.8.attn.search.query")
+    assert not cfg.is_quantized_linear("text.layers.9.attn.search.query")
+
+
+@pytest.mark.parametrize("include,exclude", [
+    ("query", None), ("query", "q"), ("q", "query"),
+])
+def test_dsa_loader_exclusions_win_across_valid_aliases(dsa_owner, include, exclude):
+    from hcu_vllm_das.slimquant import SlimQuantConfig
+
+    raw = checkpoint_config()
+    source = "text.layers.3.attn.lookup."
+    raw["mixed_precision"]["w8a8_include"]["modules"] = [source + include]
+    raw["ignore"] = [source + exclude] if exclude else []
+    cfg = dsa_owner.quant_config = SlimQuantConfig(raw)
+    assert cfg.is_quantized_linear("text.layers.3.attn.search.query") is (exclude is None)
+
+
+def test_dsa_loader_rejects_ambiguous_substrings(dsa_owner, monkeypatch):
+    from hcu_vllm_das.slimquant import SlimQuantConfig
+
+    monkeypatch.setitem(globals(), "_DSA_RENAME_PARAMS_MAPPING", [("search", "lookup")])
+    cfg = dsa_owner.quant_config = SlimQuantConfig(checkpoint_config())
+    with pytest.raises(ValueError, match="DSA projection rename"):
+        cfg.is_quantized_linear("text.layers.3.attn.search_other.query")
+
+
 def test_module_scopes_remap_without_rooting_relative_paths():
     from hcu_vllm_das.slimquant import SlimQuantConfig
     from vllm.model_executor.models.utils import WeightsMapper

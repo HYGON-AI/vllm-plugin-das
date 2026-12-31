@@ -701,6 +701,14 @@ separate from the capacity and long-context checks.
 
 ### SlimQuant W4A8 storage
 
+When Core renames a DSA projection after applying its public mapper, use the
+active text loader's ordered mapping during layer construction. Replay the
+first matching rule for each candidate name and keep only exact round trips.
+Check exclusions across those aliases before using a dense inclusion. Never
+mutate a shared target or draft config. Verify the original checkpoint with
+an adjacent quantized projection and its scale, then compare the floating
+projection against a reference. This covers the projections only.
+
 Follow Core's checkpoint lookup order for sparse indexers. Read
 `quantization_config`, then `text_config.quantization_config`, then
 `compression_config`, advancing only when the prior value is absent or
