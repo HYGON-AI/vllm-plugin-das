@@ -10,6 +10,7 @@ from types import ModuleType
 from vllm_hcu.platforms.envs import custom_ops_enabled
 
 from ._common import (
+    QWEN4_EXP_MODEL_MODULE,
     PatchCompatibilityError,
     load_exact_module,
     require_callable,
@@ -17,7 +18,7 @@ from ._common import (
     require_exact_signature,
 )
 
-TARGET_MODULE = "vllm.models.qwen4_exp.amd.model"
+TARGET_MODULE = QWEN4_EXP_MODEL_MODULE
 PATCH_ID = "worker.core_fix.qwen4_exp.fused_ple_model"
 TARGETS = (f"{TARGET_MODULE}.Qwen4ExpDecoderLayer.forward",)
 _MARKER = "_vllm_hcu_qwen4_exp_fused_ple_applied"

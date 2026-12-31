@@ -11,6 +11,8 @@ from vllm_hcu.model_executor.layers import kimi_k3_kda as kda
 
 
 def test_boltops_requires_the_kda_patch_and_local_layers(monkeypatch):
+    from vllm_hcu.patch.worker.op_opt import patch_kimi_k3_kda_reference_paths as patch
+
     monkeypatch.setenv("VLLM_KIMI_KDA_PREFILL_BACKEND", "boltops")
     monkeypatch.setenv("VLLM_KIMI_KDA_CACHE_STRATEGY", "extra_buffer")
     monkeypatch.setenv("VLLM_KIMI_KDA_STATE_BACKEND", "aiter")
@@ -21,7 +23,7 @@ def test_boltops_requires_the_kda_patch_and_local_layers(monkeypatch):
 
     module = SimpleNamespace(KimiK3DeltaAttention=Layer,
                              _vllm_hcu_kimi_reference_conv_applied=True)
-    monkeypatch.setitem(sys.modules, "vllm.models.kimi_k3.amd.kda", module)
+    monkeypatch.setitem(sys.modules, patch.TARGET_MODULE, module)
     with pytest.raises(RuntimeError, match="model patch is not active"):
         kda.validate_loaded_kda_model(torch.nn.Sequential(Layer()))
     Layer.get_kv_cache_spec._hcu_kimi_kda_checkpoint_spec = True

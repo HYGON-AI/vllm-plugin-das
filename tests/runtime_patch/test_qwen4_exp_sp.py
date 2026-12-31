@@ -86,10 +86,13 @@ def test_gather_packed_splits_back(monkeypatch):
 
 
 def test_patches_apply_in_registered_order_and_are_idempotent():
+    from vllm_hcu.patch.worker.core_fix import patch_qwen4_exp_mtp_pp
+
     # Real model modules register custom ops; keep them out of this process.
     script = textwrap.dedent(
-        """
-        from vllm.models.qwen4_exp.amd import model, mtp
+        f"""
+        import {sp.TARGET_MODULE} as model
+        import {patch_qwen4_exp_mtp_pp.TARGET_MODULE} as mtp
         from vllm_hcu.patch.worker.core_fix import (
             patch_qwen4_exp_mtp_pp,
             patch_qwen4_exp_ple_prefetch,

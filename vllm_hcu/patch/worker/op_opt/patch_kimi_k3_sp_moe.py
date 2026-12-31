@@ -291,6 +291,7 @@ from types import ModuleType
 import torch
 
 from ._common import (
+    KIMI_K3_LINEAR_MODULE,
     PatchCompatibilityError,
     load_exact_module,
     require_callable,
@@ -298,7 +299,7 @@ from ._common import (
     require_exact_signature,
 )
 
-TARGET_MODULE = "vllm.models.kimi_k3.amd.linear"
+TARGET_MODULE = KIMI_K3_LINEAR_MODULE
 PATCH_ID = "worker.op_opt.kimi_k3.sp_moe"
 TARGETS = (
     f"{TARGET_MODULE}.KimiDecoderLayer.__init__",

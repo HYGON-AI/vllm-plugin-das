@@ -15,13 +15,14 @@ from vllm_hcu.v1.attention.ops.deepseek_v4_bf16_cache import (
 )
 
 from ._common import (
+    DEEPSEEK_V4_ROCM_MODULE,
     PatchCompatibilityError,
     load_exact_module,
     require_callable,
     require_exact_signature,
 )
 
-TARGET_MODULE = "vllm.models.deepseek_v4.amd.rocm"
+TARGET_MODULE = DEEPSEEK_V4_ROCM_MODULE
 PATCH_ID = "worker.core_fix.deepseek_v4_rocm.bf16_cache_gather"
 TARGET_SYMBOL = f"{TARGET_MODULE}.dequantize_and_gather_k_cache"
 _MARKER = "_vllm_hcu_bf16_cache_gather_applied"

@@ -524,7 +524,8 @@ def test_v0281_installed_source_api_contract(monkeypatch):
     from tests.fixtures.vllm_source import resolve_target_vllm_root
 
     root = resolve_target_vllm_root()
-    rocm_tree = ast.parse((root / "vllm/models/deepseek_v4/amd/rocm.py").read_text())
+    rocm_source = (root / patch.TARGET_MODULE.replace(".", "/")).with_suffix(".py")
+    rocm_tree = ast.parse(rocm_source.read_text())
     ops_tree = ast.parse((root / "vllm/v1/attention/ops/rocm_aiter_mla_sparse.py").read_text())
     calls = []
     module, Attention, Builder, MLABuilder = _build_module(1, 1, calls)
