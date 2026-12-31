@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from importlib import import_module
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -104,7 +105,7 @@ def _cpu_expert_model(ep_size, ep_rank, *, packed=False, redundant=2, static=Fal
         determine_expert_map,
     )
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
-    from vllm.models.kimi_k3.amd.linear import KimiLinearModel
+    KimiLinearModel = import_module(patch.TARGET_MODULE).KimiLinearModel
     from vllm_hcu.model_executor.layers.fused_moe import static_eplb
 
     logical = max(4, ep_size)
