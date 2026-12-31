@@ -137,6 +137,5 @@ class HcuDSV41CTW4A8Config(CompressedTensorsConfig):
                 raise ValueError("DSV4.1 MegaMoE requires plain channel INT4/token INT8")
             return self._make_megamoe_method(s, layer, prefix)
         cfg=get_current_vllm_config()
-        validate_topology(cfg,layer.moe_config)
         from .ct_w4a8_method import HcuCTW4A8MoEMethod
         return HcuCTW4A8MoEMethod(s['weights'],s['input_activations'],layer.moe_config,cfg)

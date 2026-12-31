@@ -22,7 +22,7 @@ from triton.language.extra import libdevice
 
 from ..dsv41 import humming_backend as humming
 from ..dsv41.profile_worker import local_token_bound
-from ..quantization.ct_w4a8_weights import PackedCTParameters, convert_ct_int4_to_hipc_bytes_
+from ..quantization.ct_w4a8_weights import PackedCTWeights, convert_ct_int4_to_hipc_bytes_
 from .dsv41_megamoe import (
     DSV41MegaMoEMethodMixin, MegaExperts, MegaKernel, MegaPrepare, _layer_buffer,
 )
@@ -244,12 +244,13 @@ class _HummingExperts(W4A8MegaExperts):
                             activation_limit=10.0, global_max_tokens=extent)
 
 
-def _humming_plan(ep, device, spec, pool_cls):
+def _humming_plan(ep, device, spec, pool_cls, *, decode=False):
+    key = "_hcu_humming_decode_plan" if decode else "_hcu_humming_plan"
     with torch.inference_mode(False), torch.cuda.device(device):
-        if not hasattr(ep, "_hcu_humming_plan"):
+        if not hasattr(ep, key):
             pool = pool_cls(ep.device_group, device, control_group=ep.cpu_group)
             try:
-                plan = pool.get_prefill_plan(spec)
+                plan = pool.get_decode_plan(spec) if decode else pool.get_prefill_plan(spec)
             except BaseException:
                 pool.close(collective=False)
                 raise
@@ -262,11 +263,14 @@ def _humming_plan(ep, device, spec, pool_cls):
                     old_destroy()
 
             ep.destroy = destroy
-            ep._hcu_humming_plan = plan
-        return ep._hcu_humming_plan
+            setattr(ep, key, plan)
+        plan = getattr(ep, key)
+        if decode and (plan.spec != spec or plan.device != device):
+            raise RuntimeError("Humming Decode EP group already owns an incompatible plan")
+        return plan
 
 
-def _prepare_humming(ep, provider, layer, selection):
+def _prepare_humming(ep, provider, layer, selection, *, decode=False):
     spec, pool_cls, pack, check = provider
 
     def packed(weight, scale, n, k):
@@ -301,17 +305,22 @@ def _prepare_humming(ep, provider, layer, selection):
             init_logger(f"vllm.{__name__}").warning("Humming MegaMoE pack fallback: %s", reason)
         return None
     # No rank-local fallback after the first IPC collective.
-    plan = _humming_plan(ep, layer.w13_weight_packed.device, spec, pool_cls)
+    args = ep, layer.w13_weight_packed.device, spec, pool_cls
+    plan = _humming_plan(*args, decode=decode)
     return plan, l1, l2
 
 
-class _MegaMoEPackedParameters(PackedCTParameters):
+class _MegaMoEPackedParameters(PackedCTWeights):
     """Track successful native loads into the local physical expert slots."""
 
     _projections = {"w1": "gate", "w3": "up", "w2": "down"}
 
-    def __init__(self, layer, num_experts, hidden_size, intermediate_size, weight_loader):
+    _shard_error = None
+
+    def __init__(self, layer, num_experts, hidden_size, intermediate_size, weight_loader,
+                 *, check_shard_shapes=False):
         super().__init__(layer, num_experts, hidden_size, intermediate_size, weight_loader)
+        self._check_shard_shapes = check_shard_shapes
         fields = ("weight_packed", "weight_scale")
         self._missing = {
             (slot, shard, field)
@@ -322,11 +331,36 @@ class _MegaMoEPackedParameters(PackedCTParameters):
                 param = getattr(layer, f"{stem}_{field}")
                 param.weight_loader = self._track_load(param.weight_loader, field)
 
+    def _valid_shard_shape(self, weight, shard, field, expert_id):
+        # TP1 Decode has no padding. Core can otherwise narrow the destination
+        # and report a successful load even when some rows were never written.
+        experts, hidden, intermediate = self.shape
+        n, k = (hidden, intermediate) if shard == "w2" else (intermediate, hidden)
+        expected = (n, k // 8 if field == "weight_packed" else 1)
+        if weight.ndim == 3:
+            expected = (experts, *expected)
+        if weight.shape == expected:
+            return True
+
+        # Defer the failure to require_complete so every peer reaches the
+        # load vote. A non-local shard is the owning rank's responsibility.
+        slot = self.layer.expert_map_manager.map_global_to_local(expert_id)
+        if slot >= 0 and self._shard_error is None:
+            target = "local expert batch" if weight.ndim == 3 else f"local expert {slot}"
+            self._shard_error = (
+                f"{target}, projection {self._projections[shard]}, {field}: "
+                f"expected {expected}, got {tuple(weight.shape)}"
+            )
+        return False
+
     def _track_load(self, loader, field):
         # Static EPLB unwraps the native owner for validation, then calls this
         # wrapper for each physical replica. Preserve the bound loader signature.
         @wraps(loader)
         def load(param, loaded_weight, weight_name, shard_id, expert_id, return_success=False):
+            if (self._check_shard_shapes and self.state == "loaded" and shard_id in self._projections
+                    and not self._valid_shard_shape(loaded_weight, shard_id, field, expert_id)):
+                return False if return_success else None
             success = loader(param, loaded_weight, weight_name, shard_id, expert_id,
                              return_success=True)
             if success:
@@ -344,6 +378,8 @@ class _MegaMoEPackedParameters(PackedCTParameters):
         return load
 
     def require_complete(self, prefix):
+        if self._shard_error is not None:
+            raise RuntimeError(f"Invalid W4A8 checkpoint for {prefix}: {self._shard_error}")
         if self._missing:
             slot, shard, field = min(self._missing)
             raise RuntimeError(
@@ -351,6 +387,14 @@ class _MegaMoEPackedParameters(PackedCTParameters):
                 f"projection {self._projections[shard]}, missing {field} "
                 f"({len(self._missing)} missing shards in this layer)"
             )
+
+
+def validate_weight_shapes(layer, hidden, intermediate, *, num_experts=None):
+    for stem, shape in (("w13", (intermediate, hidden)), ("w2", (hidden, intermediate))):
+        meta = getattr(layer, f"{stem}_weight_shape")
+        count = num_experts if num_experts is not None else meta.size(0)
+        if not torch.equal(meta, meta.new_tensor(shape).expand(count, 2)):
+            raise ValueError(f"Unexpected DSV4.1 checkpoint expert weight_shape for {stem}")
 
 
 class HcuDSV41W4A8MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW4A8Int8MoEMethod):
@@ -482,9 +526,7 @@ class HcuDSV41W4A8MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW4A8In
         if ep.world_size != self.moe.ep_size:
             raise ValueError("MegaMoE EP group differs from expert placement")
         h, i = self.moe.hidden_dim, self.moe.intermediate_size_per_partition
-        for meta, shape in ((layer.w13_weight_shape, (i, h)), (layer.w2_weight_shape, (h, i))):
-            if not torch.equal(meta, meta.new_tensor(shape).expand_as(meta)):
-                raise ValueError("Unexpected DSV4.1 checkpoint expert weight_shape")
+        validate_weight_shapes(layer, h, i)
 
     @torch.inference_mode()
     def _process_weights(self, layer):
