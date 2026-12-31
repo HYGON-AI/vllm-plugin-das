@@ -96,23 +96,21 @@ class SlimQuantInt8Linear(CompressedTensorsLinearMethod):
         from vllm.model_executor.kernels.linear.int8.triton import TritonInt8LinearKernel
 
         super().create_weights(layer, *args, **kwargs)
-        # Some model loaders publish their shard map only inside load_weights.
-        # Do not let a floating-point branch be cast into a packed INT8 matrix
-        # by copy_ before Core can diagnose a missing per-channel scale.
-        if len(layer.logical_widths) > 1:
-            loader = layer.weight.weight_loader
-            prefix = layer.prefix
+        # Both renames and shard maps can be private to load_weights. Check
+        # the matrix before copy_ can truncate it, leaving scale loaders alone.
+        loader = layer.weight.weight_loader
+        prefix = layer.prefix
 
-            @wraps(loader)
-            def load(param, loaded_weight, *args, **kwargs):
-                if loaded_weight.is_floating_point():
-                    raise ValueError(
-                        f"Floating-point weight for fused SlimQuant INT8 layer {prefix!r} "
-                        "requires a mixed-precision projection loader"
-                    )
-                return loader(param, loaded_weight, *args, **kwargs)
+        @wraps(loader)
+        def load(param, loaded_weight, *args, **kwargs):
+            if loaded_weight.is_floating_point():
+                raise ValueError(
+                    f"Floating-point weight for SlimQuant INT8 layer {prefix!r}: "
+                    "check checkpoint exclusions or use a mixed-precision projection loader"
+                )
+            return loader(param, loaded_weight, *args, **kwargs)
 
-            layer.weight.weight_loader = load
+        layer.weight.weight_loader = load
         self._raw_weight_shape = tuple(layer.weight.shape)
         self.supports_pre_processed_weights = type(layer.scheme.kernel) in (
             AiterInt8LinearKernel,

@@ -130,7 +130,8 @@ def test_module_scopes_exclude_complete_segments_and_descendants(legacy):
         assert isinstance(cfg.get_quant_method(layer, base + name), SlimQuantInt8Linear)
 
 
-def test_undeclared_merged_projection_rejects_bf16_before_copy(monkeypatch):
+@pytest.mark.parametrize("merged", [False, True])
+def test_projection_rejects_bf16_before_copy(monkeypatch, merged):
     from types import SimpleNamespace as NS
 
     import torch
@@ -140,9 +141,10 @@ def test_undeclared_merged_projection_rejects_bf16_before_copy(monkeypatch):
 
     seen = []
 
-    def loader(param, loaded_weight, loaded_shard_id):
+    def loader(param, loaded_weight, loaded_shard_id=None):
         seen.append(loaded_shard_id)
-        param.data[loaded_shard_id].copy_(loaded_weight)
+        target = param.data if loaded_shard_id is None else param.data[loaded_shard_id]
+        target.copy_(loaded_weight)
         return True
 
     def create(self, layer, **kwargs):
@@ -153,16 +155,18 @@ def test_undeclared_merged_projection_rejects_bf16_before_copy(monkeypatch):
 
     monkeypatch.setattr(CompressedTensorsLinearMethod, "create_weights", create)
     config = SlimQuantConfig(checkpoint_config(legacy=True))
-    layer = NS(prefix="projection", logical_widths=[1, 1], scheme=NS(kernel=None))
+    layer = NS(prefix="projection", logical_widths=[1, 1] if merged else [2], scheme=NS(kernel=None))
     SlimQuantInt8Linear(config).create_weights(layer)
     weight = layer.weight
+    shape = (4,) if merged else (2, 4)
     with pytest.raises(ValueError, match="mixed-precision projection"):
-        weight.weight_loader(weight, torch.ones(4, dtype=torch.bfloat16), 0)
+        weight.weight_loader(weight, torch.ones(shape, dtype=torch.bfloat16), *([0] if merged else []))
     assert not seen and not weight.count_nonzero()
-    source = torch.full((4,), -2, dtype=torch.int8)
-    assert weight.weight_loader(weight, source, loaded_shard_id=1)
-    assert seen == [1]
-    torch.testing.assert_close(weight[1], source)
+    source = torch.full(shape, -2, dtype=torch.int8)
+    kwargs = {"loaded_shard_id": 1} if merged else {}
+    assert weight.weight_loader(weight, source, **kwargs)
+    assert seen == [1 if merged else None]
+    torch.testing.assert_close(weight[1] if merged else weight, source)
 
 
 def test_module_scopes_remap_without_rooting_relative_paths():
