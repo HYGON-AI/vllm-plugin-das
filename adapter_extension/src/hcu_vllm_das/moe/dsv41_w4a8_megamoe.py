@@ -244,12 +244,13 @@ class _HummingExperts(W4A8MegaExperts):
                             activation_limit=10.0, global_max_tokens=extent)
 
 
-def _humming_plan(ep, device, spec, pool_cls):
+def _humming_plan(ep, device, spec, pool_cls, *, decode=False):
+    key = "_hcu_humming_decode_plan" if decode else "_hcu_humming_plan"
     with torch.inference_mode(False), torch.cuda.device(device):
-        if not hasattr(ep, "_hcu_humming_plan"):
+        if not hasattr(ep, key):
             pool = pool_cls(ep.device_group, device, control_group=ep.cpu_group)
             try:
-                plan = pool.get_prefill_plan(spec)
+                plan = pool.get_decode_plan(spec) if decode else pool.get_prefill_plan(spec)
             except BaseException:
                 pool.close(collective=False)
                 raise
@@ -262,11 +263,14 @@ def _humming_plan(ep, device, spec, pool_cls):
                     old_destroy()
 
             ep.destroy = destroy
-            ep._hcu_humming_plan = plan
-        return ep._hcu_humming_plan
+            setattr(ep, key, plan)
+        plan = getattr(ep, key)
+        if decode and (plan.spec != spec or plan.device != device):
+            raise RuntimeError("Humming Decode EP group already owns an incompatible plan")
+        return plan
 
 
-def _prepare_humming(ep, provider, layer, selection):
+def _prepare_humming(ep, provider, layer, selection, *, decode=False):
     spec, pool_cls, pack, check = provider
 
     def packed(weight, scale, n, k):
@@ -301,7 +305,8 @@ def _prepare_humming(ep, provider, layer, selection):
             init_logger(f"vllm.{__name__}").warning("Humming MegaMoE pack fallback: %s", reason)
         return None
     # No rank-local fallback after the first IPC collective.
-    plan = _humming_plan(ep, layer.w13_weight_packed.device, spec, pool_cls)
+    args = ep, layer.w13_weight_packed.device, spec, pool_cls
+    plan = _humming_plan(*args, decode=decode)
     return plan, l1, l2
 
 

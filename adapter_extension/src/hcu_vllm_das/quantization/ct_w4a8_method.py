@@ -8,6 +8,27 @@ from vllm.model_executor.utils import set_weight_attrs
 from .ct_w4a8_weights import PackedCTWeights
 
 
+def _use_humming_decode(config, moe):
+    enabled = (getattr(config, "additional_config", None) or {}).get(
+        "hcu_dsv41_humming_decode", False)
+    if type(enabled) is not bool:
+        raise ValueError("hcu_dsv41_humming_decode must be a boolean")
+    if not enabled or moe.num_experts == 128:
+        return False
+    from ..environment import optional_custom_ops_allowed
+    if not optional_custom_ops_allowed():
+        return False
+    p = config.parallel_config
+    if p.expert_placement_strategy != "linear" or p.enable_dbo:
+        raise ValueError("Humming Decode requires linear expert placement and DBO disabled")
+    parallel = moe.moe_parallel_config
+    if (parallel.all2all_backend != "deepep_low_latency"
+            or (parallel.tp_size, parallel.pcp_size, parallel.dp_size, parallel.ep_size,
+                moe.num_experts) != (1, 1, 8, 8, 384)):
+        raise ValueError("Humming Decode requires TP1 PCP1 DP8 EP8 and 384 experts")
+    return True
+
+
 class HcuCTW4A8MoEMethod(FusedMoEMethodBase):
     def __init__(self, weight, activation, moe, config):
         super().__init__(moe)
@@ -23,6 +44,9 @@ class HcuCTW4A8MoEMethod(FusedMoEMethodBase):
         self._capacity=moe.max_num_tokens
         self._packed=None
         self._failed=False
+        self._humming_decode = _use_humming_decode(config, moe)
+        if self._humming_decode:
+            return
         from hcu_vllm_das.moe.ct_w4a8_runtime import get_ops, validate_ops
         self._ops=get_ops()
         validate_ops(self._ops,self._backend,moe.swiglu_limit)
@@ -65,6 +89,18 @@ class HcuCTW4A8MoEMethod(FusedMoEMethodBase):
         validate_topology(self._config,self.moe)
         if self._backend!=self.moe.moe_parallel_config.all2all_backend or self._capacity!=self.moe.max_num_tokens:
             raise RuntimeError('CT W4A8 backend/capacity changed after construction')
+        if self._humming_decode:
+            if self._packed.state == "ready":
+                if self.moe_kernel is None or self._packed.signature() != self._packed._signature_ready:
+                    raise RuntimeError("Humming Decode weights changed after packing")
+                return
+            from ..moe.dsv41_humming_decode import install
+            try:
+                install(self, layer)
+            except BaseException:
+                self._failed = True
+                raise
+            return
         if self._packed.state=='ready':
             self._packed.pack(self._ops.pack,self._ops.view_n32 if self._backend=='deepep_low_latency' else None)
             if self.moe_kernel is None: raise RuntimeError('CT W4A8 has packed weights but no ready kernel')

@@ -230,3 +230,111 @@ def test_native_loader_after_failed_admission(worker, monkeypatch):
     method._process_weights(layer)
     assert method._processed and method._packed.state == "ready"
     method.experts_cls.assert_called_once()
+
+
+def test_decode_target_opt_in_and_draft_isolation(monkeypatch):
+    from hcu_vllm_das.quantization.ct_w4a8_method import _use_humming_decode
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    cfg = NS(additional_config={}, parallel_config=NS(
+        expert_placement_strategy="linear", enable_dbo=False))
+    parallel = NS(tp_size=1, pcp_size=1, dp_size=8, ep_size=8,
+                  all2all_backend="deepep_low_latency")
+    moe = NS(num_experts=384, moe_parallel_config=parallel)
+    assert not _use_humming_decode(cfg, moe)
+    cfg.additional_config["hcu_dsv41_humming_decode"] = "false"
+    with pytest.raises(ValueError, match="boolean"):
+        _use_humming_decode(cfg, moe)
+    cfg.additional_config["hcu_dsv41_humming_decode"] = True
+    assert _use_humming_decode(cfg, moe)
+    assert not _use_humming_decode(cfg, NS(num_experts=128))
+    cfg.parallel_config.expert_placement_strategy = "round_robin"
+    with pytest.raises(ValueError, match="linear"):
+        _use_humming_decode(cfg, moe)
+    cfg.parallel_config.expert_placement_strategy = "linear"
+    parallel.dp_size = 1
+    with pytest.raises(ValueError, match="DP8"):
+        _use_humming_decode(cfg, moe)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert not _use_humming_decode(cfg, moe)
+
+
+@pytest.mark.parametrize("rows", [0, 1, 6, 12, 18, 120, 144, 252, 256])
+def test_decode_graph_keeps_physical_ids_and_enters_empty_rank(monkeypatch, rows):
+    from hcu_vllm_das.moe.dsv41_humming_decode import DecodeExperts
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    ex = object.__new__(DecodeExperts)
+    ex.buffer, ex.l1, ex.l2 = Mock(), object(), object()
+    ex.quant_config = NS(gemm1_clamp_limit=10.)
+    ex._tuned = True
+    ex.short_plan = None
+    x = torch.zeros((rows, 5120), dtype=torch.bfloat16)
+    out = torch.empty_like(x)
+    ids = torch.arange(rows * 6).reshape(rows, 6)
+    weights = torch.ones(rows, 6)
+    ex.run(out, x, ids, weights)
+    from hcu_vllm_das.moe.dsv41_humming_decode import _launch_policy
+    ex.buffer.forward.assert_called_once_with(
+        x, ids, weights, ex.l1, ex.l2, out=out, activation_limit=10.,
+        **_launch_policy(rows))
+
+
+def test_decode_policy_covers_only_measured_buckets():
+    from hcu_vllm_das.moe.dsv41_humming_decode import _launch_policy
+    buckets = {6, 12, 18, 24, 30, 36, 42, 48, 60, 72, 84, 96, 108, 120,
+               144, 168, 192, 216, 240, 252}
+    assert {i for i in range(257) if _launch_policy(i)} == buckets
+    assert _launch_policy(6) == _launch_policy(12) == dict(
+        tile_bm=16, w13_ctas=512, w2_ctas=512, gather_ctas=256, quant_ctas=192)
+    assert _launch_policy(252) == dict(
+        tile_bm=64, w13_ctas=1024, w2_ctas=1024, gather_ctas=64, quant_ctas=192)
+
+
+@pytest.mark.parametrize("rows,capturing,uniform,tuned,short", [
+    (6, True, True, True, True),
+    (72, True, True, True, False),
+    (84, True, True, True, False),
+    (96, True, True, True, True),
+    (120, True, True, True, True),
+    (144, True, True, True, False),
+    (0, True, True, True, False),
+    (6, False, True, True, False),
+    (6, True, False, True, False),
+    (6, True, True, False, False),
+])
+def test_short_plan_only_for_uniform_graphs(monkeypatch, rows, capturing, uniform, tuned, short):
+    from hcu_vllm_das.moe import dsv41_humming_decode as decode
+    ex = object.__new__(decode.DecodeExperts)
+    ex.buffer, ex.short_plan, ex.l1, ex.l2 = Mock(), Mock(), object(), object()
+    ex._tuned = tuned
+    ex.quant_config = NS(gemm1_clamp_limit=10.)
+    sizes = torch.tensor([rows] * 7 + [rows if uniform else 0])
+    ctx = NS(dp_metadata=NS(num_tokens_across_dp_cpu=sizes))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(decode, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(decode, "get_forward_context", lambda: ctx)
+    ex.run(Mock(), NS(shape=(rows, 5120)), Mock(), Mock())
+    assert ex.short_plan.forward.call_count == int(short)
+    assert ex.buffer.forward.call_count == int(not short)
+    if not tuned:
+        assert "tile_bm" not in ex.buffer.forward.call_args.kwargs
+
+
+def test_decode_plan_shared_and_closed_once(worker, monkeypatch):
+    _, _, ep = worker
+    ep.device_group, ep.destroy = object(), Mock()
+    original = ep.destroy
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    factory, spec = Mock(), object()
+    pool = factory.return_value
+    pool.get_decode_plan.return_value = NS(device="cuda:0", spec=spec)
+    for _ in range(2):
+        assert w4._humming_plan(ep, "cuda:0", spec, factory, decode=True) is pool.get_decode_plan.return_value
+    with pytest.raises(RuntimeError, match="incompatible"):
+        w4._humming_plan(ep, "cuda:0", object(), factory, decode=True)
+    pool.get_decode_plan.assert_called_once_with(spec)
+    pool.get_prefill_plan.assert_not_called()
+    ep.destroy()
+    pool.close.assert_called_once_with()
+    original.assert_called_once_with()
