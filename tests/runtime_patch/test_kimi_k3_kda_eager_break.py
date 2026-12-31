@@ -50,7 +50,7 @@ def test_eager_break_replay_binds_layer_and_finalizes(monkeypatch):
         def _forward(self, value):
             events.append((value, kda.ACTIVE_LAYER.get()))
 
-    module = ModuleType(patch.TARGET_MODULE)
+    module = ModuleType("vllm.models.kimi_k3.amd.kda")
     module.causal_conv1d_fn = lambda *args, **kwargs: None
     module.causal_conv1d_update = lambda *args, **kwargs: None
     module.chunk_kda_with_fused_gate = lambda **kwargs: None
