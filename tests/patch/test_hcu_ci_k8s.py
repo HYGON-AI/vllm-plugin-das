@@ -310,6 +310,46 @@ def test_arc_gate_requires_both_backends_and_trusted_authorization(updates, stat
     assert result.returncode == status, result.stdout + result.stderr
 
 
+def test_arc_fork_image_is_immutable_and_preserves_repository_override():
+    jobs = workflow("_hcu-pr-ci-k8s.yml")["jobs"]
+    steps = jobs["resolve-image"]["steps"]
+    resolver = next(step for step in steps if step.get("id") == "image")
+    source = resolver["env"]["SOURCE_IMAGE"]
+    prefix, fallback, suffix = source.split("'")
+    assert prefix == "${{ vars.HCU_CI_IMAGE_V0281 || "
+    assert suffix == " }}"
+    assert "@sha256:" in fallback
+    assert arc.resolve_image(fallback) == fallback
+    qualified = next(step for step in steps if step.get("id") == "qualified")
+    assert qualified["if"] == "vars.HCU_CI_IMAGE_V0281 == ''"
+    image = qualified["env"]["SOURCE_IMAGE"]
+    assert "@sha256:" in image and arc.resolve_image(image) == image
+    outputs = jobs["resolve-image"]["outputs"]
+    assert outputs["image"] == "${{ steps.image.outputs.image }}"
+    assert outputs["qualified"] == (
+        "${{ steps.qualified.outputs.image || steps.image.outputs.image }}"
+    )
+    hardware = jobs["hardware"]
+    assert hardware["container"]["image"] == hardware["env"]["HCU_CI_IMAGE"]
+    assert hardware["container"]["image"] == (
+        "${{ (matrix.arch == 'gfx938' || matrix.registry_job == 'accuracy-gfx936') "
+        "&& needs.resolve-image.outputs.qualified || needs.resolve-image.outputs.image }}"
+    )
+
+
+def test_gfx936_accuracy_builds_vision_library_before_install():
+    hardware = workflow("_hcu-pr-ci-k8s.yml")["jobs"]["hardware"]
+    assert hardware["env"]["HCU_CI_REGISTRY_JOB"] == "${{ matrix.registry_job }}"
+    script = next(
+        step["run"] for step in hardware["steps"]
+        if "python3 -m pip install" in step.get("run", "")
+    )
+    guard = 'if [[ "$HCU_CI_REGISTRY_JOB" == "accuracy-gfx936" ]]; then'
+    build = "python3 tools/build_vision_norm_quant.py"
+    assert guard in script and build in script.split(guard)[1].split("fi")[0]
+    assert script.index(build) < script.index("python3 -m pip install")
+
+
 def test_workflow_keeps_pr_event_trusted_base_auth_and_head_only_execution():
     outer = workflow("hcu-pr-ci.yml")
     assert outer["on"]["pull_request"]["branches"] == ["v0.28.1-dev"]

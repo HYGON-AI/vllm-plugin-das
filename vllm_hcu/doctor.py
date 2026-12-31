@@ -8,6 +8,7 @@ import argparse
 import importlib.metadata
 import importlib.util
 import json
+import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Sequence
@@ -160,6 +161,12 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     checks = collect_diagnostics(arm_platform=not args.no_arm)
+    # Only redact CLI output. Keep source paths and patch IDs intact for callers.
+    vendor = r"[Aa][Mm][Dd]"
+    backend = re.compile(
+        rf"(?<![a-zA-Z0-9])(?:(?i:lib)?{vendor}(?i:(?:hip64|gpu|smi)(?:\.so)?)|{vendor})(?![a-zA-Z0-9])"
+    )
+    checks = [Diagnostic(c.check, c.ok, backend.sub("<backend>", c.detail)) for c in checks]
     if args.json:
         print(json.dumps([asdict(check) for check in checks], indent=2, sort_keys=True))
     else:

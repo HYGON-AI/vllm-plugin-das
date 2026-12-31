@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Backport upstream vLLM's AMD fused Qwen4Exp PLE path into the HCU plugin and retain it only if unit and gfx938 validation demonstrate correctness and useful improvement.
+**Goal:** Backport upstream vLLM's fused Qwen4Exp PLE path into the HCU plugin and retain it only if unit and gfx938 validation demonstrate correctness and useful improvement.
 
-**Architecture:** Ship the upstream plain-Triton PLE kernels in a plugin-owned common module, integrate them through the existing cold Qwen4Exp PLE module exchange, and preserve the plugin-owned INT8/SlimQuant ETP/UVA storage layer. Use a narrow signature-checked AMD model patch for packed `kv_proj` loading and residual ownership, while `VLLM_HCU_USE_CUSTOM_OPS=0` retains the installed vLLM fallback.
+**Architecture:** Ship the upstream plain-Triton PLE kernels in a plugin-owned common module, integrate them through the existing cold Qwen4Exp PLE module exchange, and preserve the plugin-owned INT8/SlimQuant ETP/UVA storage layer. Use a narrow signature-checked upstream model patch for packed `kv_proj` loading and residual ownership, while `VLLM_HCU_USE_CUSTOM_OPS=0` retains the installed vLLM fallback.
 
 **Tech Stack:** Python 3.10, PyTorch 2.11, Triton/DTK 26.04, vLLM 0.28.1, pytest, gfx938 HCU runtime, EvalScope HumanEval.
 
@@ -79,7 +79,7 @@
 
 **Files:**
 
-- Modify: `vllm_hcu/models/qwen4_exp/amd/ple_layer.py`
+- Modify: `vllm_hcu/models/qwen4_exp/ple_layer.py`
 - Modify: `vllm_hcu/patch/worker/core_fix/patch_qwen4_exp_ple_conv.py`
 - Modify: `tests/runtime_patch/test_qwen4_exp_ple_conv.py`
 - Modify: `tests/runtime_patch/test_qwen4_exp_ple_prefetch.py`
@@ -116,7 +116,7 @@
 - [ ] **Step 6: Commit Task 2**
 
   ```bash
-  git add vllm_hcu/models/qwen4_exp/amd/ple_layer.py vllm_hcu/patch/worker/core_fix/patch_qwen4_exp_ple_conv.py tests/runtime_patch/test_qwen4_exp_ple_conv.py tests/runtime_patch/test_qwen4_exp_ple_prefetch.py
+  git add vllm_hcu/models/qwen4_exp/ple_layer.py vllm_hcu/patch/worker/core_fix/patch_qwen4_exp_ple_conv.py tests/runtime_patch/test_qwen4_exp_ple_conv.py tests/runtime_patch/test_qwen4_exp_ple_prefetch.py
   git commit -m "feat(qwen4-exp): fuse PLE ngram id generation"
   ```
 
@@ -124,7 +124,7 @@
 
 **Files:**
 
-- Modify: `vllm_hcu/models/qwen4_exp/amd/ple_layer.py`
+- Modify: `vllm_hcu/models/qwen4_exp/ple_layer.py`
 - Create: `vllm_hcu/patch/worker/core_fix/patch_qwen4_exp_fused_ple.py`
 - Modify: `vllm_hcu/patch/worker/core_fix/__init__.py`
 - Modify: `vllm_hcu/patch/worker/__init__.py`
@@ -133,7 +133,7 @@
 
 **Interfaces:**
 
-- Consumes: Task 1 `ple_gate`/`ple_conv`, vLLM `MergedColumnParallelLinear`, `WeightsMapper`, AMD `Qwen4ExpDecoderLayer`, `Qwen4ExpModel`, `Qwen4ExpForCausalLM`, and `Qwen4ExpForConditionalGeneration`.
+- Consumes: Task 1 `ple_gate`/`ple_conv`, vLLM `MergedColumnParallelLinear`, `WeightsMapper`, upstream `Qwen4ExpDecoderLayer`, `Qwen4ExpModel`, `Qwen4ExpForCausalLM`, and `Qwen4ExpForConditionalGeneration`.
 - Produces: `Qwen4ExpPLELayer.kv_proj`; patch adapter `apply_to_module(module: ModuleType) -> bool` that installs exact packed-weight metadata and fused residual ownership only when the audited vLLM 0.28.1 targets match. The adapter leaves the MTP draft forward path unchanged.
 
 - [ ] **Step 1: Write failing model-integration tests**
@@ -167,7 +167,7 @@
 - [ ] **Step 7: Commit Task 3**
 
   ```bash
-  git add vllm_hcu/models/qwen4_exp/amd/ple_layer.py vllm_hcu/patch/worker/core_fix vllm_hcu/patch/worker/__init__.py tests/runtime_patch/test_qwen4_exp_fused_ple_ops.py tests/runtime_patch/test_qwen4_exp_fused_ple_model.py
+  git add vllm_hcu/models/qwen4_exp/ple_layer.py vllm_hcu/patch/worker/core_fix vllm_hcu/patch/worker/__init__.py tests/runtime_patch/test_qwen4_exp_fused_ple_ops.py tests/runtime_patch/test_qwen4_exp_fused_ple_model.py
   git commit -m "feat(qwen4-exp): enable fused PLE execution"
   ```
 

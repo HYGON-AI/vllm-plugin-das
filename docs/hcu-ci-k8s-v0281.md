@@ -36,9 +36,14 @@ trigger to `pull_request_target`, expose secrets or alter repository settings.
   dropped capabilities, no-new-privileges and PID limits. The final gate requires
   these jobs too; this is an explicit security exception, not a skipped test.
 
-`HCU_CI_IMAGE_V0281` retains the existing release-specific fallback
-`10.16.1.152:5000/jenkins/model_test_env/vllm:0.28.1rc1-latest`. Before scheduling
-any job containers, a CPU job resolves the tag via the internal registry's
+ARC uses `HCU_CI_IMAGE_V0281` for all jobs when set. Otherwise the workflow
+pins the existing v0.28.1rc1 image for static, gfx936 contract and isolated jobs.
+The gfx938 ARC jobs and `accuracy-gfx936` use the 20261215 v0.28.1 image.
+It provides DeepGEMM g793351 for masked FP8 and Triton g5b2482 for the
+packaged gfx936 launchers. The gfx936 accuracy job also builds the vision
+LayerNorm library before installing the plugin. The exact digests
+are maintained in `.github/workflows/_hcu-pr-ci-k8s.yml`.
+If the override specifies a tag, a CPU job resolves it via the internal registry's
 manifest API and verifies its SHA256 against `Docker-Content-Digest`. Only the
 existing internal registry's `jenkins/model_test_env/vllm` and
 `hcu/base_env/vllm` repositories are accepted. Explicit SHA256 references are
