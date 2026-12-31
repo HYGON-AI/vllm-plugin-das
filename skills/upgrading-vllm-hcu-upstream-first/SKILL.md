@@ -36,8 +36,8 @@ an upgrade exposes another shared contract.
 
 Before reserving cards, check the run history for the same checkpoint,
 architecture, parallel layout and feature path. Prioritize untested weights
-and unresolved failures. A new host or a newer main commit alone does not
-justify repeating a passing full-model run. For a regression, identify the
+and unresolved failures. Do not repeat a passing group just because the host
+changed or `main` advanced. For a regression, identify the
 changed code path or missing evidence first and run the smallest test that
 answers it. Keep historical results tied to the revisions that produced them.
 
@@ -50,7 +50,9 @@ Keep full revisions, wheel SHA256 values, Core and test revisions with each run.
 If any check fails or evidence is missing, stop that launch, correct the
 environment and repeat the checks. Apply the same rule to Rust, master-off,
 shutdown and distributed tests. Recheck remote heads before publishing.
-Keep pinned controls, uncommitted experiments and current MR evidence separate.
+Label pinned controls, temporary candidates and final wheels separately. Attribute
+each result to the artifact tested. Report single-layer numerics, full-model
+generation and EvalScope HumanEval accuracy separately.
 Use Adapter's `tools/vllm_runtime_versions.py` in the actual serving environment
 when available. An isolated Python invocation can hide a stale import path.
 Record the original error and repeat after reinstalling the intended pair.
@@ -279,8 +281,10 @@ Distinguish Triton selected and executed by AITER from a Core Triton fallback.
 #### Compressed-tensors experts
 
 Treat `--moe-backend aiter` as a public backend choice for channel W4A8,
-INT8 W8A8 and channel FP8. Use the Core request, weight/activation schema,
-parallel topology and installed provider plans, never a model-name list.
+INT8 W8A8 and channel FP8. Apply the same checks whenever a layer delegates
+to the CT base method, including through a subclass. Preserve custom methods.
+Select by the Core request, effective projection schemes, stage-local topology
+and installed provider plans. Never filter by model name or config class.
 Keep a single prepared layout per layer. Check each precision separately.
 Do not count an ASM miss, a Triton fallback, a plan query, or a graph
 capture without successful execution as a local AITER kernel result.
@@ -367,6 +371,27 @@ EP ownership. Do not force a solution for ordinary CT TP.
 
 For INT8, exercise public CT generation and reload with
 `HCU_VLLM036_AITER_INT8_LIVE=1 python -m pytest -q tests/vllm036/test_aiter_int8_ct_graph_hcu.py`.
+#### Channel FP8
+
+Within each PP stage, check only the weights owned by that stage. Derive
+local expert counts and widths from Core. For TP plus EP, routed TP is one
+and each rank owns whole experts. Check equal linear partitions and enough
+local experts for top-k. Respect the master switch and Core fallback.
+Check every numbered projection, including later and remote experts in the
+layer. A stacked alias must never override an explicit ignore or hide a
+conflicting rule. Reject inconsistent projections before packing.
+
+For gated SiLU, accept an absent limit on both the layer and MoE config or
+the same finite positive limit on both. Carry it through plan lookup, packing
+and execution. Test positive and negative saturation against independent
+FP32 QDQ with the kernel's BF16 rounding order. Cap the gate only above
+the limit and clamp the up projection on both sides before multiplication.
+Compare eager and graph replay with changed inputs and mixed, local-only,
+remote-only and padded INT64 routes.
+Verify target and MTP selection, FULL and PIECEWISE dispatch counts and
+draft acceptance on the same requests. Keep simulated ranks and cross-host
+PP results separate.
+
 For channel FP8 on gfx938, use
 `python -m pytest -q tests/vllm036/gfx938/test_deepseek_v3_channel_fp8_hcu.py`.
 Record the returned solution and the actual graph result separately.
@@ -403,6 +428,11 @@ the master switch, default graph and long prompts on the installed packages.
   Identify the draft from its own architecture. Follow the Core mapper
   for layer numbering, including when the constructor receives the target
   configuration. Preserve all files if an explicit draft is unrecognized.
+- Read each draft projection's dtype from the safetensors header and resolve
+  its quantization group and `ignore` against Core's mapped name. An FP8
+  target can have BF16 draft weights. Keep ignored BF16 projections unquantized.
+  Test a real FP8 projection with its required scale removed and require
+  loading to fail. Update the mapping and its tests together when Core changes.
 - Compare retained names with the unfiltered draft loader on mixed shards,
   aliases, scale-only files, and shared heads and embeddings. Disable the
   optimization with the master switch and preserve Core's fallback when
@@ -2781,9 +2811,6 @@ Read the two Git commits and group findings by module and symbol. Conditional im
 
 ### HCU validation placement and native preload
 
-- For ordinary compressed-tensors channel FP8 MoE, use the common selector with the master switch and explicit AITER. Derive the local expert count from Core. With TP plus EP, Core gives each routed rank whole experts and sets the routed TP size to one. Do not match a model name, launcher TP size or EP size. Require a verified linear, equal partition, enough local experts for top-k, and compatible local AITER plans at actual token counts. Preserve Core selection outside this contract.
-- Evaluate expert ownership within each pipeline stage. Apply the same capability checks to every expert delegated to the CT base method, including subclasses. Preserve custom methods and resolve effective rules and ignored projections through the active config. Carry the model's SwiGLU limit through planning and execution. Verify gate and up-projection bounds with saturated inputs and graph replay. A single-layer test does not establish cross-host PP or end-to-end accuracy.
-- Test mixed, local-only, remote-only and padded routing, including INT64 IDs. Check changed-input graph replay against eager and independent FP32 QDQ with the selected kernel’s BF16 rounding order. Report simulated ranks separately from live multi-rank generation. Verify both main and MTP layer selection, FULL and PIECEWISE dispatch counts, and all draft positions on the same evaluation window.
 - Run FP8 **weight** checkpoints only on gfx938. Never start one on gfx936. Inspect quantization_config (including text_config) and safetensors weight dtypes before allocating devices. A BF16 compute dtype or model name alone does not imply BF16 weights. Run BF16, W4A8 (integer weights) and INT8 checkpoints on both gfx936 and gfx938. Do not confuse 8-bit activations or KV with FP8 weights.
 - KV cache precision is independent. Test BF16 weights with fp8_e5m2 KV on gfx928/gfx936 and fp8_e4m3 KV on gfx92a/gfx938/gfx946 when available. Use fp8_ds_mla only with a compatible backend and checkpoint. Keep gfx946 pending until toolchain and hardware validation.
 - Prefer upstream vllm preload and --load-format ipc_cache. Verify both metadata and shared backing storage, daemon lifetime, and worker cleanup. Keep host-only test isolation out of serve commands. Record device, weight type, KV type, graph mode, CLI and measured results in the existing PR.

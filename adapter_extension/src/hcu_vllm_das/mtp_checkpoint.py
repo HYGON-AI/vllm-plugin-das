@@ -28,11 +28,29 @@ def _hy_candidate(self, name):
             and count == getattr(model, "num_mtp_layers", None))
 
 
-def _can_bind(draft):
+def _enabled():
     from vllm.platforms import current_platform
 
-    return (isinstance(draft, type) and hcu_env.vllm_custom_ops_allowed()
-            and current_platform.is_rocm() and current_platform.device_name == "hcu")
+    return (hcu_env.vllm_custom_ops_allowed() and current_platform.is_rocm()
+            and current_platform.device_name == "hcu")
+
+
+def _can_bind(draft):
+    return isinstance(draft, type) and _enabled()
+
+
+def _bind_ct_exclusions(module):
+    """Let Core translate CT exclusions using the same offsets as the loader."""
+    attrs = getattr(module, "_MTP_QUANT_EXCLUSION_ATTRS", None)
+    if (not isinstance(attrs, tuple) or "ignore" in attrs or not _enabled()
+            or not callable(getattr(module, "_remap_mtp_quant_exclusions", None))):
+        return
+    from hcu_adapter.infra import registry
+
+    # Append last to preserve Core's precedence. Its mapper copies the draft
+    # config before adding aliases, leaving the backbone and scale checks intact.
+    registry.replace(module, "_MTP_QUANT_EXCLUSION_ATTRS", (*attrs, "ignore"),
+                     namespace="hcu_mtp_ct_exclusions", expected=attrs)
 
 
 def _install_filter(module, draft, candidate):
@@ -97,4 +115,5 @@ def install():
     if hcu_env.vllm_custom_ops_allowed():
         post_import.on_module_loaded("vllm.model_executor.models.deepseek_mtp", _bind)
         post_import.on_module_loaded("vllm.model_executor.models.hy_v3_mtp", _bind_hy)
+        post_import.on_module_loaded("vllm.models.hy_v4.nvidia.mtp", _bind_ct_exclusions)
         post_import.on_module_loaded("vllm.models.minimax_m3.amd.mtp", _bind_minimax)

@@ -73,6 +73,71 @@ def test_lazy_activation_preserves_core_ownership_and_master_switch(monkeypatch,
     assert not Draft().is_unused_checkpoint_weight(target)
 
 
+def test_ct_exclusions_use_core_draft_mapping_only(monkeypatch):
+    from hcu_adapter.infra import registry
+    from vllm.models.hy_v4.nvidia import mtp
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(current_platform, "device_name", "hcu")
+    watched = {}
+    monkeypatch.setattr(checkpoint.post_import, "on_module_loaded", watched.__setitem__)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    checkpoint.install()
+    bind = watched[mtp.__name__]
+    attrs = ("ignored_layers", "exclude_modules")
+    monkeypatch.setattr(mtp, "_MTP_QUANT_EXCLUSION_ATTRS", attrs)
+
+    def replace(owner, name, value, *, namespace, expected):
+        assert getattr(owner, name) is expected is attrs
+        monkeypatch.setattr(owner, name, value)
+
+    monkeypatch.setattr(registry, "replace", replace)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    bind(mtp)
+    assert mtp._MTP_QUANT_EXCLUSION_ATTRS is attrs
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    bind(mtp)
+    bind(mtp)
+    assert mtp._MTP_QUANT_EXCLUSION_ATTRS == (*attrs, "ignore")
+    original = ["model.mtp_layers.0.self_attn.linear_gate",
+                "model.mtp_layers.1.mlp.gate", "model.layers.0.mlp.gate"]
+    target = SimpleNamespace(ignore=original.copy())
+    draft = mtp._remap_mtp_quant_exclusions(target, 23, 2)
+    assert target.ignore == original
+    assert draft.ignore == original + ["model.layers.23.self_attn.linear_gate",
+                                       "model.layers.24.mlp.gate"]
+    # The other projections still require their checkpoint scales.
+    assert "model.layers.23.self_attn.q_a_proj" not in draft.ignore
+    target.ignored_layers = ["model.mtp_layers.0.norm"]
+    draft = mtp._remap_mtp_quant_exclusions(target, 23, 2)
+    assert draft.ignored_layers[-1] == "model.layers.23.norm"
+    assert draft.ignore == original
+
+
+def test_core_mtp_still_rejects_a_missing_fp8_projection_scale():
+    import torch
+    from vllm.models.hy_v4.nvidia.mtp import HYV4MTP
+
+    # Exercise Core's checkpoint rewrite and scale coverage without allocating
+    # the whole draft model. Only the second projection is quantized.
+    draft = HYV4MTP.__new__(HYV4MTP)
+    torch.nn.Module.__init__(draft)
+    draft.config = SimpleNamespace(num_hidden_layers=23, n_routed_experts=0)
+    draft.quant_config = SimpleNamespace(ignore=["model.layers.23.self_attn.linear_gate"])
+    params = {
+        "linear_gate.weight": torch.ones(1, dtype=torch.bfloat16),
+        "o_proj.weight": torch.ones(1).to(torch.float8_e4m3fn),
+        "o_proj.weight_scale": torch.ones(1),
+    }
+    prefix = "model.layers.23.mtp_block.self_attn."
+    draft.named_parameters = lambda: [(prefix + k, torch.empty_like(v)) for k, v in params.items()]
+    weights = [("model.mtp_layers.0.self_attn." + k, v) for k, v in params.items()]
+    with pytest.raises(ValueError, match=r"Missing MTP checkpoint weight scales: .*o_proj\.weight_scale"):
+        draft.load_weights(weights[:-1])
+    assert draft.load_weights(weights) == {prefix + k for k in params}
+
+
 def _write_shards(tmp_path, shards):
     import torch
     from safetensors.torch import save_file
