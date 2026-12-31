@@ -30,7 +30,7 @@ class TestAdmission(unittest.TestCase):
         mods = {
             "vllm": NS(envs=NS(VLLM_BATCH_INVARIANT=False)),
             "vllm.config": NS(CUDAGraphMode=self.modes),
-            "vllm.triton_utils": NS(tl=NS(), triton=NS(jit=jit)),
+            "vllm.triton_utils": NS(tl=NS(constexpr=int), triton=NS(jit=jit)),
             "torch": self.torch,
             "_hy4_test.environment": NS(fp8_fusions_enabled=lambda: True),
         }
@@ -78,10 +78,23 @@ class TestAdmission(unittest.TestCase):
     def admit(self, mode=1, width=64000, budget=65536000):
         return self.g4.admit(mode, self.km, self.q, self.cache, width, budget)
 
+    def test_v2_full_capture_uses_none_mode(self):
+        self.assertFalse(self.g4.full_graph(self.modes.NONE))
+        self.assertTrue(self.g4.full_graph(self.modes.FULL))
+        with patch.object(self.cuda, "is_current_stream_capturing", lambda: True):
+            self.assertTrue(self.g4.full_graph(self.modes.NONE))
+            self.assertFalse(self.g4.full_graph(self.modes.PIECEWISE))
+            self.assertTrue(self.admit(mode=self.modes.NONE))
+            self.assertFalse(self.admit(mode=self.modes.PIECEWISE))
+            self.assertFalse(self.admit(mode=self.modes.NONE, width=64001))
+
     def test_layout_and_capture(self):
         self.assertTrue(self.admit())
         self.assertTrue(self.admit(mode=0, width=15360))
-        self.assertFalse(self.admit(mode=2))
+        self.assertTrue(self.admit(mode=2))
+        with patch.object(self.cuda, "is_current_stream_capturing", lambda: True):
+            self.assertTrue(self.admit(mode=2))
+            self.assertFalse(self.admit(mode=1))
         self.assertFalse(self.admit(width=64001))
         self.assertFalse(self.admit(width=0))
         self.assertFalse(self.admit(budget=3 * 64000))
@@ -105,6 +118,11 @@ class TestAdmission(unittest.TestCase):
         ]:
             with self.subTest(field=name), patch.object(obj, name, value):
                 self.assertFalse(self.admit())
+
+    def test_graph_tiles(self):
+        for rows, requests, group in [(48, 6, 8), (256, 32, 8), (32, 2, 8),
+                                      (12, 2, 4), (24, 4, 4), (40, 4, 4)]:
+            self.assertEqual(self.g4.graph_group(rows, requests), group)
 
     def test_expand_admission(self):
         table = NS(ndim=2, shape=(4, 1024), stride=lambda axis: 1)
@@ -154,6 +172,51 @@ class TestAdmission(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("HCU_TEST_PCP_MQA_G4") == "1", "opt-in HCU test")
 class TestGroupedScores(unittest.TestCase):
+    def test_graph_replay_uses_current_owners_pages_and_lengths(self):
+        import torch
+        from hcu_vllm_das.models.hy_v4_flash.pcp_grouped_mqa import grouped_logits
+
+        if (not torch.cuda.is_available()
+                or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx936"):
+            self.skipTest("requires gfx936")
+        with torch.inference_mode():
+            dtype = torch.float8_e4m3fn
+            gen = torch.Generator().manual_seed(273)
+            raw = torch.empty_strided(
+                (12, 8448), (16384, 1), dtype=torch.uint8, device="cuda",
+            )
+            raw[:, :8192].copy_(torch.randn(12, 8192, generator=gen).to(dtype).view(torch.uint8))
+            raw[:, 8192:].view(torch.float32).fill_(0.125)
+            cache = raw.as_strided((12, 64, 132), (16384, 132, 1))
+            q = torch.randn(16, 1, 16, 128, generator=gen).to(dtype).cuda()
+            weights = torch.randn(16, 16, generator=gen).cuda()
+            upper = torch.full((16,), 128, dtype=torch.int32, device="cuda")
+            owner = torch.arange(16, device="cuda") // 8
+            table = torch.arange(8, device="cuda", dtype=torch.int32).view(4, 2)
+
+            def score(group):
+                return grouped_logits(q, cache, weights, upper, owner, table[owner],
+                                      128, graph_tile=group)
+
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                for tile in (4, 8):
+                    score(tile)
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph, stream=stream):
+                        actual = score(tile)
+                    for run in (8, 3, 1, 6):
+                        owner.copy_((torch.arange(16, device="cuda") // run) % 4)
+                        table.copy_((table + 1) % 12)
+                        upper.copy_(torch.tensor(
+                            [0, 1, 63, 64, 65, 66, 127, 128] * 2, device="cuda",
+                        ))
+                        graph.replay()
+                        expected = score(None)
+                        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            torch.cuda.current_stream().wait_stream(stream)
+
     def test_expanded_matches_live_pages(self):
         import torch
         from hcu_vllm_das.models.hy_v4_flash.pcp_grouped_mqa import grouped_logits

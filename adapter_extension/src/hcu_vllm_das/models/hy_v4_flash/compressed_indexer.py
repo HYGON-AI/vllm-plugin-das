@@ -244,6 +244,11 @@ class FlashCompressedIndexer(nn.Module):
                 context.cudagraph_runtime_mode, km, quant_q, cache, width, self.logits_budget
             )
         )
+        # A FULL graph has a static score width, but owners, lengths and page
+        # mappings are device inputs. Use the direct scorer for every replay.
+        graph_tile = None
+        if use_g4 and pcp_grouped_mqa.full_graph(context.cudagraph_runtime_mode):
+            graph_tile = pcp_grouped_mqa.graph_group(tokens, km.block_table.shape[0])
         heads = 32 if self.num_heads <= 32 else 64
         quant_q = quant_q.view(torch.uint8).reshape(tokens, self.num_heads, 128)
         if not use_g4:
@@ -260,6 +265,9 @@ class FlashCompressedIndexer(nn.Module):
             mx_scales, weights = mqa_logits_mx_inputs(quant_q, None, weights)
         chunk = (pcp_grouped_mqa.query_chunk(width, self.logits_budget)
                  if use_g4 else max(1, self.logits_budget // width))
+        if graph_tile:
+            graph_tile = min(graph_tile, chunk)
+            chunk -= chunk % graph_tile
         if not use_aiter and tokens >= 2048:
             logger.debug_once(
                 "Flash AITER prefill not admitted: mode=%s tokens=%d width=%d stride=%s available=%s",
@@ -284,7 +292,7 @@ class FlashCompressedIndexer(nn.Module):
         for begin in range(0, tokens, chunk):
             end = min(tokens, begin + chunk)
             bounds = upper[begin:end]
-            expand = use_g4 and pcp_grouped_mqa.admit_expansion(
+            expand = use_g4 and not graph_tile and pcp_grouped_mqa.admit_expansion(
                 end - begin, score_table, width,
             )
             if not expand:
@@ -303,7 +311,7 @@ class FlashCompressedIndexer(nn.Module):
                 logger.info_once("HYV4 IndexPool H16 grouped MQA active")
                 logits = pcp_grouped_mqa.grouped_logits(
                     quant_q[begin:end], cache, weights[begin:end], bounds,
-                    owner[begin:end], table, width,
+                    owner[begin:end], table, width, graph_tile=graph_tile,
                 )
             elif use_aiter:
                 logits = aiter_scorer(
