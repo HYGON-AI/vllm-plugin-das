@@ -53,6 +53,7 @@ _MODEL_INSTALLERS = (
     "hcu_vllm_das.offline_placement",
     "hcu_vllm_das.mtp_checkpoint",
     "hcu_vllm_das.models.ling_csa.registration",
+    "hcu_vllm_das.models.minimax_m3_kv",
     "hcu_vllm_das.quantization.mixed_projection",
 )
 

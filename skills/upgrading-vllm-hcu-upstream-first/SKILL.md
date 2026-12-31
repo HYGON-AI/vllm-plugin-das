@@ -34,6 +34,13 @@ each weight once across retries. Publish clean launch commands and the original
 failures alongside the reruns. Update this skill and the review checklist when
 an upgrade exposes another shared contract.
 
+Before reserving cards, check the run history for the same checkpoint,
+architecture, parallel layout and feature path. Prioritize untested weights
+and unresolved failures. A new host or a newer main commit alone does not
+justify repeating a passing full-model run. For a regression, identify the
+changed code path or missing evidence first and run the smallest test that
+answers it. Keep historical results tied to the revisions that produced them.
+
 Before launching a service on each host and container, resolve both requested
 remote commits and check that the relevant fixes are present. Check the CLI
 interpreter and actual import paths in the service environment, including
