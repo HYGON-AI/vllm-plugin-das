@@ -177,7 +177,10 @@ def test_foreign_device_refuses_before_loaded_tensor_access(monkeypatch):
         method.process_weights_after_loading(torch.nn.Module())
 
 
-def test_postload_queries_public_vendor_config_before_selecting_layout(monkeypatch):
+@pytest.mark.parametrize("limit,layer_limit", [
+    (None, None), (6.5, 6.5), (10.0, 10.0), (None, 10.0), (10.0, 6.5),
+])
+def test_postload_queries_public_vendor_config_before_selecting_layout(monkeypatch, limit, layer_limit):
     import sys
     from types import ModuleType
 
@@ -252,7 +255,7 @@ def test_postload_queries_public_vendor_config_before_selecting_layout(monkeypat
         in_dtype=torch.bfloat16,
         moe_backend="aiter",
         moe_parallel_config=parallel,
-        swiglu_limit=10.0,
+        swiglu_limit=limit,
         routing_method=get_routing_method_type(
             scoring_func="sigmoid",
             top_k=16,
@@ -268,7 +271,7 @@ def test_postload_queries_public_vendor_config_before_selecting_layout(monkeypat
     )
     fields = {
         "activation": MoEActivation.SILU,
-        "swiglu_limit": 10.0,
+        "swiglu_limit": layer_limit,
         "apply_router_weight_on_input": False,
         "expert_map": None,
         "w13_weight": torch.empty(
@@ -286,12 +289,31 @@ def test_postload_queries_public_vendor_config_before_selecting_layout(monkeypat
         if isinstance(value, torch.Tensor):
             value = torch.nn.Parameter(value, requires_grad=False)
         setattr(layer, name, value)
+    if layer_limit != limit:
+        with pytest.raises(ValueError, match="swiglu_limit"):
+            method.process_weights_after_loading(layer)
+        assert not calls and method._prepared is None
+        return
     method.process_weights_after_loading(layer)
     assert calls, "MoE postload bypassed the public AITER config query"
     args, kwargs = calls[0]
     assert args[:6] == (1, 512, 768, 1536, 1536, 16)
     assert kwargs["activation"] == "silu"
     assert kwargs["spec_sol_type"] is None
+    assert method.moe_kernel.fused_experts.activation_config.clamp_limit == limit
+    problem = provider._problem(1, 384, limit)
+    assert problem.gemm1_limit == limit
+    profiles = provider._profiles(problem, True)
+    assert bool(profiles) == (limit == 10.0)
+    selected = provider.common.get_config(problem, profiles=profiles)
+    assert selected.provenance == "vendor_query"
+    assert selected.layout_key == method._prepared.layout_key
+    vendor.get_aiter_moe_config = lambda *a, **kw: (False, None)
+    if limit == 10.0:
+        assert provider.common.get_config(problem, profiles=profiles).provenance == "qualified_profile"
+    else:
+        with pytest.raises(NotImplementedError, match="No AITER tuning"):
+            provider.common.get_config(problem, profiles=profiles)
 
 
 def test_shuffle_policy_is_frozen_and_official_model_hash_separates_layout(tmp_path):

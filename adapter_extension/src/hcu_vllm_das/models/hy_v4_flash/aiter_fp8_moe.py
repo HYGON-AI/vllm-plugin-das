@@ -5,6 +5,7 @@ from copy import deepcopy
 
 import torch
 from hcu_vllm_das.moe import aiter_fp8 as common
+from hcu_vllm_das.moe.aiter_plans import resolve_gemm1_limit
 from vllm.config import get_current_vllm_config
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -31,7 +32,7 @@ from .quantization import validate_flash_quant_parallelism
 logger = init_logger(__name__)
 
 
-def _problem(tokens, intermediate):
+def _problem(tokens, intermediate, limit):
     return common.Problem(
         tokens,
         512,
@@ -42,12 +43,14 @@ def _problem(tokens, intermediate):
         torch.bfloat16,
         activation="silu",
         gated=True,
-        gemm1_limit=10.0,
+        gemm1_limit=limit,
         architecture="gfx938",
     )
 
 
 def _profiles(problem, use_shuffle):
+    if problem.gemm1_limit != 10.0:
+        return ()  # Only the clamp10 fallback was qualified. Query the vendor.
     return (
         common.QualifiedProfile(
             problem.weight_key,
@@ -200,10 +203,9 @@ class HYV4FlashAiterFP8Experts(AiterFp8ChannelExperts):
             or moe_config.activation != MoEActivation.SILU
         ):
             raise ValueError("Flash AITER FP8 requires explicit AITER and gated SiLU")
-        if self.activation_config.clamp_limit != 10.0:
-            raise ValueError(
-                "Flash AITER FP8 requires the qualified clamp10 activation"
-            )
+        self._limit = resolve_gemm1_limit(moe_config)
+        if self.activation_config.clamp_limit != self._limit:
+            raise ValueError("Flash AITER FP8 swiglu_limit differs from Core activation")
         tp_size = moe_config.moe_parallel_config.tp_size
         if tp_size not in (4, 8):
             raise ValueError("Flash AITER FP8 is qualified for ordinary TP4/TP8")
@@ -267,7 +269,7 @@ class HYV4FlashAiterFP8Experts(AiterFp8ChannelExperts):
         self._prepared.validate_bindings(
             (w1, w2, self.quant_config.w1_scale, self.quant_config.w2_scale)
         )
-        problem = _problem(tokens, self._intermediate)
+        problem = _problem(tokens, self._intermediate, self._limit)
         config = common.shared_config(
             problem, use_shuffle=self.use_shuffle, profiles=_profiles(problem, self.use_shuffle),
         )
@@ -326,6 +328,7 @@ class HYV4FlashAiterFP8Method(CompressedTensorsW8A8Fp8MoEMethod):
             layer.w13_weight_scale,
             layer.w2_weight_scale,
         )
+        limit = resolve_gemm1_limit(self.moe, layer)
         if self._prepared is not None:
             if self._prepared.is_current(tensors):
                 return
@@ -340,12 +343,11 @@ class HYV4FlashAiterFP8Method(CompressedTensorsW8A8Fp8MoEMethod):
             layer.activation != MoEActivation.SILU
             or getattr(layer, "swiglu_alpha", None) not in (None, 1.0)
             or getattr(layer, "swiglu_beta", None) not in (None, 0.0)
-            or getattr(layer, "swiglu_limit", None) != 10.0
             or layer.apply_router_weight_on_input
             or layer.expert_map is not None
         ):
             raise ValueError(
-                "Flash AITER requires gated clamp10 and output-side router weights"
+                "Flash AITER requires gated SiLU and output-side router weights"
             )
         weights = (layer.w13_weight, layer.w2_weight)
         scales = (layer.w13_weight_scale, layer.w2_weight_scale)
@@ -366,7 +368,7 @@ class HYV4FlashAiterFP8Method(CompressedTensorsW8A8Fp8MoEMethod):
             for s, w in zip(scales, weights)
         ):
             raise ValueError("Flash AITER requires canonical per-channel FP32 scales")
-        problem = _problem(1, intermediate)
+        problem = _problem(1, intermediate, limit)
         selected = common.shared_config(
             problem,
             use_shuffle=self._use_shuffle,
@@ -390,10 +392,11 @@ class HYV4FlashAiterFP8Method(CompressedTensorsW8A8Fp8MoEMethod):
         self.moe_kernel.fused_experts.bind_prepared_weights(self._prepared, selected)
         logger.info_once(
             "HYV4 Flash MoE backend=aiter provider=%s config_source=%s shuffle=%s "
-            "raw_fp8=E4M3FN w13=%s w2=%s top16 clamp10 router_factor=Core-owned",
+            "raw_fp8=E4M3FN w13=%s w2=%s top16 swiglu_limit=%s router_factor=Core-owned",
             selected.vendor_config.solution_type,
             selected.provenance,
             bool(selected.vendor_config.need_shuffle),
             tuple(weights[0].shape),
             tuple(weights[1].shape),
+            limit,
         )

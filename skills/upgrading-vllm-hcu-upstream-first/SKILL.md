@@ -371,6 +371,13 @@ weight sizes, ranks, uniform ownership, maps and reduction semantics. Use the
 local AITER lookup with actual M, local E, widths and top-k. Keep model names,
 sample widths, routing labels, measured EP degrees and clamp values in tests.
 A compatible new checkpoint must work without editing a dispatch table.
+For packed W4A8 and channel FP8 resolve the optional SwiGLU limit from Core
+once before weight preparation. Share the resolver across providers. Verify
+the installed ABI and pass the limit through to execution. Test an absent
+limit and two distinct finite limits with the same weights and inputs.
+Use Core's checkpoint mapper for storage variants. Gate conversion on
+declared packing, dtype and scale semantics. Check decoded values and
+unrelated tensors before enabling the same format in another model.
 Use Core's resolved activation config (quantization override first). Preserve
 the limit, including zero. Only select a clamp-capable raw plan for clamped
 SiLU. Fail before launch if unavailable. Never substitute unclamped output.

@@ -2,7 +2,6 @@
 """Explicit HCU AITER for ordinary, resident CT channel-FP8 routed experts."""
 from copy import copy
 from dataclasses import replace
-from math import isfinite
 
 import torch
 from hcu_adapter.bridges.vllm_capabilities import use_local_aiter_moe
@@ -23,6 +22,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8Static
 
 from ..adapter_api import adapter_module
 from ..moe import aiter_fp8
+from ..moe.aiter_plans import resolve_gemm1_limit
 from ..moe.int8_asm import _prepare_sorting_routes
 from ..moe.packed_reload import require_update_preflight
 from ..slimquant_routes import prepare_packed_provider_inputs
@@ -74,7 +74,10 @@ def _validate_expert_map(moe, expert_map, device, *, check_values=True):
             raise ValueError("AITER channel FP8 EP requires the canonical linear expert map")
 
 
-def _expert_rules(config):
+_MISSING = object()
+
+
+def _expert_rules(config, layer):
     """Keep CT subclass name remapping and ignores in the same lookup."""
     # Core can already have added RoutedExperts on an earlier layer. A real
     # class target takes precedence even if its scheme equals Linear's.
@@ -84,8 +87,7 @@ def _expert_rules(config):
     inferred = (not declared and "Linear" in targets
                 and targets.get("RoutedExperts") is targets["Linear"])
     direct = copy(config)
-    # Core writes the default format back to the selected dict and returns it
-    # by reference. Keep both that write and the class fallback local.
+    # Core writes the default format back to the selected dict.
     direct.target_scheme_map = rules = {
         key: dict(value, format=value.get("format") or config.quant_format)
         for key, value in targets.items()
@@ -94,61 +96,73 @@ def _expert_rules(config):
     candidate = next((s for s in rules.values() if is_channel_fp8(s)), None)
     if candidate is None:
         return None
-    # A distinct class default distinguishes no target from an explicit
-    # ignore (None), including after a subclass remaps MTP layer numbers.
-    missing = candidate.copy()
-    if inferred or "RoutedExperts" not in rules:
-        rules["RoutedExperts"] = missing
-    return direct, missing
+    if inferred:
+        del rules["RoutedExperts"]
+    # A second lookup with a known class target tests whether this name
+    # was excluded by the subclass. Its result never selects a kernel.
+    probe = copy(direct)
+    probe.target_scheme_map = {"RoutedExperts": candidate}
+
+    def lookup(name):
+        scheme = direct.get_scheme_dict(layer, name)
+        if scheme is None and probe.get_scheme_dict(layer, name) is not None:
+            return _MISSING
+        return scheme
+
+    return direct, lookup
 
 
-def _channel_scheme(config, layer, prefix):
-    """Numbered rules precede stacked rules, then the Linear fallback."""
+def resolved_expert_config(config, layer, prefix):
+    """Resolve one fused layer without exposing its Linear default to Core again."""
     names = (layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name)
     projections = tuple(name for name in names if name is not None)
-    query = _expert_rules(config)
+    query = _expert_rules(config, layer)
     if not projections or query is None:
         return None
-    direct, missing = query
+    direct, lookup = query
     fused = {("gate_proj", "up_proj"): "gate_up_proj", ("w1", "w3"): "w13"}.get(names[:2])
     shards = config.packed_modules_mapping.get(fused) if fused else None
     stacked = {}
 
     def resolve(proj):
         if fused and proj in names[:2]:
-            rule = direct.get_scheme_dict(layer, f"{prefix}.{fused}")
-            if rule is not missing:
+            rule = lookup(f"{prefix}.{fused}")
+            if rule is not _MISSING:
                 return rule
             if shards and len(shards) == 2:
                 proj = shards[names.index(proj)]
-        rule = direct.get_scheme_dict(layer, f"{prefix}.{proj}")
-        return direct.target_scheme_map.get("Linear") if rule is missing else rule
+        return lookup(f"{prefix}.{proj}")
 
-    scheme = missing
+    scheme = _MISSING
     for index in range(layer.moe_config.num_logical_experts):
         for proj in projections:
-            current = direct.get_scheme_dict(layer, f"{prefix}.{index}.{proj}")
-            if current is None and index == 0:
-                return None
-            if current is missing:
+            current = lookup(f"{prefix}.{index}.{proj}")
+            if current is _MISSING:
                 if proj not in stacked:
                     stacked[proj] = resolve(proj)
                 current = stacked[proj]
-            if scheme is missing:
+                if current is _MISSING:
+                    current = direct.target_scheme_map.get("Linear")
+            if scheme is _MISSING:
                 scheme = current
-            elif current != scheme and (is_channel_fp8(current) or is_channel_fp8(scheme)):
+            elif current != scheme:
                 raise ValueError("AITER channel FP8 requires uniform, non-ignored expert projections")
-    return scheme if scheme is not missing and is_channel_fp8(scheme) else None
+    if scheme is _MISSING:
+        return None
+    # Core otherwise promotes Linear and retries stacked aliases against raw
+    # MTP names. Use the verified class only for this projection group.
+    direct.target_scheme_map = {} if scheme is None else {"RoutedExperts": scheme}
+    direct.ignore = []
+    return direct, scheme
 
 
 def channel_method(config, layer, prefix):
     moe = layer.moe_config
     p = moe.moe_parallel_config
-    limits = (getattr(layer, "swiglu_limit", None), getattr(moe, "swiglu_limit", None))
-    if any(value is not None for value in limits):
-        if (not all(type(v) in (int, float) and isfinite(v) and v > 0 for v in limits)
-                or limits[0] != limits[1]):
-            return None
+    try:
+        resolve_gemm1_limit(moe, layer)
+    except ValueError:
+        return None  # Preserve Core dispatch for unsupported activations.
     if (moe.moe_backend != "aiter" or not _parallel_supported(p)
             or config.online_quantization_config is not None or config.transform_config is not None
             or config.kv_cache_scheme is not None or moe.in_dtype != torch.bfloat16
@@ -175,9 +189,12 @@ def channel_method(config, layer, prefix):
     offload = context.offload_config
     if offload and (offload.uva.cpu_offload_gb or offload.prefetch.offload_group_size):
         return None
-    scheme = _channel_scheme(config, layer, prefix)
-    if scheme is None:
+    resolved = resolved_expert_config(config, layer, prefix)
+    if resolved is None:
         return None
+    scoped, scheme = resolved
+    if not is_channel_fp8(scheme):
+        return CompressedTensorsMoEMethod.get_moe_method(scoped, layer, layer_name=prefix)
     return CTChannelFp8Method(scheme, moe, context.compilation_config.cudagraph_capture_sizes)
 
 
@@ -233,7 +250,7 @@ class CTChannelFp8Method(CompressedTensorsW8A8Fp8MoEMethod):
         self.problem = aiter_fp8.Problem(
             1, moe.num_local_experts, 2 * moe.intermediate_size_per_partition,
             moe.hidden_dim, moe.hidden_dim, moe.experts_per_token, moe.in_dtype,
-            gemm1_limit=getattr(moe, "swiglu_limit", None), architecture=_FP8_WEIGHT_ARCH,
+            gemm1_limit=resolve_gemm1_limit(moe), architecture=_FP8_WEIGHT_ARCH,
         )
         self._sizes = tuple(sizes or ())
         self.prepared = None

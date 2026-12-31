@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check the ordinary CT selector through the Core class on CPU."""
 import inspect
+from copy import deepcopy
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
@@ -17,7 +18,7 @@ PREFIX = "model.layers.2.mlp.experts"
 
 
 @pytest.fixture
-def case(monkeypatch):
+def native_case(monkeypatch):
     import vllm.platforms as platforms
 
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
@@ -34,12 +35,11 @@ def case(monkeypatch):
     selected = CT.get_quant_method
     policy._bind_channel_fp8()
     assert CT.get_quant_method is selected and selected is not original
-    monkeypatch.setattr(fp8.CompressedTensorsMoEMethod, "get_moe_method",
-                        staticmethod(lambda *args, **kw: "Core"))
     monkeypatch.setattr(fp8, "require_update_preflight", lambda: None)
     monkeypatch.setattr(fp8.AiterFp8ChannelExperts, "_supports_current_device", staticmethod(lambda: False))
     monkeypatch.setattr(fp8, "adapter_module", lambda name: NS(op_disabled=lambda op: False))
-    monkeypatch.setattr(platforms, "current_platform", NS(device_name="hcu"))
+    monkeypatch.setattr(platforms, "current_platform",
+                        NS(device_name="hcu", use_sync_weight_loader=lambda: False))
     monkeypatch.setattr(torch.version, "hip", "test")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
@@ -70,6 +70,13 @@ def case(monkeypatch):
         require_partial_expert_execution=False, is_fused_shared_expert_requested=False)
     return NS(checkpoint=checkpoint, quant=quant, layer=layer, moe=layer.moe_config,
               parallel=p, config=config, device=device)
+
+
+@pytest.fixture
+def case(native_case, monkeypatch):
+    monkeypatch.setattr(fp8.CompressedTensorsMoEMethod, "get_moe_method",
+                        staticmethod(lambda *args, **kw: "Core"))
+    return native_case
 
 
 def test_explicit_ct_uses_local_width_and_actual_plan(case, monkeypatch):
@@ -189,15 +196,17 @@ def test_stacked_experts_do_not_override_numbered_rules(case, gate, up, down, fu
     quant = CT.from_config(case.checkpoint)
     assert type(quant.get_quant_method(case.layer, PREFIX)) is fp8.CTChannelFp8Method
     quant.ignore = [f"{PREFIX}.0.{up}"]
-    assert quant.get_quant_method(case.layer, PREFIX) == "Core"
+    with pytest.raises(ValueError, match="uniform"):
+        quant.get_quant_method(case.layer, PREFIX)
     quant.ignore = [f"{PREFIX}.3.{down}"]
     with pytest.raises(ValueError, match="uniform"):
         quant.get_quant_method(case.layer, PREFIX)
-    # An ignored numbered expert must skip even an incomplete stacked rule.
+    # Core must not retry the stacked alias after a partial numbered ignore.
     group["targets"] = [f"{PREFIX}.{fused}"]
     quant = CT.from_config(case.checkpoint)
     quant.ignore = [f"{PREFIX}.0.{up}"]
-    assert quant.get_quant_method(case.layer, PREFIX) == "Core"
+    with pytest.raises(ValueError, match="uniform"):
+        quant.get_quant_method(case.layer, PREFIX)
 
 
 def _expert_config(case, targets, *, int8=(), ignore=(), cls=CT):
@@ -247,8 +256,6 @@ def test_stacked_mtp_respects_checkpoint_numbered_ignore(case, expert):
     quant._qwen4_pipeline_parallel_size = 1
     if expert is None:
         assert type(quant.get_quant_method(case.layer, prefix)) is fp8.CTChannelFp8Method
-    elif expert == 0:
-        assert quant.get_quant_method(case.layer, prefix) == "Core"
     else:
         with pytest.raises(ValueError, match="uniform"):
             quant.get_quant_method(case.layer, prefix)
@@ -273,6 +280,66 @@ def test_stacked_rule_precedes_linear_expert_default(case, previous_layer, rule)
         assert type(quant.get_quant_method(case.layer, PREFIX)) is fp8.CTChannelFp8Method
     else:
         assert quant.get_quant_method(case.layer, PREFIX) == "Core"
+
+
+def test_qwen4_fp8_respects_master_rollback(case, monkeypatch):
+    from hcu_vllm_das.qwen4 import fp8_moe
+
+    quant = fp8_moe._copy_config(case.config, case.quant, fp8_moe.Qwen4ChannelConfig,
+                                 channel_fp8=True).quant_config
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert quant.get_quant_method(case.layer, PREFIX) == "Core"
+
+
+@pytest.mark.parametrize("owner", ["ct", "qwen4", "qwen4-mtp"])
+@pytest.mark.parametrize("override", ["int8", "ignore", "numbered-ignore"])
+def test_real_core_registers_effective_expert_dtype(native_case, monkeypatch, owner, override):
+    from hcu_vllm_das.qwen4 import fp8_moe, w4a8_moe
+    from vllm.model_executor.layers.fused_moe import UnquantizedFusedMoEMethod
+    from vllm.model_executor.layers.quantization.compressed_tensors import compressed_tensors
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w8a8_int8 import (
+        CompressedTensorsW8A8Int8MoEMethod,
+    )
+
+    # Leave Core CT method selection and weight registration intact. Only
+    # device discovery and the unused forward backend need substitutes.
+    monkeypatch.setattr(compressed_tensors.current_platform, "get_device_capability", lambda: None,
+                        raising=False)
+    monkeypatch.setattr(CompressedTensorsW8A8Int8MoEMethod.__module__ + ".select_int8_moe_backend",
+                        lambda **kwargs: (None, None))
+    monkeypatch.setattr(UnquantizedFusedMoEMethod.__module__ + ".select_unquantized_moe_backend",
+                        lambda **kwargs: (None, None))
+    monkeypatch.setattr(UnquantizedFusedMoEMethod, "dispatch_forward", lambda *a, **kw: None)
+
+    case = native_case
+    mtp = owner == "qwen4-mtp"
+    prefix = "mtp.layers.40.mlp.experts" if mtp else PREFIX
+    ckpt = "mtp.layers.0.mlp.experts" if mtp else PREFIX
+    stacked = [f"{ckpt}.gate_up_proj", f"{ckpt}.down_proj"]
+    if override == "numbered-ignore":
+        ignored = [f"{ckpt}.{i}.{proj}_proj" for i in range(case.moe.num_logical_experts)
+                   for proj in ("gate", "up", "down")]
+        quant = _expert_config(case, stacked, ignore=ignored)
+    else:
+        quant = _expert_config(case, ["Linear"], int8=stacked if override == "int8" else [],
+                               ignore=stacked if override == "ignore" else [])
+    quant.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+    if owner != "ct":
+        cls = w4a8_moe.Qwen4PackedConfig if mtp else fp8_moe.Qwen4ChannelConfig
+        quant = fp8_moe._copy_config(case.config, quant, cls, channel_fp8=True).quant_config
+        if mtp:
+            quant._mtp_start_layer_idx = 40
+    targets, ignored = deepcopy(quant.target_scheme_map), list(quant.ignore)
+    method = quant.get_quant_method(case.layer, prefix)
+    int8 = override == "int8"
+    assert type(method) is (CompressedTensorsW8A8Int8MoEMethod if int8 else UnquantizedFusedMoEMethod)
+    method.create_weights(case.layer, 4, 2048, 512, torch.bfloat16)
+    expected = {"w13_weight": torch.int8 if int8 else torch.bfloat16,
+                "w2_weight": torch.int8 if int8 else torch.bfloat16}
+    if int8:
+        expected.update(w13_weight_scale=torch.float32, w2_weight_scale=torch.float32)
+    assert {name: p.dtype for name, p in case.layer.named_parameters()} == expected
+    assert quant.target_scheme_map == targets and quant.ignore == ignored
 
 
 def test_foreign_ct_selector_is_preserved(monkeypatch):

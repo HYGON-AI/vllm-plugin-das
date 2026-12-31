@@ -4,8 +4,9 @@
 from __future__ import annotations
 
 from dataclasses import asdict, replace
-from functools import cache
+from functools import cache, partial
 from importlib.metadata import version
+from inspect import signature
 import json
 from weakref import ref
 
@@ -20,6 +21,7 @@ from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
 from vllm.model_executor.utils import set_weight_attrs
 
 from . import slimquant_activation as lifecycle
+from .moe.aiter_plans import resolve_gemm1_limit
 from .moe.aiter_w4a8 import execute_prepared_w4a8
 from .slimquant_routes import prepare_packed_provider_inputs
 from .slimquant_legacy_moec import prepare_legacy_moec, uses_legacy_moec
@@ -104,10 +106,10 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             getattr(moe, name, False)
             for name in ("has_bias", "is_lora_enabled", "has_hash_routing")
         )
+        self._gemm1_limit = resolve_gemm1_limit(moe)
         unsupported |= any(
             getattr(moe, name, None) is not None
             for name in (
-                "swiglu_limit",
                 "swiglu_alpha",
                 "swiglu_beta",
                 "activation_situ_beta",
@@ -120,7 +122,7 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             raise ValueError(
                 "Packed SlimQuant requires SiLU with plain TP or rank-local EP, "
                 "using allgather_reducescatter for EP/DP, without bias, "
-                "activation overrides, LoRA, PCP, SP or EPLB"
+                "activation alpha/beta overrides, LoRA, PCP, SP or EPLB"
             )
         self._use_ep = parallel.use_ep
         self._provider = None
@@ -136,6 +138,12 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
                 "AITER packed SlimQuant requires the native W4A8 weight preparation API"
             ) from exc
 
+        # The prepared W4A8 API accepts the gate clamp as gemm1_limit.
+        # Its similarly named swiglu_limit argument is not implemented.
+        if self._gemm1_limit is not None:
+            if "gemm1_limit" not in signature(fused_moe).parameters:
+                raise RuntimeError("Installed AITER cannot apply the packed SlimQuant gemm1_limit")
+            fused_moe = partial(fused_moe, gemm1_limit=self._gemm1_limit)
         self._provider = fused_moe
         self._prepare_weights = fused_moe_prepare_weights
         self._quant_type = QuantType.per_Token
@@ -172,6 +180,8 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             raise ValueError(
                 "packed SlimQuant router-weight-on-input is not yet supported"
             )
+        if resolve_gemm1_limit(layer) != self._gemm1_limit:
+            raise ValueError("Packed SlimQuant swiglu_limit differs between layer and MoE")
         if (
             getattr(self.moe, "hidden_dim_unpadded", hidden_size) != hidden_size
             or getattr(self.moe, "intermediate_size_per_partition_unpadded", width)

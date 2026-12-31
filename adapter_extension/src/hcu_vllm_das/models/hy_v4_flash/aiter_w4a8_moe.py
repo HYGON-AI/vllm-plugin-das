@@ -6,13 +6,12 @@ layout preparation, routing and arithmetic. Its activation rounding differs
 from the exact CT reference; full-model qualification is required separately.
 """
 from types import SimpleNamespace
-import math
 import os
 
 import torch
 from vllm.logger import init_logger
 
-from ...moe.aiter_plans import shared_plan
+from ...moe.aiter_plans import resolve_gemm1_limit, shared_plan
 from ...moe.aiter_w4a8 import (
     MissingShape as _MissingShape,
     ct_to_aiter_packed,
@@ -227,9 +226,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         self._weights_processed = False
         raw_offload = getattr(self, '_raw_offload', False)
         api = _raw_offload_vendor_api() if raw_offload else _vendor_api()
-        limit = layer.swiglu_limit
-        if limit is not None and (type(limit) not in (float, int) or not math.isfinite(limit) or limit <= 0):
-            raise ValueError('AITER W4A8 requires a positive SwiGLU clamp or None')
+        limit = resolve_gemm1_limit(layer)
         experts = layer.w13_weight_packed.shape[0]
         if not 0 < self.moe.experts_per_token <= experts:
             raise ValueError('AITER W4A8 requires 0 < topk <= number of experts')

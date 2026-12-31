@@ -27,6 +27,7 @@ def geometry():
     ("moe", "num_experts", 128),
     ("moe", "experts_per_token", 4),
     ("moe", "in_dtype", torch.float16),
+    ("moe", "swiglu_limit", 6.5),
     ("moe", "max_num_tokens", 32768),
     ("moe", "max_num_tokens", 0),
     ("parallel", "use_ep", False),

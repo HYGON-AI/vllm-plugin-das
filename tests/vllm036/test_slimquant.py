@@ -364,7 +364,7 @@ def test_prepared_ep_prefill_and_changed_input_graph(native_parallel):
         w2_scale=torch.full((e, k, 1), 0.002, device=dev),
         topk=topk, backend="auto", **params,
     )
-    method = NS(_use_ep=True, _provider=fused_moe, _quant_type=params["quant_type"],
+    method = NS(_use_ep=True, _provider=fused_moe, _quant_type=params["quant_type"], _gemm1_limit=None,
                 _legacy_moec=None, _prepared=(w1, w2, prepared), _rejected_prefill_rows=set())
     # A non-identity expert map catches accidental double remapping on retries.
     layer = NS(_slimquant_geometry=(e, k, n), _slimquant_ready=True,
@@ -742,7 +742,9 @@ def test_packed_aiter_rejects_cpu_offload_before_expert_allocation(monkeypatch):
     with pytest.raises(ValueError, match="resident expert weights"):
         slimquant_packed_aiter.SlimQuantPackedAiterExperts(None)
 
-def test_packed_aiter_ep_loads_global_shards_into_local_slots(monkeypatch):
+
+@pytest.fixture
+def packed_ep(monkeypatch):
     from types import SimpleNamespace as NS
 
     import torch
@@ -753,9 +755,85 @@ def test_packed_aiter_ep_loads_global_shards_into_local_slots(monkeypatch):
                   all2all_backend="allgather_reducescatter")
     moe = NS(moe_parallel_config=parallel, num_local_experts=2, num_experts=4,
              experts_per_token=2, activation="silu", is_act_and_mul=True,
-             moe_backend="aiter")
+             moe_backend="aiter", in_dtype=torch.bfloat16)
     monkeypatch.setattr(packed, "get_current_vllm_config_or_none", lambda: None)
     monkeypatch.setattr(packed.lifecycle, "check_health", lambda: None)
+    return packed, moe
+
+
+@pytest.mark.parametrize("limit,supported", [(None, False), (6.5, True), (10, True), (6.5, False)])
+def test_packed_aiter_passes_swiglu_limit_to_provider(packed_ep, monkeypatch, limit, supported):
+    import sys
+    from types import SimpleNamespace as NS
+    from unittest.mock import create_autospec
+
+    import torch
+
+    packed, moe = packed_ep
+    moe.swiglu_limit = limit
+    method = packed.SlimQuantPackedAiterExperts(moe)
+    provider = create_autospec(
+        (lambda *args, gemm1_limit=None, **kwargs: None) if supported else
+        (lambda *args, swiglu_limit=None, **kwargs: None)
+    )
+    monkeypatch.setitem(sys.modules, "aiter", NS(QuantType=NS(per_Token=object())))
+    monkeypatch.setitem(sys.modules, "aiter.fused_moe", NS(fused_moe=provider))
+    monkeypatch.setitem(sys.modules, "aiter.fused_moe_layout", NS(fused_moe_prepare_weights=object()))
+    if limit is not None and not supported:
+        with pytest.raises(RuntimeError, match="gemm1_limit"):
+            method.prepare()
+        return
+    method.prepare()
+    method._rejected_prefill_rows = set()
+    prepared = NS(layout="marlin", decision=NS(family="moe_c"))
+    method._prepared = (object(), object(), prepared)
+    layer = NS(_slimquant_geometry=(2, 8, 4), _slimquant_ready=True, swiglu_limit=limit,
+               expert_map=torch.tensor([-1, -1, 0, 1], dtype=torch.int32))
+    x = NS(is_cuda=True, dtype=moe.in_dtype, ndim=2, shape=(1, 8), is_contiguous=lambda: True)
+    monkeypatch.setattr(packed, "prepare_packed_provider_inputs", lambda *args: args)
+    method.apply(layer, x, torch.ones(1, 2), torch.tensor([[2, 3]], dtype=torch.int32))
+    provider.assert_called_once()
+    kwargs = provider.call_args.kwargs
+    if limit is None:
+        assert "gemm1_limit" not in kwargs
+    else:
+        assert type(kwargs["gemm1_limit"]) is float and kwargs["gemm1_limit"] == limit
+
+
+def test_packed_aiter_rejects_inconsistent_clamp_before_allocation(packed_ep):
+    import torch
+
+    packed, moe = packed_ep
+    moe.swiglu_limit = 6.5
+    layer = torch.nn.Module()
+    layer.swiglu_limit = 7.0
+    with pytest.raises(ValueError, match="swiglu_limit"):
+        packed.SlimQuantPackedAiterExperts(moe).create_weights(layer, 2, 8, 4, torch.bfloat16)
+    assert not list(layer.parameters())
+
+
+@pytest.mark.parametrize("limit", [0, -1, float("nan"), float("inf"), True, False])
+def test_packed_aiter_rejects_invalid_swiglu_limit(packed_ep, limit):
+    packed, moe = packed_ep
+    moe.swiglu_limit = limit
+    with pytest.raises(ValueError, match="swiglu_limit"):
+        packed.SlimQuantPackedAiterExperts(moe)
+
+
+@pytest.mark.parametrize("name", ["swiglu_alpha", "swiglu_beta", "activation_situ_beta",
+                                  "activation_situ_linear_beta"])
+def test_packed_aiter_clamp_does_not_enable_other_overrides(packed_ep, name):
+    packed, moe = packed_ep
+    moe.swiglu_limit = 6.5
+    setattr(moe, name, 0.5)
+    with pytest.raises(ValueError, match="Packed SlimQuant requires"):
+        packed.SlimQuantPackedAiterExperts(moe)
+
+
+def test_packed_aiter_ep_loads_global_shards_into_local_slots(packed_ep):
+    import torch
+
+    packed, moe = packed_ep
     method = packed.SlimQuantPackedAiterExperts(moe)
     layer = torch.nn.Module()
     layer.register_buffer("expert_map", torch.tensor([-1, -1, 0, 1], dtype=torch.int32))
@@ -837,3 +915,105 @@ def test_packed_aiter_dp_requires_core_expert_dispatch(dp_size, use_ep, backend,
     else:
         with pytest.raises(ValueError, match="Packed SlimQuant requires"):
             SlimQuantPackedAiterExperts(moe)
+
+
+def _w4_dir_mapper(**overrides):
+    from hcu_vllm_das.slimquant import SlimQuantConfig
+
+    raw = dict(quant_method="slimquant_w4a8", w4_dir=True, weight_bits=4, sym=True, group_size=-1)
+    return SlimQuantConfig({**raw, **overrides}).get_checkpoint_weight_mapper()
+
+
+@pytest.mark.parametrize("proj", ["gate_proj", "up_proj", "down_proj", "w1", "w2", "w3"])
+def test_w4_dir_preserves_all_signed_codes_and_channel_values(proj):
+    import torch
+
+    mapper = _w4_dir_mapper()
+    prefix = f"model.layers.3.mlp.experts.12.{proj}"
+    packed = torch.arange(256, dtype=torch.uint8).reshape(4, 64)
+    scales = torch.tensor([[2**-20], [0.003], [0.125], [1.25]], dtype=torch.float16)
+    source = [(prefix + ".scales", scales), (prefix + ".qweight", packed)]
+    converted = dict(mapper.apply(iter(source)))
+    weight, scale = converted[prefix + ".weight"], converted[prefix + ".weight_scale"]
+    assert weight.dtype == torch.int8 and weight.shape == packed.shape
+    assert scale.dtype == torch.float32 and torch.equal(scale, scales.float() / 16)
+    # Decode the checkpoint low-first and the kernel's shifted INT8 lanes independently.
+    expected = torch.tensor([((byte >> shift) + 8) % 16 - 8
+                             for byte in range(256) for shift in (0, 4)]).reshape(4, 128)
+    shifted = torch.stack((weight & -16, weight << 4), dim=-1).flatten(-2)
+    assert torch.equal(shifted * scale, expected * scales.float())
+    assert torch.equal(packed.flatten(), torch.arange(256, dtype=torch.uint8))
+    replay = dict(mapper.apply(iter(converted.items())))
+    assert replay.keys() == converted.keys()
+    assert all(replay[k] is v for k, v in converted.items())
+
+
+def test_w4_dir_preserves_unrelated_weights_and_core_ignores():
+    import torch
+    from hcu_vllm_das.slimquant import SlimQuantConfig
+
+    tensor = torch.ones(2, 1, dtype=torch.uint8)
+    other = [(f"model.mlp.{name}", tensor) for name in (
+        "shared_experts.gate_proj.qweight", "experts.alias.up_proj.scales",
+        "experts.2.down_proj.weight", "experts.2.gate_proj.weight_scale",
+    )]
+    ignored = ("model.mlp.experts.2.down_proj.g_idx", tensor)
+    assert list(_w4_dir_mapper().apply(iter([ignored, *other]))) == other
+    plain = SlimQuantConfig(checkpoint_config(legacy=True)).get_checkpoint_weight_mapper()
+    raw = ("model.mlp.experts.2.down_proj.qweight", tensor)
+    assert list(plain.apply(iter([ignored, raw]))) == [raw]
+
+
+@pytest.mark.parametrize("suffix,dtype,shape", [
+    ("qweight", "int8", (2, 4)), ("qweight", "uint8", (2, 2, 4)),
+    ("scales", "float32", (2, 1)), ("scales", "float16", (2, 2)),
+    ("scales", "float16", (2,)),
+])
+def test_w4_dir_rejects_malformed_expert_tensor(suffix, dtype, shape):
+    import torch
+
+    name = f"model.mlp.experts.2.down_proj.{suffix}"
+    tensor = torch.ones(shape, dtype=getattr(torch, dtype))
+    with pytest.raises(ValueError):
+        list(_w4_dir_mapper().apply(iter([(name, tensor)])))
+
+
+@pytest.mark.parametrize("invalid", [
+    {"group_size": 128}, {"sym": False}, {"sym": 1}, {"weight_bits": 8},
+])
+def test_w4_dir_rejects_incompatible_declaration(invalid):
+    with pytest.raises(ValueError, match="w4_dir"):
+        _w4_dir_mapper(**invalid)
+
+
+@pytest.mark.parametrize("invalid", [[-1], [True], ["4"], 3, "2,4"])
+def test_invalid_int8_expert_layers(invalid):
+    with pytest.raises(ValueError, match="moe_int8_layers"):
+        _w4_dir_mapper(moe_int8_layers=invalid)
+
+
+def test_mixed_expert_layers_follow_config_and_preserve_int8(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    import torch
+    from hcu_vllm_das import slimquant, slimquant_packed_aiter
+
+    class Experts:
+        moe_config = NS(moe_backend="aiter")
+
+    monkeypatch.setattr(slimquant, "RoutedExperts", Experts)
+    monkeypatch.setattr(slimquant, "CompressedTensorsW8A8Int8MoEMethod", lambda *a: "int8")
+    monkeypatch.setattr(slimquant, "UnquantizedFusedMoEMethod", lambda *a: "ignored")
+    w4 = NS(prepare=lambda: None)
+    monkeypatch.setattr(slimquant_packed_aiter, "SlimQuantPackedAiterExperts", lambda cfg: w4)
+    prefix = "model.layers.7.mlp.experts"
+    config = slimquant.SlimQuantConfig(dict(w4_dir=True, weight_bits=4, sym=True, group_size=-1,
+                                             moe_int8_layers=[2, 7, 14], ignore=[prefix]))
+    assert config.get_quant_method(Experts(), prefix) == "ignored"
+    assert config.get_quant_method(Experts(), "model.layers.2.mlp.experts") == "int8"
+    draft = "model.layers.14.mtp_block.mlp.experts"
+    assert config.get_quant_method(Experts(), draft) == "int8"
+    assert config.get_quant_method(Experts(), "model.layers.12.mlp.experts") is w4
+    weights = [(draft + ".2.w1.weight", torch.ones(3, 4, dtype=torch.int8)),
+               (draft + ".2.w1.weight_scale", torch.ones(3, 1, dtype=torch.float32))]
+    assert list(config.get_checkpoint_weight_mapper().apply(iter(weights))) == weights

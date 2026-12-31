@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import re
+
 import torch
 from compressed_tensors.quantization import QuantizationArgs
 from torch import nn
@@ -26,6 +28,29 @@ from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
     should_ignore_layer,
 )
 from vllm.model_executor.utils import is_weights_pre_processed
+
+
+_DIRECT_EXPERT = re.compile(r"(?:^|\.)experts\.\d+\.[^.]+\.(qweight|scales)$")
+
+
+def _canonical_experts(weights):
+    """Normalize direct signed INT4 storage before Core maps expert shards."""
+    for name, value in weights:
+        match = _DIRECT_EXPERT.search(name)
+        if not match:
+            yield name, value
+            continue
+        prefix = name[:match.start(1)]
+        if match[1] == "qweight":
+            if value.dtype != torch.uint8 or value.ndim != 2:
+                raise ValueError(f"Expected a packed uint8 expert matrix for {name}")
+            # Both formats use two's complement. Only the nibble order differs.
+            yield prefix + "weight", ((value >> 4) | (value << 4)).view(torch.int8)
+        else:
+            if value.dtype != torch.float16 or value.ndim != 2 or value.shape[1] != 1:
+                raise ValueError(f"Expected a float16 per-channel expert scale for {name}")
+            # Canonical SlimQuant scales describe a nibble shifted left by four.
+            yield prefix + "weight_scale", value.float() / 16
 
 
 def unpack_signed_int4(packed: torch.Tensor) -> torch.Tensor:
@@ -176,6 +201,19 @@ class SlimQuantConfig(CompressedTensorsConfig):
         # explicit ignores retained. A present but incomplete mixed_precision
         # map must still fail the declared-format checks below.
         self.legacy_format = "mixed_precision" not in config
+        int8_layers = config.get("moe_int8_layers")
+        if int8_layers is not None and (
+            not isinstance(int8_layers, (list, tuple))
+            or any(type(i) is not int or i < 0 for i in int8_layers)
+        ):
+            raise ValueError("SlimQuant moe_int8_layers must contain nonnegative layer indices")
+        self._int8_expert_layers = frozenset(int8_layers or ())
+        self._direct_int4 = (self.expert_format[1] == 4 and config.get("w4_dir") is True)
+        if self._direct_int4 and not (
+            config.get("weight_bits") == 4 and config.get("group_size") == -1
+            and config.get("sym") is True
+        ):
+            raise ValueError("SlimQuant w4_dir requires symmetric per-channel INT4")
         if self.legacy_format:
             self.expert_modules = []
             self.dense_modules = []
@@ -246,6 +284,14 @@ class SlimQuantConfig(CompressedTensorsConfig):
     @classmethod
     def get_config_filenames(cls):
         return []
+
+    def get_checkpoint_weight_mapper(self):
+        from vllm.model_executor.models.utils import WeightsMapper
+
+        mapper = super().get_checkpoint_weight_mapper()
+        if self._direct_int4:
+            mapper |= WeightsMapper(weights_transforms=[_canonical_experts])
+        return mapper
 
     def apply_vllm_mapper(self, mapper):
         super().apply_vllm_mapper(mapper)
@@ -332,7 +378,13 @@ class SlimQuantConfig(CompressedTensorsConfig):
                 self._matches(name, self.expert_modules) for name in projections
             ):
                 raise ValueError(f"Undeclared SlimQuant expert group {prefix!r}")
-            if self.expert_format[1] == 8:
+            # The serialized INT8 layers already have canonical weight and
+            # weight_scale tensors. Resolve the group before selecting W4A8.
+            from vllm.model_executor.models.utils import extract_layer_index
+
+            if self.expert_format[1] == 8 or (
+                self._int8_expert_layers and extract_layer_index(prefix) in self._int8_expert_layers
+            ):
                 return CompressedTensorsW8A8Int8MoEMethod(
                     self.weight_quant, self.input_quant, layer.moe_config
                 )

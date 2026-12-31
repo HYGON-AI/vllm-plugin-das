@@ -25,6 +25,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
     CompressedTensorsW8A8Fp8MoEMethod,
 )
 
+from hcu_vllm_das.environment import optional_custom_ops_allowed
 from hcu_vllm_das.moe import aiter_fp8 as common
 
 logger = init_logger(__name__)
@@ -201,6 +202,16 @@ class Qwen4ChannelConfig(CompressedTensorsConfig):
     def get_quant_method(self, layer, prefix):
         if not isinstance(layer, RoutedExperts):
             return super().get_quant_method(layer, prefix)
+        # A promoted Linear target would let the Qwen4 method claim this
+        # layer before the base CT selector can see stacked overrides.
+        if (getattr(self, "_qwen4_channel_fp8", False) and optional_custom_ops_allowed()
+                and _is_channel_fp8_scheme(self.target_scheme_map.get("Linear"), self.quant_format)):
+            from ..quantization.ct_aiter_fp8 import resolved_expert_config
+
+            resolved = resolved_expert_config(self, layer, prefix)
+            if resolved is not None:
+                scoped, scheme = resolved
+                return scoped._expert_method(layer, prefix, [scheme])
         schemes = [
             self.get_scheme_dict(layer, f"{prefix}.{expert}.{projection}")
             for expert in range(layer.moe_config.num_logical_experts)
@@ -212,7 +223,7 @@ class Qwen4ChannelConfig(CompressedTensorsConfig):
     def _expert_method(self, layer, prefix, schemes):
         # Dense FP8 targets do not imply that routed experts use FP8 as well.
         # Let Core retain dispatch (and validation) for every other scheme.
-        if not self._qwen4_channel_fp8 or not all(
+        if not self._qwen4_channel_fp8 or not optional_custom_ops_allowed() or not all(
             _is_channel_fp8_scheme(s, self.quant_format) for s in schemes
         ):
             return super().get_quant_method(layer, prefix)
