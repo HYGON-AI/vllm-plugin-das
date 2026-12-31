@@ -37,9 +37,11 @@ trigger to `pull_request_target`, expose secrets or alter repository settings.
   these jobs too; this is an explicit security exception, not a skipped test.
 
 ARC uses `HCU_CI_IMAGE_V0281` for all jobs when set. Otherwise the workflow
-pins the existing v0.28.1rc1 image for static, gfx936 and isolated jobs.
-Only gfx938 ARC jobs use the 20261215 v0.28.1 image with DeepGEMM g793351
-to avoid the masked FP8 accuracy regression in g4e2ded. The exact digests
+pins the existing v0.28.1rc1 image for static, gfx936 contract and isolated jobs.
+The gfx938 ARC jobs and `accuracy-gfx936` use the 20261215 v0.28.1 image.
+It provides DeepGEMM g793351 for masked FP8 and Triton g5b2482 for the
+packaged gfx936 launchers. The gfx936 accuracy job also builds the vision
+LayerNorm library before installing the plugin. The exact digests
 are maintained in `.github/workflows/_hcu-pr-ci-k8s.yml`.
 If the override specifies a tag, a CPU job resolves it via the internal registry's
 manifest API and verifies its SHA256 against `Docker-Content-Digest`. Only the
