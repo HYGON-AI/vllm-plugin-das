@@ -19,8 +19,12 @@
 
 active=3 的补充筛选为 TPOT 8.798 ms、P99 9.060 ms、输出吞吐 2549.13 tok/s。它既未达到 6.67 ms，吞吐也低于 active=8，因此不纳入两个目标档位。
 
+补充检查了 active=4。在 C64 下为 TPOT 8.685 ms、P99 9.082 ms、输出吞吐 3121.23 tok/s，在 C128 下为 TPOT 8.788 ms、P99 9.222 ms、输出吞吐 1842.62 tok/s。它没有达到 6.67 ms，且在相同短回放口径下明显低于 active=8 的输出吞吐，因此不作为 10 ms 档配置。active=4 的结果只用于并发曲线判断，不能替代客户正式长上下文数据。
+
 active=2 下把 activation workers 从 64 降为 32 的补测为 TPOT 6.520 ms、P99 6.837 ms、输出吞吐 2322.20 tok/s，略差于 workers=64 的 6.508 ms 和 2327.35 tok/s，因此 6.67 ms 档仍使用 workers=64。
 
 恢复 active=8 后的最新 C128 热态两轮为 9.552 ms / 5445.1 tok/s 和 9.448 ms / 5544.9 tok/s，波动约 1.8%，与此前热态区间一致，当前仍保留 active=8 作为 10 ms 档配置。
 
 workers=64、active=8 下 GEMM hint=64 两轮为 9.484 ms / 5517.0 tok/s 和 9.449 ms / 5554.5 tok/s，没有超过 hint=16 的稳定结果，已恢复 hint=16。
+
+当前 127 服务复核结果为运行中且健康，launch.json 中保持 `HCU_HY4_FLASH_LL_ACTIVATION_WORKERS=64`、`HCU_HY4_FLASH_LL_GEMM_HINT=16`、`HIP_GRAPH_ACCUMULATE_DISPATCH=0`。本文所有短回放均为工程筛选数据，TPM/card 只能按短回放输出速率折算，不能当作客户 256K/1M 正式达成率。
