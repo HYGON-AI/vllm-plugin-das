@@ -360,13 +360,17 @@ def test_channel_int8_indexer_scale():
     assert name + "_inv" not in dict(model.named_parameters())
 
 
-def test_channel_int8_mtp_scale():
-    draft = candidate.DeepSeekV4MTP.__new__(candidate.DeepSeekV4MTP)
-    torch.nn.Module.__init__(draft)
-    draft.quant_config = _ct_config()
+def _mtp_draft(quant, monkeypatch):
+    def init(self, *, vllm_config, prefix):
+        torch.nn.Module.__init__(self)
+        self.quant_config = vllm_config.quant_config
+        self.model = torch.nn.Module()
+        self.model.layers = torch.nn.ModuleDict()
+
+    monkeypatch.setattr(candidate.core_mtp.DeepSeekV4MTP, "__init__", init)
+    draft = candidate.DeepSeekV4MTP(vllm_config=SimpleNamespace(quant_config=quant))
     draft.config = SimpleNamespace(num_hidden_layers=4, num_nextn_predict_layers=1,
                                    n_routed_experts=8, model_type="deepseek_v4")
-    draft.model = torch.nn.Module()
     draft.model.mtp_start_layer_idx = 4
     draft.model.num_mtp_layers = 1
     layer = torch.nn.Module()
@@ -374,12 +378,50 @@ def test_channel_int8_mtp_scale():
     layer.mtp_block = torch.nn.Module()
     layer.mtp_block.ffn = torch.nn.Module()
     layer.mtp_block.ffn.use_mega_moe = False
+    return draft, layer
+
+
+def test_channel_int8_mtp_scale(monkeypatch):
+    draft, layer = _mtp_draft(_ct_config(), monkeypatch)
     layer.e_proj = torch.nn.Module()
     layer.e_proj.weight_scale = torch.nn.Parameter(torch.zeros(4, 1), requires_grad=False)
     values = torch.arange(4).float().view(-1, 1)
     loaded = draft.load_weights(iter([("mtp.0.e_proj.scale", values)]))
     assert loaded == {"model.layers.4.e_proj.weight_scale"}
     torch.testing.assert_close(layer.e_proj.weight_scale, values)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("provider", ["fp8", "mixed", "native"])
+def test_mtp_merged_attention_scales(monkeypatch, provider, reverse):
+    from vllm.model_executor import parameter as parameter_owner
+    from vllm.model_executor.layers.linear import MergedColumnParallelLinear
+
+    if provider == "fp8":
+        from hcu_vllm_das.quantization.dsv4_channel_fp8 import HcuDSV4ChannelFP8Config as Config
+    elif provider == "mixed":
+        from hcu_vllm_das.quantization.dsv4_slimquant import HcuDSV4SlimQuantConfig as Config
+
+    quant = None if provider == "native" else Config.__new__(Config)
+    draft, layer = _mtp_draft(quant, monkeypatch)
+    assert draft._hcu_channel_scales is (provider != "native")
+    monkeypatch.setattr(parameter_owner, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(parameter_owner, "get_tensor_model_parallel_world_size", lambda: 1)
+    layer.mtp_block.attn = torch.nn.Module()
+    linear = MergedColumnParallelLinear(16, [8, 4], bias=False, disable_tp=True)
+    layer.mtp_block.attn.fused_wqa_wkv = linear
+    scales = parameter_owner.ChannelQuantScaleParameter(
+        data=torch.zeros(12, 1), output_dim=0, weight_loader=linear.weight_loader_v2,
+    )
+    suffix = "weight_scale_inv" if provider == "native" else "weight_scale"
+    linear.register_parameter(suffix, scales)
+    before = dict(draft.named_parameters())
+    values = torch.arange(1, 13).float().view(-1, 1)
+    shards = [("mtp.0.attn.wq_a.scale", values[:8]), ("mtp.0.attn.wkv.scale", values[8:])]
+    loaded = draft.load_weights(reversed(shards) if reverse else iter(shards))
+    assert loaded == {f"model.layers.4.mtp_block.attn.fused_wqa_wkv.{suffix}"}
+    torch.testing.assert_close(scales, values)
+    assert dict(draft.named_parameters()) == before
 
 
 @pytest.mark.parametrize("shape", [(1, 4, 16), (7, 4, 16), (0, 4, 16), (3, 16)])
