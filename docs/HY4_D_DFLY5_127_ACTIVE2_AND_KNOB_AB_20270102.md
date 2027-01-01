@@ -59,6 +59,7 @@ C16 的 P99 TPOT 为 7.13/6.94 ms，客户文档的门槛定义是 mean TPOT，�
 | NUMA 绑定全 0 | 9.564 ms | 5454.65 tok/s | 无收益，移除 |
 | NUMA 绑定 0,0,0,0,1,1,1,1 | 9.521 ms | 5493.03 tok/s | 未超过基准，移除 |
 | `HY41_D8_LOCAL_SUM=0` | 9.508 ms | 5489.90 tok/s | 略差于基线，恢复 1 |
+| `GPU_MAX_HW_QUEUES=2` | 9.465/9.497 ms | 5525.12/5512.69 tok/s | 无稳定收益，恢复 4 |
 
 127 当前已恢复到未绑定 NUMA、`GEMM_HINT=16`、`ACTIVATION_WORKERS=64`、`DG_W4A8_MLS_DECODE_GRID=128`、异步调度的稳定配置。
 
