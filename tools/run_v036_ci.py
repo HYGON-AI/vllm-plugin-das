@@ -134,6 +134,11 @@ EXTERNAL_INPUTS = {
 def selected_files(tier, environment):
     """External assets are opt-in. Invalid configured paths must still fail."""
     files = test_files(tier)
+    if tier == 'source' and environment.get('HCU_ADAPTER_SOURCE_ROOT'):
+        # Catch missing installer fixtures before scheduling the installed tier.
+        files = [*files,
+                 'tests/vllm036/test_extension.py::test_activation_accepts_the_vllm_036_release_line',
+                 'tests/vllm036/test_extension.py::test_repeated_and_concurrent_activation_registers_capability_once']
     if tier == 'source' and environment.get('HY4_PD_PROXY_PATH'):
         files = [*files, 'tests/vllm036/test_hy4_standard_pd_proxy.py']
     for name, key in EXTERNAL_INPUTS.items():

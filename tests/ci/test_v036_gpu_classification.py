@@ -403,6 +403,13 @@ class HardwareClassificationTests(unittest.TestCase):
                 self.assertEqual(files.count(path), 1)
                 self.assertNotIn(path, other)
 
+    def test_activation_preflight_keeps_full_installed_suite(self):
+        fixture = 'tests/vllm036/test_extension.py'
+        source = runner.selected_files('source', {'HCU_ADAPTER_SOURCE_ROOT': 'target-adapter'})
+        self.assertIn(fixture + '::test_activation_accepts_the_vllm_036_release_line', source)
+        self.assertIn(fixture, runner.test_files('portable'))
+        self.assertFalse(any(node.startswith(fixture) for node in runner.selected_files('source', {})))
+
     def test_external_assets_require_explicit_inputs(self):
         expected = {
             'HY4_PD_PROXY_PATH': {'source', 'portable'},
