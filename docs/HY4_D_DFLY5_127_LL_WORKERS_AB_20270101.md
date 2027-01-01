@@ -1,0 +1,14 @@
+# HY4.1-Flash D DP8/EP8 激活量化 workers A/B
+
+测试节点为 127（gfx938，96 GiB/card），服务为 DP8+EP8、DFly5、FULL_AND_PIECEWISE，固定 `HIP_GRAPH_ACCUMULATE_DISPATCH=0`。客户端使用短 prompt 工程回放，160 个请求、并发 128、每请求 1200 个输出 token。该回放用于算子参数筛选，不能替代客户长上下文正式档。
+
+基准组合是 `HCU_HY4_FLASH_LL_ACTIVATION_WORKERS=16`、`HCU_HY4_FLASH_LL_GEMM_HINT=16`。已有热态基线约为 9.569 ms 和 5360 tok/s。
+
+| activation workers | GEMM hint | TPOT ms | 输出 tok/s | 结果 |
+|---:|---:|---:|---:|---|
+| 32 | 16 | 9.489 / 9.446 | 5499.7 / 5547.2 | 稳定提升 |
+| 64 | 16 | 9.418 / 9.436 | 5573.1 / 5545.8 | 当前最优 |
+| 128 | 16 | 9.510 | 5487.2 | 退化 |
+| 64 | 32 | 9.548 | 5473.8 | 退化，停止 |
+
+因此 127 当前保留 `activation workers=64`、`GEMM hint=16`。workers=64 相对 workers=16 的两轮均值约降低 0.142 ms，输出吞吐约提升 3.7%。后续正式指标仍需按客户脚本和真实 256K/1M 输入复测，不能把短回放百分比直接写成客户达成率。
