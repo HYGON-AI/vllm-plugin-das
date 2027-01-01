@@ -28,3 +28,5 @@ active=2 下把 activation workers 从 64 降为 32 的补测为 TPOT 6.520 ms�
 workers=64、active=8 下 GEMM hint=64 两轮为 9.484 ms / 5517.0 tok/s 和 9.449 ms / 5554.5 tok/s，没有超过 hint=16 的稳定结果，已恢复 hint=16。
 
 当前 127 服务复核结果为运行中且健康，launch.json 中保持 `HCU_HY4_FLASH_LL_ACTIVATION_WORKERS=64`、`HCU_HY4_FLASH_LL_GEMM_HINT=16`、`HIP_GRAPH_ACCUMULATE_DISPATCH=0`。本文所有短回放均为工程筛选数据，TPM/card 只能按短回放输出速率折算，不能当作客户 256K/1M 正式达成率。
+
+在服务恢复后的再次热态复核中，C128、160 请求、每请求 1200 输出 token 全部成功，TPOT 为 9.575 ms，P99 为 9.815 ms，输出速率为 5439.17 tok/s。该轮用于确认服务状态，不替换此前 9.418--9.436 ms 的最佳热态记录。
