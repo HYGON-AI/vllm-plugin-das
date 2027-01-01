@@ -315,7 +315,10 @@ Track its origin even if both classes share a scheme object. Check a direct
 `gate_up_proj` or `w13` rule first. For a split match inspect gate, up and
 down (`w1`, `w3`, `w2`) separately. Core's fused lookup returns the first
 component. Reject missing shards, mixed widths such as 8/4/8 and partial
-ignores before registering weights. Skip shadowed rules. Run
+ignores before registering weights. Reuse a fused lookup only within one
+layer, including a miss. Still check both shards and all numbered overrides.
+When custom ops are off, delegate before scanning experts. Disabling just
+FP8 must leave packed W4A8 dispatch available. Run
 `python -m pytest -q tests/vllm036/test_ct_aiter_fp8.py tests/vllm036/test_qwen4_ct_w4a8.py`.
 
 #### Packed channel W4A8

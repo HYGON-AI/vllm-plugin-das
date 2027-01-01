@@ -463,13 +463,39 @@ def test_stacked_rule_precedes_linear_expert_default(case, previous_layer, rule)
         assert quant.get_quant_method(case.layer, PREFIX) == "Core"
 
 
-def test_qwen4_fp8_respects_master_rollback(case, monkeypatch):
-    from hcu_vllm_das.qwen4 import fp8_moe
+@pytest.mark.parametrize("packed", [True, False])
+def test_qwen4_fp8_respects_master_rollback(case, monkeypatch, packed):
+    from hcu_vllm_das.qwen4 import fp8_moe, w4a8_moe
 
-    quant = fp8_moe._copy_config(case.config, case.quant, fp8_moe.Qwen4ChannelConfig,
-                                 channel_fp8=True).quant_config
+    cls = w4a8_moe.Qwen4PackedConfig if packed else fp8_moe.Qwen4ChannelConfig
+    quant = fp8_moe._copy_config(case.config, case.quant, cls, channel_fp8=not packed).quant_config
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
-    assert quant.get_quant_method(case.layer, PREFIX) == "Core"
+    with patch.object(quant, "get_scheme_dict", wraps=quant.get_scheme_dict) as lookup:
+        assert quant.get_quant_method(case.layer, PREFIX) == "Core"
+        lookup.assert_not_called()
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_stacked_fused_lookup_shared_only_within_layer(case, monkeypatch, explicit):
+    fused = f"{PREFIX}.gate_up_proj"
+    targets = [fused] if explicit else [f"{PREFIX}.gate_proj", f"{PREFIX}.up_proj"]
+    quant = _expert_config(case, [*targets, f"{PREFIX}.down_proj"])
+    quant.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+    lookups = []
+    original = CT.get_scheme_dict
+
+    def record(self, layer, name):
+        if name == fused:
+            lookups.append(bool(self.packed_modules_mapping))
+        return original(self, layer, name)
+
+    monkeypatch.setattr(CT, "get_scheme_dict", record)
+    assert type(quant.get_quant_method(case.layer, PREFIX)) is fp8.CTChannelFp8Method
+    # One direct rule and one packed ignore check, even on a fused miss.
+    assert lookups == [False, True]
+    quant.ignore = [f"{PREFIX}.up_proj"]
+    with pytest.raises(ValueError, match="uniform|shards"):
+        quant.get_quant_method(case.layer, PREFIX)
 
 
 @pytest.mark.parametrize("owner", ["ct", "qwen4", "qwen4-mtp"])

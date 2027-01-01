@@ -200,11 +200,11 @@ def _is_channel_fp8_scheme(scheme, quant_format):
 
 class Qwen4ChannelConfig(CompressedTensorsConfig):
     def get_quant_method(self, layer, prefix):
-        if not isinstance(layer, RoutedExperts):
+        if not isinstance(layer, RoutedExperts) or not optional_custom_ops_allowed():
             return super().get_quant_method(layer, prefix)
         # A promoted Linear target would let the Qwen4 method claim this
         # layer before the base CT selector can see stacked overrides.
-        if (getattr(self, "_qwen4_channel_fp8", False) and optional_custom_ops_allowed()
+        if (getattr(self, "_qwen4_channel_fp8", False)
                 and _is_channel_fp8_scheme(self.target_scheme_map.get("Linear"), self.quant_format)):
             from ..quantization.ct_aiter_fp8 import resolved_expert_config
 
@@ -223,11 +223,11 @@ class Qwen4ChannelConfig(CompressedTensorsConfig):
     def _expert_method(self, layer, prefix, schemes):
         # Dense FP8 targets do not imply that routed experts use FP8 as well.
         # Let Core retain dispatch (and validation) for every other scheme.
-        if not self._qwen4_channel_fp8 or not optional_custom_ops_allowed() or not all(
+        if not self._qwen4_channel_fp8 or not all(
             _is_channel_fp8_scheme(s, self.quant_format) for s in schemes
         ):
             return super().get_quant_method(layer, prefix)
-        if not schemes or schemes[0] is None or any(s != schemes[0] for s in schemes[1:]):
+        if not schemes or any(s != schemes[0] for s in schemes[1:]):
             raise ValueError("Qwen4 HCU AITER requires identical non-ignored expert schemes")
         if (self.kv_cache_scheme is not None or self.transform_config is not None
                 or self.online_quantization_config is not None

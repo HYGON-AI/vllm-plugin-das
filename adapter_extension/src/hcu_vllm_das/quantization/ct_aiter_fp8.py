@@ -153,9 +153,11 @@ def resolved_expert_config(config, layer, prefix):
 
     def resolve(proj):
         if fused and proj in names[:2]:
-            rule = lookup(f"{prefix}.{fused}", check_shards=bool(shards))
-            if rule is not _MISSING:
-                return rule
+            # Gate and up share the packed check. A miss still needs each shard.
+            if fused not in stacked:
+                stacked[fused] = lookup(f"{prefix}.{fused}", check_shards=bool(shards))
+            if stacked[fused] is not _MISSING:
+                return stacked[fused]
         return projection(prefix, proj)
 
     scheme = _MISSING
