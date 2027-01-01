@@ -18,3 +18,5 @@
 在同一 workers=64、GEMM hint=16 配置下，active=2、C64、200 请求、每请求 1200 token 的补测为 TPOT 6.508 ms，P99 6.696 ms，输出吞吐 2327.35 tok/s。按 8 个 DP rank 折算为约 17,455 TPM/card，约为 110,000 TPM/card 目标的 15.9%。该结果满足平均 TPOT 6.67 ms 档，但 P99 略高于 6.67 ms，仍需按客户正式脚本确认尾延迟口径。
 
 active=3 的补充筛选为 TPOT 8.798 ms、P99 9.060 ms、输出吞吐 2549.13 tok/s。它既未达到 6.67 ms，吞吐也低于 active=8，因此不纳入两个目标档位。
+
+active=2 下把 activation workers 从 64 降为 32 的补测为 TPOT 6.520 ms、P99 6.837 ms、输出吞吐 2322.20 tok/s，略差于 workers=64 的 6.508 ms 和 2327.35 tok/s，因此 6.67 ms 档仍使用 workers=64。
