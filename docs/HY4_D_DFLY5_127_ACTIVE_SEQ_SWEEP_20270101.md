@@ -35,6 +35,10 @@ export D8_CAP=128
 2. 6.67 ms 档固定 `max-active=2`，10 ms 档固定 `max-active=8`，每档只保留单任务运行结果。
 3. HiSparse 暂不接入 DFly5。当前 v0.33 适配明确拒绝 HiSparse 与 DFly 的组合，缺少 owner/stride 和 Graph 回放契约。NUMA 绑定此前在 127 的 A/B 中没有产生稳定收益，先不作为主线。
 
+## Decode grid 复核
+
+把 `DG_W4A8_MLS_DECODE_GRID` 从 128 改成 192 后，C128 的均值为 9.648 ms、输出 5,296.53 tok/s，低于 grid128 的已测 9.559 ms、5,368.91 tok/s。参数已回退到 128。回退后的两轮热态结果为 9.636 ms / 5,302.94 tok/s 和 9.719 ms / 5,269.00 tok/s，10 ms 均值约束仍通过，但存在约 1% 的热态波动。
+
 ## AITER 试验结论
 
 在同一 127 服务上打开 `HCU_AITER_AR=1`、`AITER_AR_MAX_SIZE_MB=8` 后，AITER IPC all-reduce 额外占用启动显存，模型加载阶段出现显存不足，服务未进入健康状态。把 `--gpu-memory-utilization` 从 0.90 降到 0.88 仍不能稳定加载。AITER 已改为显式环境变量 `HY4_ENABLE_AITER_AR=1` 才启用，默认保持关闭。
