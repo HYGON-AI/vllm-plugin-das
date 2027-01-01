@@ -221,6 +221,14 @@ duration includes the partially occupied tail and is reported separately.
 Keep independent USERPTR histories and the capacity guard. Do not change
 the host driver settings.
 
+The expanded replay also supports DP8 global batches 8, 16, 32, 40, and
+48 with the FlashMLA Verify8 page selector and the direct-span INT8
+attention kernel. These use 1, 2, 4, 5, and 6 real requests per rank,
+respectively, with no padding requests. The replay fixture must provide
+those cases and size the independent host and device KV pools for each
+case. Select `msa_selector="flash_mla"`, `M31_VERIFY8_ATTN_IMPL=direct_spans`,
+and `M31_FUSE_ATTN_OUTPUT_QUANT=1` for these sizes.
+
 ```bash
 # Use a fresh fixture mounted at /m31-run with the prepared protocol under runs/package1.
 # The protocol directory contains only Python, the BS128 recipe and qualified plans.
