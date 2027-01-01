@@ -52,6 +52,7 @@ C16 的 P99 TPOT 为 7.13/6.94 ms，客户文档的门槛定义是 mean TPOT，�
 | 修改 | mean TPOT | 输出吞吐 | 结论 |
 |---|---:|---:|---|
 | `HCU_HY4_FLASH_LL_GEMM_HINT=32` | 9.541 ms | 5479.02 tok/s | 退化，恢复 16 |
+| `HCU_HY4_FLASH_LL_ACTIVATION_WORKERS=16` | 9.550 ms | 5461.82 tok/s | 退化，恢复 64 |
 | `HCU_HY4_FLASH_LL_ACTIVATION_WORKERS=32` | 9.545 ms | 5459.86 tok/s | 退化，恢复 64 |
 | `HCU_HY4_FLASH_LL_ACTIVATION_WORKERS=128` | 9.558 ms | 5454.48 tok/s | 退化，恢复 64 |
 | D8 `DG_W4A8_MLS_DECODE_GRID=64` | 10.133 ms | 5164.35 tok/s | 明显退化，恢复 128 |
