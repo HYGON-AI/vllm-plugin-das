@@ -28,6 +28,9 @@ def main():
     parser.add_argument('--synthetic-acceptance-rate', type=float, default=0.70,
                         help='Target accepted draft fraction; DFly5 0.70 maps to length 4.5')
     parser.add_argument('--decode-seqs', type=int, default=8)
+    parser.add_argument('--decode-active-seqs', type=int, choices=range(1, 9), default=None,
+                        help='Maximum concurrently active decode sequences. Use this to tune '
+                             'the DFly graph without changing its captured max_num_seqs.')
     parser.add_argument('--decode-capacity', type=int, choices=[64, 128, 384])
     parser.add_argument('--native-ll-optimizations', action='store_true')
     parser.add_argument('--ll-gemm-hint', type=int, choices=[16, 32, 64, 128], default=64)
@@ -92,7 +95,10 @@ def main():
                VLLM_HOST_IP=opts.node_ip or ('10.243.1.5' if opts.role == 'p' else '10.243.1.6'),
                DEEP_EP_NORMAL_MNVL='1', ROCSHMEM_GDR_DISABLE_XDP='1', GPU_MAX_HW_QUEUES='4',
                HCU_AITER_AR='1', AITER_AR_MAX_SIZE_MB='8', AITER_AR_SMALL_MESSAGE='off',
-               NO_PROXY='*', no_proxy='*', HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
+               NO_PROXY='*', no_proxy='*', HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1',
+               # Required by vLLM 0.33 profiling. Without this, accumulated graph
+               # dispatches can hide kernels and make gaps look like bubbles.
+               HIP_GRAPH_ACCUMULATE_DISPATCH='0')
     env['OMP_NUM_THREADS'] = str(opts.torch_cpu_threads)
     if opts.supernode16:
         env['HIP_VISIBLE_DEVICES'] = ','.join(map(str, range(16)))
@@ -147,6 +153,10 @@ def main():
                 data_parallel_address='127.0.0.1')
     if opts.role == 'd':
         args['max_num_seqs'] = opts.decode_seqs
+        if opts.decode_active_seqs is not None:
+            if opts.decode_active_seqs > opts.decode_seqs:
+                parser.error('--decode-active-seqs cannot exceed --decode-seqs')
+            args['max_num_active_seqs'] = opts.decode_active_seqs
         if opts.decode_seqs > 8:
             args['max_num_batched_tokens'] = args['max_num_scheduled_tokens'] = 72
             args['additional_config']['hy4_flash_ll_capacity'] = 384
@@ -263,6 +273,7 @@ def main():
         return
     state = {'wrapper_pid': os.getpid(), 'role': opts.role, 'replica': opts.replica,
              'verification': opts.verification, 'http_port': base,
+             'decode_active_seqs': opts.decode_active_seqs,
              'synthetic_acceptance_rate_target': (opts.synthetic_acceptance_rate
                  if opts.role == 'd' and opts.verification == 'synthetic' else None),
              'bootstrap_port': base + 1, 'engram_mode': engram_mode, 'argv': argv,
