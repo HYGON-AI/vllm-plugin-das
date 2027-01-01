@@ -33,8 +33,11 @@ def main():
                              'the DFly graph without changing its captured max_num_seqs.')
     parser.add_argument('--decode-capacity', type=int, choices=[64, 128, 384])
     parser.add_argument('--native-ll-optimizations', action='store_true')
-    parser.add_argument('--ll-gemm-hint', type=int, choices=[16, 32, 64, 128], default=64)
-    parser.add_argument('--ll-activation-workers', type=int, choices=[16, 32, 64, 128], default=128)
+    # gfx938 DP8/EP8 D8 A/B selected these values. They are only exported
+    # when --native-ll-optimizations is enabled, so the qualified non-native
+    # and producer paths keep their existing defaults.
+    parser.add_argument('--ll-gemm-hint', type=int, choices=[16, 32, 64, 128], default=16)
+    parser.add_argument('--ll-activation-workers', type=int, choices=[16, 32, 64, 128], default=64)
     parser.add_argument('--prefill-budget', type=int, choices=[8192, 16384, 32768, 40960], default=8192)
     parser.add_argument('--prefill-memory', type=float, choices=(.70, .85), default=None)
     parser.add_argument('--profile-dir', type=Path, default=None)
