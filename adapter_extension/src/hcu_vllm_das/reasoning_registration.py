@@ -7,6 +7,10 @@ _R1 = (
 )
 _PARSERS = {
     "deepseek_r1": (_R1, "PromptReasoningParser"),
+    "deepseek_v3": (
+        ("vllm.reasoning.deepseek_v3_reasoning_parser", "DeepSeekV3ReasoningParser"),
+        "PromptDeepSeekV3ReasoningParser",
+    ),
     "step5": (_R1, "PromptReasoningParser"),
     "hy_v3": (
         ("vllm.reasoning.hy_v3_reasoning_parser", "HYV3ReasoningParser"),
