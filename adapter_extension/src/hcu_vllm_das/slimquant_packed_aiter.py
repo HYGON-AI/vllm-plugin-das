@@ -125,7 +125,7 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
         )
         self._gemm1_alpha, self._gemm1_limit = _packed_activation(moe)
         # ASM may ignore alpha and limit. Enforce the same ABI on IPC restore.
-        if self._gemm1_alpha is not None:
+        if self._gemm1_limit is not None:
             self._layouts = tuple(pair for pair in _PACKED_LAYOUTS if pair[0] in ("moe_c", "triton"))
         unsupported |= any(
             getattr(moe, name, None) is not None

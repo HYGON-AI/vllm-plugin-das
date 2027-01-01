@@ -95,7 +95,11 @@ def test_split_activation_requires_explicit_alpha_abi(moe, monkeypatch):
         packed.SlimQuantPackedAiterExperts(moe).prepare()
 
 
-def test_split_activation_rejects_asm_before_binding_weights(moe, monkeypatch):
+@pytest.mark.parametrize("silu", [False, True])
+def test_clamped_activation_rejects_asm_before_binding_weights(moe, monkeypatch, silu):
+    if silu:
+        moe.activation = MoEActivation.SILU
+        moe.swiglu_alpha = moe.swiglu_beta = None
     method = packed.SlimQuantPackedAiterExperts(moe)
     method._quant_type = object()
     prepared = NS(layout="raw", decision=NS(family="asm", layout="raw"))

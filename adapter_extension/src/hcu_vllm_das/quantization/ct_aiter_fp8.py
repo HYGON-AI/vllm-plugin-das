@@ -28,6 +28,7 @@ from ..moe.packed_reload import require_update_preflight
 from ..slimquant_routes import prepare_packed_provider_inputs
 from . import deepseek_v3_fp8_policy as policy
 from .channel_fp8_linear import is_channel_fp8
+from .packed_names import expert_pair
 
 logger = init_logger(__name__)
 _FP8_WEIGHT_ARCH = "gfx938"
@@ -77,7 +78,7 @@ def _validate_expert_map(moe, expert_map, device, *, check_values=True):
 _MISSING = object()
 
 
-def _expert_rules(config, layer):
+def _expert_rules(config, layer, fused, shards):
     """Keep CT subclass name remapping and ignores in the same lookup."""
     # Core can already have added RoutedExperts on an earlier layer. A real
     # class target takes precedence even if its scheme equals Linear's.
@@ -102,6 +103,9 @@ def _expert_rules(config, layer):
     # Core's packed mapping here so it checks *both* shards, even when the
     # fused name has a direct scheme. Never select a kernel from this probe.
     probe = copy(config)
+    if shards:
+        # Core checks exclusions by leaf key, including after MTP remapping.
+        probe.packed_modules_mapping = {**config.packed_modules_mapping, fused: shards}
     # CT tries paths before class names. Mark the first class match by
     # identity, including when the checkpoint has a class-name regex.
     cls = type(layer).__name__
@@ -136,12 +140,11 @@ def resolved_expert_config(config, layer, prefix):
     """Resolve one fused layer without exposing its Linear default to Core again."""
     names = (layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name)
     projections = tuple(name for name in names if name is not None)
-    query = _expert_rules(config, layer)
+    fused, shards = expert_pair(config.packed_modules_mapping, prefix, *names[:2])
+    query = _expert_rules(config, layer, fused, shards)
     if not projections or query is None:
         return None
     direct, lookup = query
-    fused = {("gate_proj", "up_proj"): "gate_up_proj", ("w1", "w3"): "w13"}.get(names[:2])
-    shards = config.packed_modules_mapping.get(fused) if fused else None
     aliases = dict(zip(names[:2], shards)) if shards and len(shards) == 2 else {}
     stacked = {}
 

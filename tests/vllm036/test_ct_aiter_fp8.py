@@ -323,6 +323,16 @@ def _expert_config(case, targets, *, int8=(), ignore=(), cls=CT):
                                 config_groups=groups, ignore=list(ignore)))
 
 
+def test_parent_qualified_expert_aliases(case):
+    targets = [f"{PREFIX}.{name}" for name in ("w1", "w3", "down_proj")]
+    cfg = _expert_config(case, targets)
+    cfg.packed_modules_mapping = {"experts.gate_up_proj": ["experts.w1", "experts.w3"]}
+    assert type(cfg.get_quant_method(case.layer, PREFIX)) is fp8.CTChannelFp8Method
+    cfg.ignore = [f"{PREFIX}.1.w3"]
+    with pytest.raises(ValueError, match="uniform|conflicting"):
+        cfg.get_quant_method(case.layer, PREFIX)
+
+
 @pytest.mark.parametrize("owner", ["ct", "qwen4-mtp", "glm-tp8"])
 @pytest.mark.parametrize("alias,proj", [("w1", "gate_proj"), ("w3", "up_proj")])
 @pytest.mark.parametrize("rule", ["ignore", "int8", "conflict", "same"])
@@ -393,8 +403,9 @@ def test_packed_expert_checks_both_shards(case, fused, shards, mixed):
 ])
 @pytest.mark.parametrize("ignore", ["none", "gate", "up", "both", "all"])
 @pytest.mark.parametrize("mtp", [False, True])
+@pytest.mark.parametrize("scope", ["", "experts."])
 def test_explicit_fused_target_checks_shard_exclusions(
-        case, fused, gate, up, down, ignore, mtp):
+        case, fused, gate, up, down, ignore, mtp, scope):
     from hcu_vllm_das.qwen4.w4a8_moe import Qwen4PackedConfig
 
     prefix = "mtp.layers.40.mlp.experts" if mtp else PREFIX
@@ -411,7 +422,7 @@ def test_explicit_fused_target_checks_shard_exclusions(
         cfg._mtp_start_layer_idx = 40
         cfg._qwen4_channel_fp8 = True
         cfg._qwen4_pipeline_parallel_size = 1
-    cfg.packed_modules_mapping = {fused: [gate, up]}
+    cfg.packed_modules_mapping = {scope + fused: [scope + gate, scope + up]}
     original = deepcopy((cfg.target_scheme_map, cfg.packed_modules_mapping, cfg.ignore))
     if ignore == "none":
         assert type(cfg.get_quant_method(case.layer, prefix)) is fp8.CTChannelFp8Method

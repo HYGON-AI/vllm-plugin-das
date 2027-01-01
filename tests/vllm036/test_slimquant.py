@@ -562,6 +562,44 @@ def test_numbered_expert_ignore_before_and_after_mapping(numbered_experts, legac
             config.apply_vllm_mapper(WeightsMapper(orig_to_new_prefix={"model.": "tower.model."}))
 
 
+@pytest.mark.parametrize("source", ["ignore", "modules_to_not_convert"])
+@pytest.mark.parametrize("scope", ["", "experts."])
+def test_numbered_expert_alias_exclusion(numbered_experts, source, scope):
+    slimquant, layer, prefix, _ = numbered_experts
+    layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name = "gate_proj", "up_proj"
+    raw = checkpoint_config(True)
+    raw[source] = [f"{prefix}.3.w3"]
+    cfg = slimquant.SlimQuantConfig(raw)
+    cfg.packed_modules_mapping = {scope + "gate_up_proj": [scope + "w1", scope + "w3"]}
+    with pytest.raises(ValueError, match="partially ignored expert"):
+        cfg.get_quant_method(layer, prefix)
+
+
+def test_qualified_module_scopes_are_local_to_packed_parent():
+    from hcu_vllm_das.slimquant import SlimQuantConfig
+
+    raw = checkpoint_config(True)
+    raw["modules_to_not_convert"] = ["mlp.gate_proj", "mlp.up_proj"]
+    cfg = SlimQuantConfig(raw)
+    cfg.packed_modules_mapping = {"mlp.gate_up_proj": ["mlp.gate_proj", "mlp.up_proj"]}
+    assert not cfg.is_quantized_linear("model.layers.0.mlp.gate_up_proj")
+    assert cfg.is_quantized_linear("model.layers.0.other_mlp.gate_up_proj")
+
+
+def test_expert_exclusions_follow_copied_config(numbered_experts):
+    from copy import copy
+
+    slimquant, layer, prefix, names = numbered_experts
+    original = slimquant.SlimQuantConfig(checkpoint_config(True))
+    draft = copy(original)
+    draft.ignore = names.copy()
+    assert draft.get_quant_method(layer, prefix) == "ignored"
+    draft.ignore.pop()
+    with pytest.raises(ValueError, match="partially ignored expert"):
+        draft.get_quant_method(layer, prefix)
+    assert original.get_quant_method(layer, prefix) == "quantized"
+
+
 def test_expert_module_scopes_cover_global_rows_after_remap(numbered_experts):
     from vllm.model_executor.models.utils import WeightsMapper
 
@@ -1449,6 +1487,7 @@ def test_mixed_expert_layers_follow_config_and_preserve_int8(monkeypatch):
     ("low_rank", "int8"),
     ("explicit_all", "int8"),
     ("explicit_fused", "int8"),
+    ("fused_with_shard", "int8"),
     ("fused_partial_ignore", "conflict"),
     ("partial_qkv", "reject"),
     ("quantized_gate", "reject"),
@@ -1464,7 +1503,7 @@ def test_slimquant_kda_method_selection(case, expected):
     branches = ("q_proj", "k_proj", "v_proj", "g_proj", "f_a_proj", "b_proj")
     names = [parent + name for name in branches]
     included = {"explicit_qkv": names[:3], "explicit_all": names, "explicit_fused": [fused],
-                "fused_partial_ignore": [fused],
+                "fused_partial_ignore": [fused], "fused_with_shard": [fused, names[0]],
                 "partial_qkv": names[:2], "quantized_gate": names[:4]}
     raw = checkpoint_config(legacy=case not in included)
     if case in included:

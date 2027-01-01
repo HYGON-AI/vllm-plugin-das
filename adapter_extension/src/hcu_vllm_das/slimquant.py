@@ -42,6 +42,7 @@ from vllm.model_executor.layers.quantization.utils.config_utils import (
 from vllm.model_executor.utils import is_weights_pre_processed
 
 from .quantization.checkpoint_audit import _excluded_module
+from .quantization.packed_names import expert_pair, packed_shards
 
 
 _DIRECT_EXPERT = re.compile(r"(?:^|\.)experts\.\d+\.[^.]+\.(qweight|scales)$")
@@ -386,7 +387,6 @@ class SlimQuantConfig(CompressedTensorsConfig):
 
     def _index_experts(self):
         self._declared_experts = _ExpertRules(self.expert_modules)
-        self._ignored_experts = _ExpertRules(self.ignore, self.modules_to_not_convert)
 
     def _expert_coverage(self, layer, prefix, rules):
         """True for a complete group, False for no matches, None for a partial group."""
@@ -398,8 +398,11 @@ class SlimQuantConfig(CompressedTensorsConfig):
         # An EP rank sees only a subset of the weights, but all ranks must
         # agree on the method before the first expert shard is loaded.
         count = getattr(layer.moe_config, "num_logical_experts", 0)
+        _, shards = expert_pair(self.packed_modules_mapping, prefix, gate, up)
+        aliases = dict(zip((gate, up), shards)) if len(shards) == 2 else {}
         numbered = {
             rules.matches(f"{prefix}.{index}.{projection}")
+            or (projection in aliases and rules.matches(f"{prefix}.{index}.{aliases[projection]}"))
             for index in range(count)
             for projection in (gate, up, down) if projection is not None
         }
@@ -421,30 +424,29 @@ class SlimQuantConfig(CompressedTensorsConfig):
         return self._matches(prefix, self.ignore, self.modules_to_not_convert)
 
     def _matches(self, prefix, patterns, scopes=(), *, layer=None):
-        mapping = self.packed_modules_mapping
         parent, dot, leaf = prefix.rpartition(".")
+        parts = packed_shards(self.packed_modules_mapping, prefix)
         # Some Core loaders only declare the two shards inside load_weights.
         # Keep the inferred mapping local to this merged linear, never the
         # shared config or a same-named standalone checkpoint tensor.
         if (
-            leaf == "gate_up_proj" and leaf not in mapping
+            leaf == "gate_up_proj" and not parts
             and isinstance(layer, MergedColumnParallelLinear)
             and layer.shard_ids == (0, 1)
         ):
-            mapping = {leaf: ["gate_proj", "up_proj"]}
+            parts = ["gate_proj", "up_proj"]
         if scopes:
             if _excluded_module(prefix, scopes):
                 return True
             # Combine the two exclusion sources before Core checks for a
             # partially quantized fused projection. Scopes are literal paths.
-            parts = mapping.get(leaf, ())
             if parts:
                 shards = (parent + dot + part for part in parts)
                 patterns = [*patterns, *(name for name in shards if _excluded_module(name, scopes))]
         return should_ignore_layer(
             prefix,
             ignore=patterns,
-            fused_mapping=mapping,
+            fused_mapping={leaf: parts} if parts else {},
             use_fnmatch=True,
         )
 
@@ -544,7 +546,11 @@ class SlimQuantConfig(CompressedTensorsConfig):
         if isinstance(layer, RoutedExperts):
             if self._ignored(prefix):
                 return UnquantizedFusedMoEMethod(layer.moe_config)
-            ignored = self._expert_coverage(layer, prefix, self._ignored_experts)
+            # Draft configs can remap exclusions after copying the original
+            # config. Read them at layer construction, never in forward.
+            ignored = self._expert_coverage(
+                layer, prefix, _ExpertRules(self.ignore, self.modules_to_not_convert)
+            )
             if ignored:
                 return UnquantizedFusedMoEMethod(layer.moe_config)
             if ignored is None:
