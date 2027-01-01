@@ -16,6 +16,7 @@ from vllm.models.deepseek_v4.amd import (
 
 from ..adapter_api import optional_adapter_module
 from ..dsv4_registration import is_channel_quantization
+from ..mtp_checkpoint import bind_v4_filter
 from ..quantization.dsv4_scale_loader import ChannelScaleParameters, load_channel_scales
 
 
@@ -169,3 +170,6 @@ class DeepSeekV4MTP(ChannelScaleParameters, core_mtp.DeepSeekV4MTP):
         if not self._hcu_channel_scales:
             return super().load_weights(weights)
         return load_channel_scales(self, core_mtp.DeepSeekV4MTP.load_weights, weights)
+
+
+bind_v4_filter(core_mtp, DeepSeekV4MTP)

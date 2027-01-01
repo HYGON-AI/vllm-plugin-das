@@ -17,6 +17,42 @@ def hcu(monkeypatch):
     return platform
 
 
+def test_v4_draft_shards_use_core_filter_and_keep_checkpoint_aliases(tmp_path, monkeypatch, hcu):
+    import torch
+    from safetensors.torch import save_file
+    from vllm.model_executor.model_loader.weight_utils import filter_safetensors_files_by_weight_name
+    from vllm.model_executor.models import utils
+
+    class Draft:
+        config = SimpleNamespace(num_hidden_layers=7, num_nextn_predict_layers=2)
+        model = SimpleNamespace(mtp_start_layer_idx=7, num_mtp_layers=2)
+
+    checkpoint.bind_v4_filter(utils, Draft)
+    unused = Draft().is_unused_checkpoint_weight
+    files = []
+    for i, names in enumerate((
+        ("layers.0.ffn.w1.weight", "model.layers.6.attn.weight_scale"),
+        ("layers.4.ffn.w1.weight", "mtp.0.emb.tok_emb.weight"),
+        ("mtp.1.head.weight", "mtp.1.ffn.w2.weight_scale"),
+        ("model.layers.7.ffn.w1.weight",),
+        ("layers.8.ffn.w3.weight",),
+    )):
+        path = tmp_path / f"{i}.safetensors"
+        save_file({name: torch.ones(1) for name in names}, str(path))
+        files.append(str(path))
+    assert filter_safetensors_files_by_weight_name(files, unused) == files[1:]
+    assert not unused("model.language_model.layers.8.attn.scale")
+    assert not unused("model.mtp.0.head.weight")
+    native = Draft.is_unused_checkpoint_weight
+    checkpoint.bind_v4_filter(utils, Draft)
+    assert Draft.is_unused_checkpoint_weight is native
+    Draft.model.num_mtp_layers = 1
+    assert not unused("layers.1.ffn.w1.weight")
+    Draft.model.num_mtp_layers = 2
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert filter_safetensors_files_by_weight_name(files, unused) == files
+
+
 def test_lazy_activation_preserves_core_ownership_and_master_switch(monkeypatch, hcu):
     watched = {}
     monkeypatch.setattr(checkpoint.post_import, "on_module_loaded", watched.__setitem__)

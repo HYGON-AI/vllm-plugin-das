@@ -464,6 +464,11 @@ the master switch, default graph and long prompts on the installed packages.
   implementation. If a draft lacks the hook, derive eligibility from its
   existing name mapper and the exact weights shared with the target.
   Keep the default loader and the original order of the retained files.
+- For V4 MTP, retain raw `mtp.<index>.*` aliases and compare the surviving
+  absolute layer names with Core. Verify actual safetensors headers as well
+  as the index. Report selected shard sizes separately from measured I/O
+  and time to readiness. A filtered file list alone proves neither speedup
+  nor successful generation.
 - Exercise the split target and draft configurations used by the V2 loader.
   Identify the draft from its own architecture. Follow the Core mapper
   for layer numbering, including when the constructor receives the target

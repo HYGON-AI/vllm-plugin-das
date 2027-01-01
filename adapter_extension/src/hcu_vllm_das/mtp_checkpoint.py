@@ -15,10 +15,7 @@ def _deepseek_candidate(self, name):
             and "embed_tokens" not in name)
 
 
-def _hy_candidate(self, name):
-    # HYV3MTP.load_weights maps these before it checks the layer number.
-    if name in ("model.embed_tokens.weight", "lm_head.weight"):
-        return False
+def _matches_draft_range(self):
     config = getattr(self, "config", None)
     model = getattr(self, "model", None)
     start = getattr(config, "num_hidden_layers", None)
@@ -26,6 +23,21 @@ def _hy_candidate(self, name):
     return (type(start) is int and start > 0 and type(count) is int and count > 0
             and start == getattr(model, "mtp_start_layer_idx", None)
             and count == getattr(model, "num_mtp_layers", None))
+
+
+def _hy_candidate(self, name):
+    # HYV3MTP.load_weights maps these before it checks the layer number.
+    return name not in ("model.embed_tokens.weight", "lm_head.weight") and _matches_draft_range(self)
+
+
+def _v4_candidate(self, name):
+    # Core rewrites mtp.<index>.* inside load_weights. Keep these shards
+    # intact and delegate absolute layer coordinates to Core's classifier.
+    return "mtp." not in name and _matches_draft_range(self)
+
+
+def bind_v4_filter(module, draft):
+    _install_filter(module, draft, _v4_candidate)
 
 
 def _enabled():
