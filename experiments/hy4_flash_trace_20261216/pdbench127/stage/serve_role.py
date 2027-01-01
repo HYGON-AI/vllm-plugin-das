@@ -94,11 +94,15 @@ def main():
     env.update(HIP_VISIBLE_DEVICES=','.join(str(x) for x in range(gpu_start, gpu_start + 8)),
                VLLM_HOST_IP=opts.node_ip or ('10.243.1.5' if opts.role == 'p' else '10.243.1.6'),
                DEEP_EP_NORMAL_MNVL='1', ROCSHMEM_GDR_DISABLE_XDP='1', GPU_MAX_HW_QUEUES='4',
-               HCU_AITER_AR='1', AITER_AR_MAX_SIZE_MB='8', AITER_AR_SMALL_MESSAGE='off',
                NO_PROXY='*', no_proxy='*', HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1',
                # Required by vLLM 0.33 profiling. Without this, accumulated graph
                # dispatches can hide kernels and make gaps look like bubbles.
                HIP_GRAPH_ACCUMULATE_DISPATCH='0')
+    # AITER's IPC all-reduce workspace is a separate memory consumer. On the
+    # 96 GiB DFly deployment it can make model loading fail before KV sizing.
+    # Keep it an explicit experiment instead of silently changing the baseline.
+    if os.environ.get('HY4_ENABLE_AITER_AR') == '1':
+        env.update(HCU_AITER_AR='1', AITER_AR_MAX_SIZE_MB='8', AITER_AR_SMALL_MESSAGE='off')
     env['OMP_NUM_THREADS'] = str(opts.torch_cpu_threads)
     if opts.supernode16:
         env['HIP_VISIBLE_DEVICES'] = ','.join(map(str, range(16)))
