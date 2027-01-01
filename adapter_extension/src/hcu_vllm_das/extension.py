@@ -251,6 +251,7 @@ def activate_extension(context: ExtensionContext) -> None:
                         _import_module("hcu_vllm_das.models.ling_csa.registration").install()
                         _import_module("hcu_vllm_das.models.minimax_m3_kv").install()
                         _import_module("hcu_vllm_das.quantization.mixed_projection").install()
+                        _import_module("hcu_vllm_das.quantization.channel_qkv").install()
                         from .reasoning_registration import install as install_reasoning
 
                         install_reasoning("deepseek_r1")
