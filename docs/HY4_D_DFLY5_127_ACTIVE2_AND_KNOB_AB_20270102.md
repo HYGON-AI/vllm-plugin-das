@@ -68,3 +68,7 @@ C16 的 P99 TPOT 为 7.13/6.94 ms，客户文档的门槛定义是 mean TPOT，�
 1. 6.67 ms 门槛与高吞吐需要分开给出。当前正式可复现的 6.67 ms 组是 active=2、C16，约 2077 tok/s。
 2. 10 ms 组由 active=8、C38 提供最高已验证合格吞吐，约 3366 tok/s。按 8 张卡折算约 25,249 TPM/卡，折算仅用于汇报，原始结果仍以 tok/s 和 mean TPOT 为准。
 3. 本轮尝试的线程、grid、GEMM hint 和 NUMA 绑定均未带来稳定收益，没有保留这些退化设置。
+
+## 2027-01-02 active4 复核
+
+恢复无 profiler 服务后，保持 DP8+EP8、DFly5、256K 和其余环境不变，仅把每个 rank 的 `D8_ACTIVE` 从 2 改为 4。C16 短窗口 40 条请求的 mean TPOT 为 8.68 ms，明显高于 active2 的正式 6.583/6.588 ms 结果，因此没有继续做 active4 的正式 200 条复测，服务已恢复 active2。
