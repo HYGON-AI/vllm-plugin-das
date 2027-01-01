@@ -20,3 +20,5 @@
 active=3 的补充筛选为 TPOT 8.798 ms、P99 9.060 ms、输出吞吐 2549.13 tok/s。它既未达到 6.67 ms，吞吐也低于 active=8，因此不纳入两个目标档位。
 
 active=2 下把 activation workers 从 64 降为 32 的补测为 TPOT 6.520 ms、P99 6.837 ms、输出吞吐 2322.20 tok/s，略差于 workers=64 的 6.508 ms 和 2327.35 tok/s，因此 6.67 ms 档仍使用 workers=64。
+
+恢复 active=8 后的最新 C128 热态两轮为 9.552 ms / 5445.1 tok/s 和 9.448 ms / 5544.9 tok/s，波动约 1.8%，与此前热态区间一致，当前仍保留 active=8 作为 10 ms 档配置。
