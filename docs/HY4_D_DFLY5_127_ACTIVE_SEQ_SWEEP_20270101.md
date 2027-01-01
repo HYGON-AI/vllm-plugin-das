@@ -9,6 +9,7 @@
 | max-active | C | N | 输出长度 | mean TPOT | P90 TPOT | P99 TPOT | 输出 tok/s |
 |---:|---:|---:|---:|---:|---:|---:|---:|
 | 2 | 64 | 200 | 1200 | 6.532 ms | 6.625 ms | 6.777 ms | 1,873.46 |
+| 2 | 64 | 200 | 1200 | 6.503 ms | 6.625 ms | 6.730 ms | 2,334.45 |
 | 4 | 64 | 160 | 600 | 8.685 ms | 8.924 ms | 9.082 ms | 3,121.23 |
 | 4 | 128 | 160 | 600 | 8.788 ms | 9.046 ms | 9.222 ms | 1,842.62 |
 | 8 | 64 | 160 | 600 | 9.584 ms | 9.802 ms | 9.946 ms | 5,309.57 |
@@ -32,3 +33,7 @@ export D8_CAP=128
 1. 用客户 256K 和 1M pdbench 数据，在 C16、C32、C64、C128 上分别跑两轮。
 2. 6.67 ms 档固定 `max-active=2`，10 ms 档固定 `max-active=8`，每档只保留单任务运行结果。
 3. HiSparse 暂不接入 DFly5。当前 v0.33 适配明确拒绝 HiSparse 与 DFly 的组合，缺少 owner/stride 和 Graph 回放契约。NUMA 绑定此前在 127 的 A/B 中没有产生稳定收益，先不作为主线。
+
+## AITER 试验结论
+
+在同一 127 服务上打开 `HCU_AITER_AR=1`、`AITER_AR_MAX_SIZE_MB=8` 后，AITER IPC all-reduce 额外占用启动显存，模型加载阶段出现显存不足，服务未进入健康状态。把 `--gpu-memory-utilization` 从 0.90 降到 0.88 仍不能稳定加载。AITER 已改为显式环境变量 `HY4_ENABLE_AITER_AR=1` 才启用，默认保持关闭。
