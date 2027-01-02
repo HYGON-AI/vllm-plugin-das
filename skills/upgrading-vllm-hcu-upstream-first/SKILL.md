@@ -2952,3 +2952,13 @@ Read the two Git commits and group findings by module and symbol. Conditional im
 - 本地 NVMe 保留默认。两台机器 Qwen3-8B 的 8 线程比预取快 0.01–0.72 秒，35B MoE 换卡后排序会反转。ParaStor 上 8B 预取约 137–140 秒，多线程约 140–185 秒，主机内存足够时优先试顺序读（11–17 秒）。按并发 rank、同时启动实例和最大分片预留主机内存。更换文件系统、存储负载、分片或版本后重测。
 - 区分权重读取、模型初始化、编译、就绪和第一条有效回复。记录实际命中日志、缓存冷热和 HumanEval 32 逐题差异，不能相加重叠阶段或把预取线程耗时当权重耗时。单次最快不改变全局默认。新策略必须通过同一批功能和精度检查。
 - 同配置复用一个服务完成健康检查、短长请求、图回放和精度。不同配置同时占用独立空闲卡，避免共享盘被并发读取压满。多轮同权重且显存充足可复用官方 `vllm preload` 和 `--load-format ipc_cache`。校验命中、禁用静默回退、单列守护进程初始化时间，结束时只回收本作业的服务、守护进程和私有缓存。
+
+### Unified DeepGEMM MegaMoE and shared HCU operators
+
+- For `--moe-backend deep_gemm_mega_moe` outside dedicated DSV4.1 PCP4/8 HT and HY4 EP16 methods, `moe/deepgemm_megamoe.py` provides a model-agnostic `HcuDeepGemmMegaMoEMethod` across CT Channel-FP8, CT Channel-W4A8 and SlimQuant W4A8. On gfx938, W4A8 MLS (`w4a8_mls_enabled_for_config`) packs single-copy 5D `U1_OFFSET_BIN` weights and supports TP+EP, DP+EP, PCP+EP and HIP Graph capture for any `H % 256 == 0, IH % 256 == 0` model; non-MLS / gfx936 HangFix remains eager-only.
+- Perform all local weight packing in Phase 1 and synchronize status across the EP group before creating any `SymmBuffer` in Phase 2, binding `SymmBuffer.destroy()` ahead of `ep.destroy()` via `ExitStack`. Always invoke `mega_moe_preprocess(..., rows, mode=...)` even on empty ranks (`rows == 0`) so MLS/HangFix peer slots rotate symmetrically across ranks, and sanitize negative padding IDs (`-1`) to `(id=0, weight=0.0)` without host sync.
+- Shared default-ON operators (all controlled by `VLLM_HCU_USE_CUSTOM_OPS`, `VLLM_BATCH_INVARIANT`, and `HCU_DISABLE_OPS` with no extra user env vars):
+  - `moe/lightop_ep_permute.py`: routes contiguous EP scatter/gather to `lightop.moe.ep_scatter`/`ep_gather` (passing a fresh raw `counts` clone because LightOp mutates `counts` in place as a cursor, and pre-filling `output_index` with `-1`).
+  - `moe/channel_fp8_runtime.py`: uses `deepgemm.m_grouped_fp8_gemm_nt_masked_act_quant_fused(..., activation="swiglu")` only for unclamped SwiGLU (`gemm1_clamp_limit is None`); clamped `swiglustep` retains the faster unfused path.
+  - `router_topk_softmax.py`: registers `vllm::hcu_aiter_topk_softmax` for `E <= 256` while preserving `get_moe_padding_mask` and leaving `E > 256` on Core.
+  - `quantization/triton_quant_activation.py` + `attention/fused_gate_quant.py` + `attention/fused_gated_norm_quant.py`: exposes official `QuantizedActivation` keys on Core `TritonFp8LinearKernel`/`TritonInt8LinearKernel` and fuses sigmoid attention output gating and GDN per-head gated RMSNorm with dynamic FP8/INT8 quantization into `o_proj`/`out_proj`. Update `VLLM_HCU_DAS_SHARED_FUSED_OPS` in `environment.py` whenever fusion gating changes.

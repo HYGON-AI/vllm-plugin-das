@@ -14,8 +14,24 @@ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.all2all_utils import maybe_make_prepare_finalize as native_make_prepare_finalize
 from vllm.model_executor.layers.fused_moe.deep_gemm_utils import (
-    compute_aligned_M_and_alignment, deepgemm_unpermute_and_reduce, ep_scatter,
+    compute_aligned_M_and_alignment, deepgemm_unpermute_and_reduce,
 )
+from .lightop_ep_permute import (
+    ep_gather_fast as _lightop_ep_gather,
+    ep_scatter_fast as ep_scatter,
+)
+
+
+def _ep_gather_unpermute(*, a, topk_ids, topk_weights, inv_perm, expert_map, output):
+    _lightop_ep_gather(
+        input_tensor=a,
+        recv_topk_ids=topk_ids,
+        recv_topk_weight=topk_weights,
+        input_index=inv_perm,
+        expert_map=expert_map,
+        output_tensor=output,
+        fallback_unpermute=True,
+    )
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import TopKWeightAndReduceDelegate, TopKWeightAndReduceNoOP
 from vllm.model_executor.layers.fused_moe.utils import _resize_cache
 from vllm.model_executor.layers.quantization.utils.quant_utils import kInt4W4A8StaticChannelSym, kInt8DynamicTokenSym
@@ -330,7 +346,7 @@ class HcuCTContiguousExperts(_Experts):
             from .ct_w4a8_segment_activation import matches_provider, quantize_segments
             if matches_provider(ops.clamp_quant, weights[0].device):
                 self._segment_quant = quantize_segments
-        self._gather = deepgemm_unpermute_and_reduce
+        self._gather = _ep_gather_unpermute
         self._clamp_accepts_device_count = _accepts_device_count(ops.clamp_quant)
         from .clamped_int8_admission import admitted
         self._live_row_activation = admitted(ops, weights, self.w1_scale,

@@ -70,7 +70,10 @@ class HcuDSV4ChannelFP8Config(CompressedTensorsConfig):
         return None
 
     def get_quant_method(self, layer, prefix):
-        if not isinstance(layer, RoutedExperts) or layer.moe_config.moe_backend != "deep_gemm":
+        if (
+            not isinstance(layer, RoutedExperts)
+            or layer.moe_config.moe_backend not in ("deep_gemm", "deep_gemm_mega_moe")
+        ):
             return super().get_quant_method(layer, prefix)
         self._add_fused_moe_to_target_scheme_map()
         schemes = [

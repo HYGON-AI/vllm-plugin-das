@@ -85,13 +85,45 @@ def validate_topology(config, moe):
 
 class HcuDSV41CTW4A8Config(CompressedTensorsConfig):
     def _make_megamoe_method(self, scheme, layer, prefix):
+        moe = layer.moe_config
+        parallel = getattr(moe, "moe_parallel_config", None)
+        cfg = get_current_vllm_config()
+        pcp_ht_eager = (
+            getattr(cfg.model_config, "enforce_eager", False)
+            and getattr(parallel, "tp_size", None) == 1
+            and getattr(parallel, "dp_size", None) == 1
+            and getattr(parallel, "use_deepep_ht_kernels", False)
+            and not getattr(parallel, "use_deepep_ll_kernels", False)
+            and getattr(moe, "pcp_size", None) in (4, 8)
+            and getattr(moe, "ep_size", None) == getattr(moe, "pcp_size", None)
+        )
+        if pcp_ht_eager:
+            from ..moe.dsv41_w4a8_megamoe import (
+                HcuDSV41PCP4W4A8MegaMoEMethod, HcuDSV41W4A8MegaMoEMethod,
+            )
+            method = (HcuDSV41PCP4W4A8MegaMoEMethod if moe.pcp_size == 4
+                      else HcuDSV41W4A8MegaMoEMethod)
+            return method(
+                scheme["weights"], scheme["input_activations"], moe, prefix)
+        from ..moe.deepgemm_megamoe import (
+            HcuDeepGemmMegaMoEMethod,
+            supports_deepgemm_megamoe,
+        )
+        if supports_deepgemm_megamoe(moe, quant_mode="w4a8", layer=layer, config=cfg):
+            return HcuDeepGemmMegaMoEMethod(
+                scheme["weights"],
+                scheme["input_activations"],
+                moe,
+                prefix,
+                quant_mode="w4a8",
+            )
         from ..moe.dsv41_w4a8_megamoe import (
             HcuDSV41PCP4W4A8MegaMoEMethod, HcuDSV41W4A8MegaMoEMethod,
         )
-        method = (HcuDSV41PCP4W4A8MegaMoEMethod if layer.moe_config.pcp_size == 4
+        method = (HcuDSV41PCP4W4A8MegaMoEMethod if moe.pcp_size == 4
                   else HcuDSV41W4A8MegaMoEMethod)
         return method(
-            scheme["weights"], scheme["input_activations"], layer.moe_config, prefix)
+            scheme["weights"], scheme["input_activations"], moe, prefix)
 
     @classmethod
     def get_name(cls): return NAME

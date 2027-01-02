@@ -4,14 +4,21 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import torch
+from vllm import envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-from vllm.model_executor.layers.fused_moe.deep_gemm_utils import ep_scatter, ep_gather
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import TopKWeightAndReduceDelegate, TopKWeightAndReduceNoOP
 from vllm.model_executor.layers.fused_moe.utils import _resize_cache
 from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8DynamicTokenSym, kFp8StaticChannelSym
 from vllm.platforms import current_platform
 from vllm.v1.worker.workspace import current_workspace_manager
+
+from ..adapter_api import adapter_module
+from ..environment import optional_custom_ops_allowed
+from .lightop_ep_permute import (
+    ep_gather_fast as ep_gather,
+    ep_scatter_fast as ep_scatter,
+)
 
 
 class ChannelFP8RuntimeError(RuntimeError):
@@ -156,6 +163,41 @@ def deepgemm_masked(*args, **kwargs):
     return deepgemm.m_grouped_fp8_gemm_nt_masked(*args, **kwargs)
 
 
+_MASKED_ACT_QUANT_UNSET = object()
+_MASKED_ACT_QUANT_FN: object = _MASKED_ACT_QUANT_UNSET
+
+
+def _get_deepgemm_masked_act_quant():
+    global _MASKED_ACT_QUANT_FN
+    if _MASKED_ACT_QUANT_FN is not _MASKED_ACT_QUANT_UNSET:
+        return _MASKED_ACT_QUANT_FN
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return None
+    try:
+        import deepgemm
+
+        fn = getattr(deepgemm, "m_grouped_fp8_gemm_nt_masked_act_quant_fused", None)
+        _MASKED_ACT_QUANT_FN = fn if callable(fn) else None
+    except Exception:
+        _MASKED_ACT_QUANT_FN = None
+    return _MASKED_ACT_QUANT_FN
+
+
+def _can_use_masked_act_quant_fused(limit) -> bool:
+    if (
+        limit is not None
+        or not optional_custom_ops_allowed()
+        or envs.VLLM_BATCH_INVARIANT
+    ):
+        return False
+    try:
+        if adapter_module("kill_switch").op_disabled("vllm_deepgemm_masked_act_quant"):
+            return False
+    except Exception:
+        pass
+    return _get_deepgemm_masked_act_quant() is not None
+
+
 def fuse_silu_mul_fp8_quant(*args, **kwargs):
     from lightop.activation import fuse_silu_mul_fp8_quant as provider
     return provider(*args, **kwargs)
@@ -164,6 +206,10 @@ def fuse_silu_mul_fp8_quant(*args, **kwargs):
 def fuse_silu_mul_fp8_quant_ep(*args, **kwargs):
     from lightop.activation import fuse_silu_mul_fp8_quant_ep as provider
     return provider(*args, **kwargs)
+
+
+_DEFAULT_DEEPGEMM_MASKED = deepgemm_masked
+_DEFAULT_FUSE_SILU_EP = fuse_silu_mul_fp8_quant_ep
 
 
 def _token_scale(scale, shape):
@@ -287,6 +333,12 @@ class ChannelFP8ContiguousExperts(mk.FusedMoEExpertsModular):
 class ChannelFP8MaskedExperts(ChannelFP8ContiguousExperts):
     WEIGHT_LAYOUT = "masked"
 
+    def __init__(self, moe_config, quant_config, max_num_tokens=None, num_dispatchers=None):
+        super().__init__(moe_config, quant_config, max_num_tokens, num_dispatchers)
+        # Pre-resolve fused masked GEMM+act+quant provider outside HIP Graph capture.
+        if quant_config.gemm1_clamp_limit is None:
+            _get_deepgemm_masked_act_quant()
+
     @staticmethod
     def activation_format():
         return mk.FusedMoEActivationFormat.BatchedExperts
@@ -320,6 +372,31 @@ class ChannelFP8MaskedExperts(ChannelFP8ContiguousExperts):
         if capacity == 0:
             return
         expected_m = min(capacity, (topk_ids.shape[0] * self.num_dispatchers * topk + global_num_experts) // global_num_experts)
+        # For unclamped SwiGLU on gfx938, DeepGEMM's fused GEMM+SwiGLU+FP8 quant
+        # is 1.15x-1.28x faster than unfused GEMM + LightOp quant (clamped
+        # swiglustep stays on the unfused path where it is faster).
+        if (
+            deepgemm_masked is _DEFAULT_DEEPGEMM_MASKED
+            and fuse_silu_mul_fp8_quant_ep is _DEFAULT_FUSE_SILU_EP
+            and _can_use_masked_act_quant_fused(self.quant_config.gemm1_clamp_limit)
+        ):
+            fused_fn = _get_deepgemm_masked_act_quant()
+            n_half = two_n // 2
+            ws = _resize_cache(workspace2, (e, capacity, n_half))
+            q2 = torch.empty((e, capacity, n_half), dtype=torch.float8_e4m3fn, device=hidden_states.device)
+            s2 = torch.empty((e, capacity, 1), dtype=torch.float32, device=hidden_states.device)
+            fused_fn(
+                (hidden_states, scale.unsqueeze(-1)),
+                (w1, self.w1_scale),
+                (q2, s2),
+                counts,
+                expected_m,
+                activation="swiglu",
+                workspace=ws,
+            )
+            s2 = _token_scale(s2, (e, capacity))
+            deepgemm_masked((q2, s2), (w2, self.w2_scale), output, counts, expected_m)
+            return
         gateup = _resize_cache(workspace2, (e, capacity, two_n))
         deepgemm_masked((hidden_states, scale), (w1, self.w1_scale), gateup, counts, expected_m)
         q2, s2 = fuse_silu_mul_fp8_quant_ep(gateup, fp8type=0, tokens_per_expert=counts, limit=self.quant_config.gemm1_clamp_limit)

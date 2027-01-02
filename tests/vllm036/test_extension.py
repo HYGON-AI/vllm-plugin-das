@@ -59,6 +59,10 @@ _MODEL_INSTALLERS = (
     "hcu_vllm_das.models.minimax_m3_kv",
     "hcu_vllm_das.quantization.mixed_projection",
     "hcu_vllm_das.quantization.channel_qkv",
+    "hcu_vllm_das.quantization.triton_quant_activation",
+    "hcu_vllm_das.router_topk_softmax",
+    "hcu_vllm_das.attention.fused_gate_quant",
+    "hcu_vllm_das.attention.fused_gated_norm_quant",
 )
 
 
