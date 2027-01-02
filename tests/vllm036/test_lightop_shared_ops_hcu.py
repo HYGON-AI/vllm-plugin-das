@@ -52,12 +52,20 @@ def _cos(a: torch.Tensor, b: torch.Tensor) -> float:
     ],
 )
 def test_grouped_topk_lightop_parity_and_graph_replay(
-    experts: int, groups: int, topk_group: int, topk: int, dtype: torch.dtype
+    monkeypatch: pytest.MonkeyPatch,
+    experts: int,
+    groups: int,
+    topk_group: int,
+    topk: int,
+    dtype: torch.dtype,
 ) -> None:
     _bootstrap()
     from vllm.model_executor.layers.fused_moe.router import grouped_topk_router as gtr
+    from hcu_vllm_das import grouped_topk_lightop as gt_mod
 
     assert getattr(gtr.grouped_topk, "_hcu_lightop_grouped_topk", False)
+    provider = gt_mod._get_lightop_moe_fused_gate()
+    assert provider is not None, "LightOp moe_fused_gate must be available on HCU"
     orig = gtr.grouped_topk._hcu_original
 
     device = "cuda:0"
@@ -70,9 +78,24 @@ def test_grouped_topk_lightop_parity_and_graph_replay(
     pad = torch.zeros(m, device=device, dtype=torch.bool)
     pad[-3:] = True
 
-    # Parity vs Core original
+    assert gt_mod._can_use_lightop_gate(
+        logits_a, bias, topk, True, groups, topk_group, "sigmoid", 2.5
+    ) is True
+
+    lightop_calls = [0]
+
+    def _spy_provider(*args, **kwargs):
+        lightop_calls[0] += 1
+        return provider(*args, **kwargs)
+
+    # Parity vs Core original (prove LightOp kernel actually executes)
     ref_w, ref_i = orig(h, logits_a, topk, True, groups, topk_group, "sigmoid", 2.5, bias, pad)
-    got_w, got_i = gtr.grouped_topk(h, logits_a, topk, True, groups, topk_group, "sigmoid", 2.5, bias, pad)
+    with monkeypatch.context() as mp:
+        mp.setattr(gt_mod, "_PROVIDER", _spy_provider)
+        got_w, got_i = gtr.grouped_topk(
+            h, logits_a, topk, True, groups, topk_group, "sigmoid", 2.5, bias, pad
+        )
+    assert lightop_calls[0] == 1, "Expected LightOp moe_fused_gate to execute for grouped_topk"
 
     assert torch.equal(got_i.sort(dim=-1).values, ref_i.sort(dim=-1).values)
     got_ws = got_w.gather(-1, got_i.argsort(dim=-1))
@@ -116,10 +139,16 @@ def test_grouped_topk_lightop_parity_and_graph_replay(
 
 
 @pytest.mark.parametrize("shape", [(32, 1152), (4, 16, 1152), (64, 4096)])
-def test_layer_norm_oot_parity_and_graph_replay(shape: tuple[int, ...]) -> None:
+def test_layer_norm_oot_parity_and_graph_replay(
+    monkeypatch: pytest.MonkeyPatch, shape: tuple[int, ...]
+) -> None:
     _bootstrap()
     from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.layernorm import LayerNorm
+    from hcu_vllm_das import layer_norm as ln_mod
+
+    provider = ln_mod._get_lightop_layer_norm()
+    assert provider is not None, "LightOp layer_norm must be available on HCU"
 
     device = "cuda:0"
     torch.manual_seed(42)
@@ -132,7 +161,17 @@ def test_layer_norm_oot_parity_and_graph_replay(shape: tuple[int, ...]) -> None:
         xb = torch.randn(shape, device=device, dtype=torch.bfloat16) * 2.0 + 0.5
         xa_orig = xa.clone()
 
-        ya = layer(xa)
+        assert layer._can_use_lightop(xa) is True
+        lightop_calls = [0]
+
+        def _spy_ln(*args, **kwargs):
+            lightop_calls[0] += 1
+            return provider(*args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(ln_mod, "_PROVIDER", _spy_ln)
+            ya = layer(xa)
+        assert lightop_calls[0] == 1, "Expected LightOp layer_norm to execute"
         ref_a = layer.forward_native(xa_orig)
         # Input must NOT be mutated
         assert torch.equal(xa, xa_orig)
@@ -556,12 +595,17 @@ def test_fp8_group_quant_fallback_paths_hcu(monkeypatch: pytest.MonkeyPatch) -> 
     assert q_pre.data_ptr() == out_q.data_ptr() and s_pre.shape == (16, 2)
 
 
-def test_vllm_topk_sigmoid_parity_and_graph_replay_hcu() -> None:
+def test_vllm_topk_sigmoid_parity_and_graph_replay_hcu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify hooked vllm_topk_sigmoid matches Core and replays cleanly in HIP graphs."""
     _bootstrap()
     from vllm.model_executor.layers.fused_moe.router import fused_topk_bias_router as ftbr
+    from hcu_vllm_das import grouped_topk_lightop as gt_mod
 
     assert getattr(ftbr.vllm_topk_sigmoid, "_hcu_lightop_topk_sigmoid", False)
+    provider = gt_mod._get_lightop_moe_fused_gate()
+    assert provider is not None, "LightOp moe_fused_gate must be available on HCU"
     orig = ftbr.vllm_topk_sigmoid._hcu_original
     device = "cuda:0"
     torch.manual_seed(55)
@@ -573,8 +617,22 @@ def test_vllm_topk_sigmoid_parity_and_graph_replay_hcu() -> None:
     ti = torch.empty((m, topk), device=device, dtype=torch.int32)
     tei = torch.empty((m, topk), device=device, dtype=torch.int32)
 
+    assert gt_mod._can_use_lightop_gate(
+        logits_a, bias, topk, True, 1, 1, "sigmoid", 1.0
+    ) is True
+    lightop_calls = [0]
+
+    def _spy_provider(*args, **kwargs):
+        lightop_calls[0] += 1
+        return provider(*args, **kwargs)
+
     ref_w, ref_i = orig(tw.clone(), ti.clone(), tei.clone(), logits_a, True, bias, 1.0)
-    got_w, got_i = ftbr.vllm_topk_sigmoid(tw.clone(), ti.clone(), tei.clone(), logits_a, True, bias, 1.0)
+    with monkeypatch.context() as mp:
+        mp.setattr(gt_mod, "_PROVIDER", _spy_provider)
+        got_w, got_i = ftbr.vllm_topk_sigmoid(
+            tw.clone(), ti.clone(), tei.clone(), logits_a, True, bias, 1.0
+        )
+    assert lightop_calls[0] == 1, "Expected LightOp moe_fused_gate to execute for vllm_topk_sigmoid"
     assert torch.equal(got_i.sort(dim=-1).values, ref_i.sort(dim=-1).values)
     torch.testing.assert_close(
         got_w.gather(-1, got_i.argsort(dim=-1)),

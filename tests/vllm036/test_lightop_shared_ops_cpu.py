@@ -1327,3 +1327,116 @@ def test_fp8_fusion_uses_actual_graph_device_arch_on_heterogeneous_gpus(
     monkeypatch.setattr(mod, "_visible_device_arches", lambda: ("gfx936", "gfx936"))
     u2 = fusion_pass.uuid()
     assert u1 != u2
+
+
+def test_fp8_fusions_honor_quant_fp8_opt_out_while_keeping_standalone_lowerings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """custom_ops=['none', '-quant_fp8'] must disable FP8 fusions while keeping standalone lowerings."""
+    import operator
+    torch = pytest.importorskip("torch")
+    from torch import fx
+    from torch._higher_order_ops.auto_functionalize import auto_functionalized
+    from hcu_vllm_das import lightop_fusion_pass as mod
+
+    mod.ensure_custom_ops_registered()
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    monkeypatch.setattr(mod, "_device_arch", lambda idx=0: "gfx938")
+    monkeypatch.setattr(mod, "_current_device_index", lambda: 0)
+    monkeypatch.setattr(mod, "_visible_device_arches", lambda: ("gfx938",))
+    monkeypatch.setattr(mod, "_has_lightop", lambda m, a: True)
+    monkeypatch.setattr(
+        mod, "_node_val", lambda n: n.meta.get("val") if isinstance(n, fx.Node) else None
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    def _make_pass(custom_ops: tuple[str, ...]):
+        cfg = SimpleNamespace(
+            model_config=None,
+            device_config=None,
+            optimization_level=3,
+            compilation_config=SimpleNamespace(
+                pass_config=SimpleNamespace(
+                    fuse_act_quant=False,
+                    fuse_norm_quant=False,
+                    uuid=lambda: "pc",
+                ),
+                custom_ops=custom_ops,
+                debug_dump_path=None,
+                splitting_ops=[],
+                use_inductor_graph_partition=False,
+            ),
+        )
+        return mod._build_pass_class()(cfg)
+
+    def _build_aten_silu_fp8_graph() -> fx.Graph:
+        g = fx.Graph()
+        x = g.placeholder("x")
+        x.meta["val"] = _fake_meta((2, 256), torch.bfloat16, device="cuda:0")
+        gate = g.call_function(torch.ops.aten.slice.Tensor, (x, -1, 0, 128))
+        gate.meta["val"] = _fake_meta((2, 128), torch.bfloat16, device="cuda:0")
+        up = g.call_function(torch.ops.aten.slice.Tensor, (x, -1, 128, 256))
+        up.meta["val"] = _fake_meta((2, 128), torch.bfloat16, device="cuda:0")
+        sg = g.call_function(torch.ops.aten.silu.default, (gate,))
+        sg.meta["val"] = _fake_meta((2, 128), torch.bfloat16, device="cuda:0")
+        y = g.call_function(torch.ops.aten.mul.Tensor, (sg, up))
+        y.meta["val"] = _fake_meta((2, 128), torch.bfloat16, device="cuda:0")
+        ab = g.call_function(torch.ops.aten.abs.default, (y,))
+        am = g.call_function(torch.ops.aten.amax.default, (ab, [-1], True))
+        tf = g.call_function(torch.ops.prims.convert_element_type.default, (am, torch.float32))
+        dv = g.call_function(torch.ops.aten.div.Tensor, (tf, 448.0))
+        sc = g.call_function(torch.ops.aten.clamp_min.default, (dv, 4.359654e-6))
+        sc.meta["val"] = _fake_meta((2, 1), torch.float32, device="cuda:0")
+        xf = g.call_function(torch.ops.prims.convert_element_type.default, (y, torch.float32))
+        rc = g.call_function(torch.ops.aten.reciprocal.default, (sc,))
+        ml = g.call_function(torch.ops.aten.mul.Tensor, (xf, rc))
+        cl = g.call_function(torch.ops.aten.clamp_min.default, (ml, -448.0))
+        ch = g.call_function(torch.ops.aten.clamp_max.default, (cl, 448.0))
+        qf = g.call_function(torch.ops.prims.convert_element_type.default, (ch, torch.float8_e4m3fn))
+        qf.meta["val"] = _fake_meta((2, 128), torch.float8_e4m3fn, device="cuda:0")
+        g.output((qf, sc))
+        return g
+
+    def _build_core_rms_fp8_graph() -> fx.Graph:
+        g = fx.Graph()
+        x = g.placeholder("x")
+        x.meta["val"] = _fake_meta((2, 128), torch.bfloat16, device="cuda:0")
+        w = g.placeholder("w")
+        w.meta["val"] = _fake_meta((128,), torch.bfloat16, device="cuda:0")
+        res = g.call_function(torch.ops.aten.empty.memory_format, ([2, 128],))
+        res.meta["val"] = _fake_meta((2, 128), torch.float8_e4m3fn, device="cuda:0")
+        sc = g.call_function(torch.ops.aten.empty.memory_format, ([2, 1],))
+        sc.meta["val"] = _fake_meta((2, 1), torch.float32, device="cuda:0")
+        af = g.call_function(
+            auto_functionalized,
+            args=(torch.ops._C.rms_norm_dynamic_per_token_quant.default,),
+            kwargs={"result": res, "input": x, "weight": w, "scale": sc, "epsilon": 1e-6},
+        )
+        g_res = g.call_function(operator.getitem, (af, 1))
+        g_res.meta["val"] = _fake_meta((2, 128), torch.float8_e4m3fn, device="cuda:0")
+        g_sc = g.call_function(operator.getitem, (af, 2))
+        g_sc.meta["val"] = _fake_meta((2, 1), torch.float32, device="cuda:0")
+        g.output((g_res, g_sc))
+        return g
+
+    # Explicit -quant_fp8 opt-out blocks both ATen and Core FP8 fusions,
+    # while permitting standalone SiluAndMul lowering.
+    p_optout = _make_pass(("none", "-quant_fp8"))
+    g1 = _build_aten_silu_fp8_graph()
+    p_optout(g1)
+    assert p_optout.last_counts.get("silu_mul_fp8_quant", 0) == 0
+    assert p_optout.last_counts.get("silu_and_mul", 0) == 1
+
+    g2 = _build_core_rms_fp8_graph()
+    p_optout(g2)
+    assert p_optout.last_counts.get("rms_fp8_quant", 0) == 0
+
+    # Default custom_ops=('none',) without -quant_fp8 continues to fuse FP8 chains.
+    p_default = _make_pass(("none",))
+    g3 = _build_aten_silu_fp8_graph()
+    p_default(g3)
+    assert p_default.last_counts.get("silu_mul_fp8_quant", 0) == 1
+
+    g4 = _build_core_rms_fp8_graph()
+    p_default(g4)
+    assert p_default.last_counts.get("rms_fp8_quant", 0) == 1

@@ -1608,6 +1608,7 @@ def _build_pass_class():
                 "gemma_rms_norm"
             )
             allow_rms = self._op_allowed("rms_norm")
+            allow_quant_fp8 = self._op_allowed("quant_fp8")
 
             has_silu_quant = _has_lightop(
                 "lightop.activation", "fuse_silu_mul_per_token_quant"
@@ -1645,6 +1646,7 @@ def _build_pass_class():
                 if (
                     fuse_norm
                     and allow_rms
+                    and allow_quant_fp8
                     and has_rms_fp8
                     and rms_fp8_default is not None
                     and op == rms_fp8_default
@@ -1910,7 +1912,8 @@ def _build_pass_class():
 
                 # Dynamic per-token FP8 quant patterns (gfx938, checked per graph device)
                 if (
-                    dyn_fp8_default is not None
+                    allow_quant_fp8
+                    and dyn_fp8_default is not None
                     and op == dyn_fp8_default
                     and named.get("scale_ub") is None
                 ):
@@ -2133,7 +2136,7 @@ def _build_pass_class():
             #     at M=16..1024; standalone RMSNorm without residual stays with
             #     Core Inductor where single-kernel Triton wins at M<=64).
             # ---------------------------------------------------------------
-            if (
+            if allow_quant_fp8 and (
                 (fuse_act and has_silu_quant)
                 or (fuse_norm and (has_rms_fp8 or has_gemma_fp8))
             ):
