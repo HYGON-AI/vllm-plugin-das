@@ -1254,6 +1254,13 @@ decode.after --expected-graph-mode PIECEWISE`. Count the target dispatches
 and DSpark proposals separately. The FULL bridge installation message alone
 cannot establish draft graph replay.
 
+Check the Engram table format separately from the MoE weight format. For
+private INT4 tables validate the quantization owner, BF16 scales, block size,
+head width and layer coverage before allocation. Compare hash offsets against
+Core and verify that the original HF config and native FP8 and MXFP4 paths
+remain intact. Exercise the real backbone constructor as well as table lookup.
+Do not infer table support from a checkpoint name, card type or TP size.
+
 For V4.1 Flash W4A8 on gfx936 DP8, verify both Engram table registrations.
 The default shared CPU path can register the first 94.42 GiB table and
 still fail on the second with a host registration error. In that case,

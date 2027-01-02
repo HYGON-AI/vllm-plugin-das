@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bounded native constructor namespaces for the HCU V41 PCP model.
 
-Core has no decoder factory: its constructors resolve three hard-coded global
+Core has no decoder factory: its constructors resolve hard-coded global
 names. Reuse the exact reviewed code with private globals containing only those
 name substitutions, preserving defaults/signatures/closures. This avoids copying
 parameter lists or temporarily changing process-global Core symbols. Forward
@@ -21,6 +21,7 @@ from vllm.models.deepseek_v41.amd import model as native, vl_model as native_vl
 from .. import static_eplb_runtime as static_eplb
 from ..v41_pcp import attention_class, pcp_mode_for_config, validate_config, validate_layer_split_policy
 from ..v41_engram import HcuV41PcpEngram
+from ..v41_engram_int4 import PrivateEngramLayout
 from ..v41_target_engram import HcuV41HostEngram, use_host_target, validate_host_config
 
 _DECODER_NATIVE = native.DeepseekV4DecoderLayer.__init__
@@ -120,13 +121,18 @@ def _validate_backbone_pcp(config):
         raise ValueError("Layer Split PD does not support microbatching or MegaMoE")
 
 
+def _backbone_constructor(decoder, **extra):
+    return _constructor(_BACKBONE_NATIVE, _REVIEWED[1], {
+        'DeepseekV4DecoderLayer': decoder,
+        'EngramLayout': PrivateEngramLayout,
+        **extra,
+    })
+
+
 def _pcp_backbone(decoder):
     # Native 0.36 disallows KV transfer on its replicated PCP implementation.
     # Only the private constructor has per-layer KV owners and DSpark handoff.
-    return _constructor(_BACKBONE_NATIVE, _REVIEWED[1], {
-        'DeepseekV4DecoderLayer': decoder,
-        '_validate_pcp_config': _validate_backbone_pcp,
-    })
+    return _backbone_constructor(decoder, _validate_pcp_config=_validate_backbone_pcp)
 
 
 _BACKBONE_INIT = _pcp_backbone(HcuV41PcpDecoderLayer)
@@ -197,8 +203,7 @@ class HcuV41HostDecoderLayer(native.DeepseekV4DecoderLayer):
         bind_router(cfg, self.ffn)
 
 
-_HOST_BACKBONE_INIT = _constructor(_BACKBONE_NATIVE, _REVIEWED[1],
-                                    {'DeepseekV4DecoderLayer': HcuV41HostDecoderLayer})
+_HOST_BACKBONE_INIT = _backbone_constructor(HcuV41HostDecoderLayer)
 
 
 class HcuV41HostBackbone(native.DeepseekV4Model):
@@ -258,8 +263,7 @@ class HcuV41EplbDecoderLayer(native.DeepseekV4DecoderLayer):
     __init__ = _EPLB_DECODER_INIT
 
 
-_EPLB_BACKBONE_INIT = _constructor(_BACKBONE_NATIVE, _REVIEWED[1],
-                                    {'DeepseekV4DecoderLayer': HcuV41EplbDecoderLayer})
+_EPLB_BACKBONE_INIT = _backbone_constructor(HcuV41EplbDecoderLayer)
 
 
 class HcuV41EplbBackbone(HcuV41PcpBackbone):
@@ -535,8 +539,7 @@ class HcuV41Fp4EplbDecoderLayer(native.DeepseekV4DecoderLayer):
             bind_shared_expert(cfg, self.ffn)
 
 
-_FP4_EPLB_BACKBONE_INIT = _constructor(_BACKBONE_NATIVE, _REVIEWED[1],
-                                        {'DeepseekV4DecoderLayer': HcuV41Fp4EplbDecoderLayer})
+_FP4_EPLB_BACKBONE_INIT = _backbone_constructor(HcuV41Fp4EplbDecoderLayer)
 
 
 class HcuV41Fp4EplbBackbone(HcuV41PcpBackbone):

@@ -10,7 +10,7 @@ from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import CompressedTensorsConfig, CompressedTensorsLinearMethod
 from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_fp8 import CompressedTensorsW8A8Fp8
 from .dsv41_channel_fp8 import _is_hcu, _is_v41
-from .ct_w4a8_schema import schema_matches as _schema
+from .ct_w4a8_schema import schema_matches as _schema, validate_int4_engram
 
 NAME = 'hcu_dsv41_ct_w4a8'
 
@@ -117,11 +117,8 @@ class HcuDSV41CTW4A8Config(CompressedTensorsConfig):
         from hcu_vllm_das.ct_w4a8_activation import check_health
         check_health()
         embed = config.get("engram_embed_quant")
-        if embed is not None and (
-            embed != "int4" or config.get("engram_embed_block_size") != 32
-            or config.get("engram_embed_scale_dtype") != "bf16"
-        ):
-            raise ValueError("Expected INT4 Engram embeddings with BF16 scales per 32 values")
+        if embed is not None:
+            validate_int4_engram(config)
         result = super().from_config(config)
         result.engram_embed_int4 = embed == "int4"
         return result

@@ -1,16 +1,49 @@
 # SPDX-License-Identifier: Apache-2.0
 """Private V4.1 host tables with per-block INT4 embeddings or native FP8."""
 
+from copy import copy
+
 import torch
+from vllm.config import get_current_vllm_config
 from vllm.models.deepseek_v41.common import engram as native
 from vllm.triton_utils import tl, triton
 
 from .engram_host import allocate_registered, allocate_table, check_table_storage
+from .quantization.ct_w4a8_schema import validate_int4_engram
 
 
 # Eight is the offset-binary INT4 code for a zero value. Repeating it in
 # every nibble gives a zero-valued packed row after ``value - 8``.
 _INT4_DUMMY_PACKED_ZERO = -0x77777778  # signed int32 representation of 0x88888888
+
+
+class PrivateEngramLayout:
+    """Keep Core's hash layout, leaving INT4 storage to PrivateEngramEmbedding."""
+
+    @staticmethod
+    def from_config(config):
+        quant = getattr(config, "quantization_config", None) or {}
+        if not getattr(config, "engram_layer_ids", None) or quant.get("engram_embed_quant") != "int4":
+            return native.EngramLayout.from_config(config)
+        cfg = get_current_vllm_config()
+        settings = cfg.engram_config
+        if (getattr(cfg.quant_config, "engram_embed_int4", False) is not True
+                or not settings or not settings.cpu_offload
+                or settings.dp_shared_memory or settings.use_thp):
+            raise ValueError("INT4 Engram requires a private INT4 host table")
+        validate_int4_engram(quant)
+        if config.engram_head_dim != 256:
+            raise ValueError("INT4 Engram requires head_dim=256")
+
+        # Only the storage format is private. Preserve Core's validation of
+        # layer coverage and block size, and never select its MXFP4 decoder.
+        view = copy(config)
+        view.quantization_config = dict(quant)
+        del view.quantization_config["engram_embed_quant"]
+        del view.quantization_config["engram_embed_scale_dtype"]
+        layout = native.EngramLayout.from_config(view)
+        layout.row_bytes = layout.head_dim // 2
+        return layout
 
 
 def map_embedding_weights(weights, layers):
