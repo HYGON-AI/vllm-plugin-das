@@ -20,16 +20,16 @@ _PARSERS = {
 
 
 def install(alias):
-    from hcu_adapter.infra import hcu_env, post_import
+    from hcu_adapter.infra import post_import
 
-    if alias not in _PARSERS or not hcu_env.vllm_custom_ops_allowed():
+    # Usage accounting must follow the selected parser in both kernel modes.
+    if alias not in _PARSERS:
         return
     stock, counter = _PARSERS[alias]
 
     def bind(module):
         parsers = module.ReasoningParserManager
-        if (not hcu_env.vllm_custom_ops_allowed()
-                or alias in parsers.reasoning_parsers
+        if (alias in parsers.reasoning_parsers
                 or parsers.lazy_parsers.get(alias) != stock):
             return
         parsers.register_lazy_module(

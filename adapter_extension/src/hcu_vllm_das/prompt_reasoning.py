@@ -3,7 +3,6 @@
 
 from collections.abc import Sequence
 
-from hcu_adapter.infra import hcu_env
 from vllm.reasoning.deepseek_r1_reasoning_parser import DeepSeekR1ReasoningParser
 from vllm.reasoning.deepseek_v3_reasoning_parser import DeepSeekV3ReasoningParser
 from vllm.reasoning.hy_v3_reasoning_parser import HYV3ReasoningParser
@@ -19,7 +18,7 @@ class _PromptOpenCounter:
         self._open_markers = None
         super().set_prompt_token_ids(prompt_token_ids)
         parser = self._counter_parser()
-        if parser is None or not hcu_env.vllm_custom_ops_allowed():
+        if parser is None:
             return
         # The template can append a newline after <think>. An opening marker
         # inside a previous turn or quoted in the user message is insufficient.
@@ -37,8 +36,7 @@ class _PromptOpenCounter:
         # different parser. Do not carry state between calls or add fake ids.
         native = super().count_reasoning_tokens
         if (self._open_markers is None or not token_ids
-                or token_ids[0] in self._open_markers
-                or not hcu_env.vllm_custom_ops_allowed()):
+                or token_ids[0] in self._open_markers):
             return native(token_ids)
         start, end = self._open_markers
         # A prompt-aware Core counts the first generated content token itself.
