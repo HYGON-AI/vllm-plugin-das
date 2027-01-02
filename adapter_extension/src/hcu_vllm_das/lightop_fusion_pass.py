@@ -233,9 +233,24 @@ def _fused_add_rmsnorm_int8_quant_fake(
 
     del weight, epsilon
     return (
-        torch.empty_like(x, dtype=torch.int8),
-        torch.empty((*x.shape[:-1], 1), dtype=torch.float32, device=x.device),
-        torch.empty_like(residual),
+        torch.empty(
+            x.shape,
+            dtype=torch.int8,
+            device=x.device,
+            memory_format=torch.contiguous_format,
+        ),
+        torch.empty(
+            (*x.shape[:-1], 1),
+            dtype=torch.float32,
+            device=x.device,
+            memory_format=torch.contiguous_format,
+        ),
+        torch.empty(
+            residual.shape,
+            dtype=residual.dtype,
+            device=residual.device,
+            memory_format=torch.contiguous_format,
+        ),
     )
 
 
@@ -270,8 +285,18 @@ def _rms_norm_fp8_quant_fake(
 
     del weight, epsilon
     return (
-        torch.empty_like(x, dtype=torch.float8_e4m3fn),
-        torch.empty((*x.shape[:-1], 1), dtype=torch.float32, device=x.device),
+        torch.empty(
+            x.shape,
+            dtype=torch.float8_e4m3fn,
+            device=x.device,
+            memory_format=torch.contiguous_format,
+        ),
+        torch.empty(
+            (*x.shape[:-1], 1),
+            dtype=torch.float32,
+            device=x.device,
+            memory_format=torch.contiguous_format,
+        ),
     )
 
 
@@ -346,8 +371,18 @@ def _gemma_rms_norm_fp8_quant_fake(
 
     del weight, epsilon
     return (
-        torch.empty_like(x, dtype=torch.float8_e4m3fn),
-        torch.empty((*x.shape[:-1], 1), dtype=torch.float32, device=x.device),
+        torch.empty(
+            x.shape,
+            dtype=torch.float8_e4m3fn,
+            device=x.device,
+            memory_format=torch.contiguous_format,
+        ),
+        torch.empty(
+            (*x.shape[:-1], 1),
+            dtype=torch.float32,
+            device=x.device,
+            memory_format=torch.contiguous_format,
+        ),
     )
 
 
@@ -425,8 +460,18 @@ def _gemma_rms_norm_int8_quant_fake(
 
     del weight_f32, epsilon
     return (
-        torch.empty_like(x, dtype=torch.int8),
-        torch.empty((*x.shape[:-1], 1), dtype=torch.float32, device=x.device),
+        torch.empty(
+            x.shape,
+            dtype=torch.int8,
+            device=x.device,
+            memory_format=torch.contiguous_format,
+        ),
+        torch.empty(
+            (*x.shape[:-1], 1),
+            dtype=torch.float32,
+            device=x.device,
+            memory_format=torch.contiguous_format,
+        ),
     )
 
 
@@ -1111,7 +1156,14 @@ def _match_gemma_weight(weight_node: Any, expected_dtype: torch.dtype) -> tuple[
         or len(weight_node.args) != 2
     ):
         return None
+    if not set(weight_node.kwargs).issubset({"alpha"}):
+        return None
+    alpha = weight_node.kwargs.get("alpha", 1)
+    if isinstance(alpha, bool) or alpha not in (1, 1.0):
+        return None
     a, b = weight_node.args
+    if isinstance(a, bool) or isinstance(b, bool):
+        return None
     w_f32 = a if (b == 1.0 or b == 1) else (b if (a == 1.0 or a == 1) else None)
     if (
         not isinstance(w_f32, fx.Node)

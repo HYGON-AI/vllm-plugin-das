@@ -947,3 +947,46 @@ def test_provider_lookup_never_locks_during_dynamo_tracing(monkeypatch: pytest.M
         monkeypatch.setattr(mod, "_PROVIDER_FAILED", False)
         monkeypatch.setattr(mod, "_LOCK", _ForbiddenLock())
         assert getattr(mod, fn_name)() is None
+
+
+def test_fake_quant_outputs_contiguous_for_transposed_inputs_and_gemma_alpha(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch = pytest.importorskip("torch")
+    from torch import fx
+    from hcu_vllm_das import lightop_fusion_pass as mod
+
+    monkeypatch.setattr(mod, "_node_val", lambda n: n.meta.get("val") if isinstance(n, fx.Node) else None)
+
+    x_t = torch.empty((8, 16), dtype=torch.bfloat16).transpose(0, 1)
+    r_t = torch.empty((8, 16), dtype=torch.bfloat16).transpose(0, 1)
+    w = torch.empty((8,), dtype=torch.bfloat16)
+    w_f32 = torch.empty((8,), dtype=torch.float32)
+    assert not x_t.is_contiguous() and not r_t.is_contiguous()
+
+    q1, s1, r1 = mod._fused_add_rmsnorm_int8_quant_fake(x_t, r_t, w, 1e-6)
+    assert q1.is_contiguous() and s1.is_contiguous() and r1.is_contiguous()
+    assert q1.shape == x_t.shape and r1.shape == r_t.shape
+
+    q2, s2 = mod._rms_norm_fp8_quant_fake(x_t, w, 1e-6)
+    assert q2.is_contiguous() and s2.is_contiguous() and q2.shape == x_t.shape
+
+    q3, s3 = mod._gemma_rms_norm_fp8_quant_fake(x_t, w, 1e-6)
+    assert q3.is_contiguous() and s3.is_contiguous() and q3.shape == x_t.shape
+
+    q4, s4 = mod._gemma_rms_norm_int8_quant_fake(x_t, w_f32, 1e-6)
+    assert q4.is_contiguous() and s4.is_contiguous() and q4.shape == x_t.shape
+
+    # _match_gemma_weight must reject non-unit alpha (e.g. w + 1.0 * alpha=2)
+    def make_gemma_add(kwargs):
+        g = fx.Graph()
+        rw = g.placeholder("w")
+        rw.meta["val"] = _fake_meta((64,), torch.bfloat16)
+        wf = g.call_function(torch.ops.prims.convert_element_type.default, (rw, torch.float32))
+        add = g.call_function(torch.ops.aten.add.Tensor, (wf, 1.0), kwargs)
+        return add
+
+    assert mod._match_gemma_weight(make_gemma_add({}), torch.bfloat16) is not None
+    assert mod._match_gemma_weight(make_gemma_add({"alpha": 1.0}), torch.bfloat16) is not None
+    assert mod._match_gemma_weight(make_gemma_add({"alpha": 2.0}), torch.bfloat16) is None
+    assert mod._match_gemma_weight(make_gemma_add({"alpha": True}), torch.bfloat16) is None
