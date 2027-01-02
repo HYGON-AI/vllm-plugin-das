@@ -44,3 +44,19 @@ A paired C16 replay tested `GPU_MAX_HW_QUEUES=3` against the production value 4.
 | 3 | 6.552 ms | 6.580 ms | 2,075 tok/s |
 
 This did not improve over the established grid-128/queue-4 baseline and was reverted to queue 4.
+
+## 2027-01-03 DFly paired RMSNorm ablation
+
+The existing `dfly_rms_pair` kernel was enabled only for a controlled node127 test via
+`HCU_HY4_FLASH_DFLY_PAIR_NORM=1`. It replaces the two DFly correction RMSNorm calls
+and the following concatenation for the guarded BF16 shape. Two complete C16 runs
+completed successfully with the same 200-request protocol:
+
+| round | mean TPOT | output throughput |
+|---|---:|---:|
+| 1 | 6.604 ms | 2,076 tok/s |
+| 2 | 6.627 ms | 2,072 tok/s |
+
+The mean is about 6.615 ms and 2,074 tok/s. The retained baseline is about 6.536 ms
+and 2,082 tok/s, so paired RMSNorm is slower by about 0.079 ms and was disabled.
+The service was restored to the prior production configuration after the test.
