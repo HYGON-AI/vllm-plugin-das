@@ -3,6 +3,13 @@
 """Shared channel-weight/token-INT8 checkpoint contract."""
 
 
+def validate_int4_engram(config):
+    if (config.get("engram_embed_quant") != "int4"
+            or config.get("engram_embed_block_size") != 32
+            or config.get("engram_embed_scale_dtype") != "bf16"):
+        raise ValueError("Expected INT4 Engram embeddings with BF16 scales per 32 values")
+
+
 def schema_matches(weight, activation, *, weight_bits=4):
     def value(obj, name, default=None):
         return obj.get(name, default) if isinstance(obj, dict) else getattr(obj, name, default)
@@ -14,6 +21,14 @@ def schema_matches(weight, activation, *, weight_bits=4):
         and value(activation,'num_bits') == 8 and value(activation,'type') == 'int'
         and value(activation,'strategy') == 'token' and value(activation,'symmetric',True) is True
         and value(activation,'dynamic') is True)
+
+
+def channel_int8_group(scheme):
+    """Checkpoint storage contract, independent of optional kernel selection."""
+    return (isinstance(scheme, dict) and scheme.get("format") == "int-quantized"
+            and not scheme.get("output_activations")
+            and schema_matches(scheme.get("weights"), scheme.get("input_activations"),
+                               weight_bits=8))
 
 
 def packed_channel(scheme, default_format):

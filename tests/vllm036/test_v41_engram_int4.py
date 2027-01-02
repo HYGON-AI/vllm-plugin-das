@@ -12,10 +12,72 @@ from vllm.models.deepseek_v41.common import engram as native
 from hcu_vllm_das import v41_engram as pcp
 from hcu_vllm_das.quantization import ct_w4a8
 from hcu_vllm_das.v41_engram_int4 import (
+    PrivateEngramLayout,
     _INT4_DUMMY_PACKED_ZERO,
     _lookup_int4,
     map_embedding_weights,
 )
+
+
+@pytest.fixture
+def int4_layout(monkeypatch):
+    from hcu_vllm_das import v41_engram_int4 as impl
+
+    cfg = NS(quant_config=NS(engram_embed_int4=True),
+             engram_config=NS(cpu_offload=True, dp_shared_memory=False, use_thp=False))
+    monkeypatch.setattr(impl, "get_current_vllm_config", lambda: cfg)
+    config = NS(engram_layer_ids=[1, 3], engram_num_embeddings=[128, 144],
+                engram_max_ngram_size=3, engram_n_heads=2, engram_head_dim=256,
+                engram_compressed_vocab_size=64, engram_pad_token_id=0,
+                engram_vocab_size=16, quantization_config=dict(
+                    engram_embed_quant="int4", engram_embed_scale_dtype="bf16",
+                    engram_embed_block_size=32, engram_embed_layers=[1, 3]))
+    return config, cfg
+
+
+def test_private_layout_preserves_core_hashing(int4_layout):
+    config, _ = int4_layout
+    original = config.quantization_config.copy()
+    with pytest.raises(ValueError, match="engram_embed_quant"):
+        native.EngramLayout.from_config(config)
+    expected = native.EngramLayout.from_config(NS(**{**vars(config), "quantization_config": {}}))
+    result = PrivateEngramLayout.from_config(config)
+    assert result.primes == expected.primes
+    assert torch.equal(result.offsets, expected.offsets)
+    assert result.row_bytes == 128 and not result.packed_fp4
+    assert config.quantization_config == original
+
+
+@pytest.mark.parametrize("key,value", [
+    ("engram_embed_layers", [1]), ("engram_embed_block_size", 64),
+    ("engram_embed_scale_dtype", "ue8m0"), ("engram_head_dim", 128),
+    ("engram_embed_int4", False), ("cpu_offload", False),
+    ("dp_shared_memory", True), ("use_thp", True),
+])
+def test_private_layout_fails_closed(int4_layout, key, value):
+    config, cfg = int4_layout
+    for obj in (config, cfg.quant_config, cfg.engram_config):
+        if hasattr(obj, key):
+            setattr(obj, key, value)
+            break
+    else:
+        config.quantization_config[key] = value
+    original = config.quantization_config.copy()
+    with pytest.raises(ValueError, match="INT4 Engram|engram_embed_layers"):
+        PrivateEngramLayout.from_config(config)
+    assert config.quantization_config == original
+
+
+@pytest.mark.parametrize("format_name", ["fp8", "mxfp4"])
+def test_private_layout_delegates_native_formats(int4_layout, format_name):
+    config, cfg = int4_layout
+    cfg.engram_config = None
+    config.quantization_config = {"engram_embed_quant": format_name}
+    result = PrivateEngramLayout.from_config(config)
+    assert result.packed_fp4 == (format_name == "mxfp4")
+    assert result.row_bytes == (128 if result.packed_fp4 else 256)
+    config.engram_layer_ids = []
+    assert PrivateEngramLayout.from_config(config) is None
 
 
 def table_for_rank(monkeypatch, rank, int4=True):

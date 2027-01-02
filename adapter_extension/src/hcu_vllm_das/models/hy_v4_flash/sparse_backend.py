@@ -479,6 +479,9 @@ class FlashSparseImpl(CoreSinkImpl):
         cache = kv_c_and_k_pe_cache
         if not (
             prefill is not None and kernel_metadata is None
+            # Core may reserve only Q concat for mixed FP8 batches. Compact
+            # prefill also needs the separate BF16 KV staging workspace.
+            and len(self.workspace_specs) >= 2
             and self._hcu_fp8_ds_mla_writer and self.kv_cache_dtype == "fp8_ds_mla"
             and q.shape[0] == attn_metadata.num_actual_tokens
             and not self.need_to_return_lse_for_decode

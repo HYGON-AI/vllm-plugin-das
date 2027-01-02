@@ -145,6 +145,12 @@ def test_slimquant_w4a8_bf16_indexer(monkeypatch, layer, scale_first, source):
     assert model.load_weights(pair)[key + "_scale"] is scale
     del wk.weight_scale
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    decoded = model.load_weights(pair)
+    assert set(decoded) == {key}
+    torch.testing.assert_close(decoded[key], loaded[key], atol=0, rtol=0)
+    with pytest.raises(ValueError, match="unpaired"):
+        model.load_weights([pair[0]])
+    quant.ignore = [prefix + "wk"]
     assert model.load_weights(pair)[key + "_scale"] is scale
 
 
@@ -444,10 +450,11 @@ def test_float_indexer_is_streamed_and_cannot_claim_another_scale():
         list(bridge.bf16_indexer_weights([orphan, orphan]))
 
 
-@pytest.mark.parametrize("case", ["disabled", "has_scale", "int8", "not_packed", "other_bits",
+@pytest.mark.parametrize("enabled", ["0", "1"])
+@pytest.mark.parametrize("case", ["has_scale", "int8", "not_packed", "other_bits",
                                    "output_activations", "bad_groups", "other_method"])
-def test_grouped_indexer_preserves_native_ownership(monkeypatch, case):
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if case == "disabled" else "1")
+def test_grouped_indexer_preserves_native_ownership(monkeypatch, case, enabled):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", enabled)
     owner = _owner()
     bridge._bind_core_loader(owner)
     model = owner()
@@ -500,16 +507,13 @@ def test_core_reader_registration(monkeypatch, enabled):
     scale = torch.tensor([[0.25], [0.5]])
     pair = [(key + "_scale", scale), (key, matrix)]
     result = model.load_weights(iter(pair))
-    if enabled:
-        assert set(result) == {key}
-        torch.testing.assert_close(result[key], (matrix.float() * scale).bfloat16(), rtol=0, atol=0)
-        model._hcu_ple_weight_update("start")
-        assert model.load_weights(pair[:1]) == {}
-        assert set(model.load_weights(pair[1:])) == {key}
-        model._hcu_ple_weight_update("validate")
-        model._hcu_ple_weight_update("end")
-    else:
-        assert result[key] is matrix and result[key + "_scale"] is scale
+    assert set(result) == {key}
+    torch.testing.assert_close(result[key], (matrix.float() * scale).bfloat16(), rtol=0, atol=0)
+    model._hcu_ple_weight_update("start")
+    assert model.load_weights(pair[:1]) == {}
+    assert set(model.load_weights(pair[1:])) == {key}
+    model._hcu_ple_weight_update("validate")
+    model._hcu_ple_weight_update("end")
 
     class Native(_owner()):
         def __init__(self):
@@ -548,9 +552,10 @@ def test_packed_dsa_core_load_and_reload(monkeypatch, layer, scale_first):
         model.load_weights(iter(pair[:1]))
 
 
-@pytest.mark.parametrize("case", ["disabled", "foreign", "unpacked", "has_scale", "int8", "no_indexer"])
-def test_native_reader_owns_other_formats(monkeypatch, case):
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if case == "disabled" else "1")
+@pytest.mark.parametrize("enabled", ["0", "1"])
+@pytest.mark.parametrize("case", ["foreign", "unpacked", "has_scale", "int8", "no_indexer"])
+def test_native_reader_owns_other_formats(monkeypatch, case, enabled):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", enabled)
     owner = _owner()
     bridge._bind_core_loader(owner)
     model = owner()
@@ -754,12 +759,12 @@ def test_updates_are_per_reader_and_chain_existing_hook(monkeypatch):
             reader.load_weights([weight])
 
 
-@pytest.mark.parametrize("case", ["disabled", "native_scale", "unused"])
-def test_split_update_preserves_native_reader(monkeypatch, case):
+@pytest.mark.parametrize("enabled", ["0", "1"])
+@pytest.mark.parametrize("case", ["native_scale", "unused"])
+def test_split_update_preserves_native_reader(monkeypatch, case, enabled):
     model, key = _transfer_reader(monkeypatch)
-    if case == "disabled":
-        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
-    elif case == "native_scale":
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", enabled)
+    if case == "native_scale":
         model.wk.weight_scale = torch.ones(2, 1)
     else:
         model.is_unused_checkpoint_weight = lambda name: name == key
@@ -812,3 +817,88 @@ def test_multimodal_core_loads_channel_indexer_before_grouping(monkeypatch, scal
     # Core applies the checkpoint mapper to ignore rules during construction.
     model.language_model.quant_config.ignore = [target]
     assert not bridge._selection(model)(source)
+
+
+def _gate_model(prefix):
+    from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
+
+    cfg = _grouped_config("int-quantized")
+    cfg["config_groups"]["wk"]["targets"] = ["Linear"]
+    cfg["ignore"] = [prefix]
+
+    class Reader(torch.nn.Module):
+        def load_weights(self, weights):
+            return dict(weights)
+
+    class Loader:
+        def create_model(self):
+            model = Reader()
+            model.config = NS()
+            model.vllm_config = NS(model_config=NS(hf_config=NS(compression_config=cfg)))
+            model.model = torch.nn.Module()
+            gate = ReplicatedLinear.__new__(ReplicatedLinear)
+            torch.nn.Module.__init__(gate)
+            gate.prefix = prefix
+            gate.quant_method = UnquantizedLinearMethod()
+            gate.weight = torch.nn.Parameter(torch.empty(1, 4, dtype=torch.bfloat16))
+            model.model.shared_expert_gate = gate
+            return model
+
+    bridge._bind_model_factory(NS(BaseModelLoader=Loader))
+    return Loader().create_model(), cfg
+
+
+@pytest.mark.parametrize("enabled", ["0", "1"])
+@pytest.mark.parametrize("prefix", [
+    "mtp.layers.0.mlp.shared_expert_gate", "model.layers.22.mlp.shared_expert_gate",
+])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_dense_gate_decodes_storage_without_changing_ct_ignore(monkeypatch, enabled, prefix, reverse):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", enabled)
+    model, cfg = _gate_model(prefix)
+    key = prefix + ".weight"
+    matrix = torch.tensor([[0, -7, 10, 127]], dtype=torch.int8)
+    scale = torch.tensor([[0.001297]], dtype=torch.bfloat16)
+    pair = [(key, matrix), (key + "_scale", scale)]
+    if reverse:
+        pair.reverse()
+    expected = (matrix.float() * scale.float()).bfloat16()
+    dense = torch.randn_like(expected)
+    assert model.load_weights([(key, dense)])[key] is dense
+    result = model.load_weights(iter(pair))
+    assert set(result) == {key} and torch.equal(result[key], expected)
+    assert cfg["ignore"] == [prefix]
+    model._hcu_ple_weight_update("start")
+    assert not model.load_weights(pair[:1])
+    pair[0][1].zero_()
+    assert torch.equal(model.load_weights(pair[1:])[key], expected)
+    model._hcu_ple_weight_update("validate")
+    model._hcu_ple_weight_update("end")
+
+
+def test_dense_gate_respects_native_ownership_and_validates_pairs():
+    prefix = "mtp.layers.0.mlp.shared_expert_gate"
+    key = prefix + ".weight"
+    model, cfg = _gate_model(prefix)
+    matrix = torch.ones(1, 4, dtype=torch.int8)
+    scale = torch.tensor([[0.25]])
+    pair = [(key, matrix), (key + "_scale", scale)]
+    with pytest.raises(ValueError, match="unpaired"):
+        model.load_weights(pair[:1])
+    with pytest.raises(ValueError, match="per-output-channel"):
+        model.load_weights([pair[0], (key + "_scale", torch.ones(4, 1))])
+    model._hcu_ple_weight_update("start")
+    model.load_weights(pair[1:])
+    with pytest.raises(ValueError, match="unpaired"):
+        model._hcu_ple_weight_update("validate")
+    model._hcu_ple_weight_update("abort")
+    assert set(model.load_weights(pair)) == {key}
+    gate = model.model.shared_expert_gate
+    gate.weight_scale = scale
+    assert model.load_weights(pair)[key] is matrix
+    del gate.weight_scale
+    cfg["config_groups"]["experts"]["targets"] = [prefix]
+    assert model.load_weights(pair)[key] is matrix
+    cfg["config_groups"]["experts"]["targets"] = ["other"]
+    model.is_unused_checkpoint_weight = lambda name: name == key
+    assert model.load_weights(pair)[key] is matrix

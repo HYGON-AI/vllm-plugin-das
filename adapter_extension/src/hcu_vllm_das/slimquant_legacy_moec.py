@@ -42,9 +42,11 @@ def qualified_host():
 
 
 def qualified_geometry(moe, layer):
+    from .moe.aiter_plans import packed_activation
+
     parallel = moe.moe_parallel_config
     return (
-        getattr(moe, "swiglu_limit", None) is None
+        packed_activation(moe, allow_uninterleaved=True).plain_silu
         and layer._slimquant_geometry == (32, 7168, 2048)
         and moe.num_experts == 256
         and moe.experts_per_token == 8

@@ -95,6 +95,7 @@ def test_packed_postload_binds_selected_provider_storage(
         assert obj.decision == prepared.decision and obj.signature == prepared.signature
         assert obj.w1_scale is s1 and obj.w2_scale is s2
         assert kwargs["topk"] == 8
+        assert kwargs["activation"] is activation
         restored.append(obj)
     monkeypatch.setitem(sys.modules, "aiter.fused_moe_layout", NS(
         PreparedMoe=PreparedMoe, PrepareSignature=Signature, resolve_runtime_weights=resolve))
@@ -118,7 +119,8 @@ def test_packed_postload_binds_selected_provider_storage(
                      logger=NS(info=lambda *a: None, debug=lambda *a: None))
     exec(compile(ast.Module(body=definitions, type_ignores=[]), str(path), "exec"), namespace)
     process = namespace["process_weights_after_loading"]
-    method = NS(_prepare_weights=prepare, _quant_type="w4a8",
+    activation = object()
+    method = NS(_prepare_weights=prepare, _quant_type="w4a8", _aiter_activation=activation,
                 moe=NS(in_dtype="bf16", experts_per_token=8))
     if not accepted:
         with pytest.raises(RuntimeError, match="unsupported packed"):
@@ -128,6 +130,7 @@ def test_packed_postload_binds_selected_provider_storage(
         return
     process(method, layer)
     assert calls[0]["backend"] == "auto"
+    assert calls[0]["activation"] is activation
     w1, w2, bound = method._prepared
     assert w1 is layer.w13_weight and w2 is layer.w2_weight
     assert bound._w1_ref() is w1 and bound._w2_ref() is w2
@@ -146,7 +149,8 @@ def test_packed_postload_binds_selected_provider_storage(
     assert layer._slimquant_ready
 
     runtime.is_weights_pre_processed = lambda: True
-    consumer = NS(moe=method.moe, _quant_type=method._quant_type)
+    consumer = NS(moe=method.moe, _quant_type=method._quant_type,
+                  _aiter_activation=activation)
     consumer._restore_prepared = lambda target: namespace["_restore_prepared"](consumer, target)
     # IPC maps tensors onto a fresh layer, not the producer's Python state.
     mapped = NS(**dict(vars(layer), _slimquant_ready=False))

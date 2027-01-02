@@ -132,12 +132,13 @@ def _check_step5_reasoning(case):
         return
     cls = parsers.get_reasoning_parser("step5")
     assert parsers.get_reasoning_parser("deepseek_r1") is DeepSeekR1ReasoningParser
-    if case != "reasoning":
+    if case == "reasoning-foreign":
         assert parsers.lazy_parsers["step5"] == stock
-        expected = OtherParser if case == "reasoning-foreign" else DeepSeekR1ReasoningParser
-        assert cls is expected
+        assert cls is OtherParser
         return
 
+    # Token accounting is independent of the custom kernel switch. In both
+    # modes the Core parser still owns text and streaming extraction.
     assert cls.extract_reasoning is DeepSeekR1ReasoningParser.extract_reasoning
     assert (cls.extract_reasoning_streaming
             is DeepSeekR1ReasoningParser.extract_reasoning_streaming)

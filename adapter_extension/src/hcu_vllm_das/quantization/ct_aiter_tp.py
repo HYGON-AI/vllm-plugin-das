@@ -9,6 +9,7 @@ from vllm.config import CUDAGraphMode, get_current_vllm_config
 from vllm.logger import init_logger
 
 from ..models.hy_v4_flash.aiter_w4a8_moe import HYV4FlashAiterW4A8Method
+from ..moe.aiter_plans import packed_activation
 from ..moe.aiter_w4a8 import MissingShape as _MissingShape
 from ..moe.int8_experts import _device_architecture
 from .ct_expert_inputs import CheckpointInputs
@@ -18,11 +19,18 @@ logger = init_logger(f"vllm.{__name__}")
 
 
 def _activation_supported(moe):
-    if moe.activation.value == "silu":
-        return True
-    return (moe.activation.value == "swiglustep"
-            and getattr(moe, "swiglu_limit", None) is not None
-            and moe.swiglu_limit > 0)
+    try:
+        packed_activation(moe)
+    except ValueError:
+        return False
+    return True
+
+
+def maybe_packed_tp(scheme, moe):
+    """Share the same TP and TP+EP contract across CT configuration classes."""
+    if supports_packed_tp(scheme, moe):
+        return CTTPAiterW4A8Method(moe)
+    return None
 
 
 def supports_packed_tp(scheme, moe):
@@ -51,7 +59,6 @@ def supports_packed_tp(scheme, moe):
             or moe.hidden_dim_unpadded != moe.hidden_dim
             or moe.intermediate_size_per_partition_unpadded != moe.intermediate_size_per_partition
             or not _activation_supported(moe) or not moe.is_act_and_mul
-            or moe.swiglu_alpha is not None or moe.swiglu_beta is not None
             or moe.has_bias or moe.is_lora_enabled):
         return False
     if not use_local_aiter_moe(_device_architecture(), moe.moe_backend):
@@ -93,6 +100,8 @@ class CTTPAiterW4A8Method(CheckpointInputs, HYV4FlashAiterW4A8Method):
             raise RuntimeError("AITER TP capture must use the local worker's weights")
 
     def create_weights(self, layer, *args, **kwargs):
+        if hasattr(layer, "activation") and packed_activation(layer) != packed_activation(self.moe):
+            raise ValueError("AITER W4A8 activation differs between layer and MoE")
         if layer.apply_router_weight_on_input:
             raise ValueError("AITER TP W4A8 cannot apply router weights on the input")
         super().create_weights(layer, *args, **kwargs)

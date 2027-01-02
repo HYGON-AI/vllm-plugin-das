@@ -8,7 +8,6 @@ from functools import cache, partial
 from importlib.metadata import version
 from inspect import Parameter, signature
 import json
-from math import isfinite
 from weakref import ref
 
 import torch
@@ -22,7 +21,7 @@ from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
 from vllm.model_executor.utils import set_weight_attrs
 
 from . import slimquant_activation as lifecycle
-from .moe.aiter_plans import require_local_aiter, resolve_gemm1_limit
+from .moe.aiter_plans import packed_activation, require_local_aiter
 from .moe.aiter_w4a8 import execute_prepared_w4a8
 from .slimquant_routes import map_packed_ep_expert_ids, prepare_packed_provider_inputs
 from .slimquant_legacy_moec import prepare_legacy_moec, uses_legacy_moec
@@ -38,24 +37,10 @@ def _aiter_version():
 
 
 def _packed_activation(owner):
-    """Translate Core's split gate/up layout to AITER's gated SiLU ABI."""
-    activation = getattr(owner, "activation", "silu")
-    activation = getattr(activation, "value", activation)
-    alpha = getattr(owner, "swiglu_alpha", None)
-    beta = getattr(owner, "swiglu_beta", None)
-    limit = resolve_gemm1_limit(owner)
-    if activation == "silu" and alpha is None and beta is None:
-        return None, limit
-    # AITER's "swigluoai" reads interleaved pairs. For [gate | up],
-    # "silu" with alpha and limit selects g * sigmoid(alpha*g) * (u + 1).
-    if (activation == "swigluoai_uninterleave" and limit is not None
-            and type(alpha) in (int, float) and isfinite(alpha) and alpha > 0
-            and type(beta) in (int, float) and beta == 1):
-        return float(alpha), limit
-    raise ValueError(
-        "Packed SlimQuant requires SiLU without alpha/beta overrides or "
-        "swigluoai_uninterleave with positive alpha, beta=1 and swiglu_limit"
-    )
+    try:
+        return packed_activation(owner, allow_uninterleaved=True)
+    except ValueError as exc:
+        raise ValueError(f"Packed SlimQuant requires a supported gated activation: {exc}") from exc
 
 
 def _guard_packed_weights(context):
@@ -123,9 +108,10 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             getattr(moe, name, False)
             for name in ("has_bias", "is_lora_enabled", "has_hash_routing")
         )
-        self._gemm1_alpha, self._gemm1_limit = _packed_activation(moe)
+        spec = _packed_activation(moe)
+        self._aiter_activation, self._gemm1_alpha, self._gemm1_limit = spec
         # ASM may ignore alpha and limit. Enforce the same ABI on IPC restore.
-        if self._gemm1_limit is not None:
+        if not spec.plain_silu:
             self._layouts = tuple(pair for pair in _PACKED_LAYOUTS if pair[0] in ("moe_c", "triton"))
         unsupported |= any(
             getattr(moe, name, None) is not None
@@ -201,7 +187,7 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             raise ValueError(
                 "packed SlimQuant router-weight-on-input is not yet supported"
             )
-        if _packed_activation(layer) != (self._gemm1_alpha, self._gemm1_limit):
+        if _packed_activation(layer) != (self._aiter_activation, self._gemm1_alpha, self._gemm1_limit):
             raise ValueError("Packed SlimQuant activation or swiglu_limit differs between layer and MoE")
         if (
             getattr(self.moe, "hidden_dim_unpadded", hidden_size) != hidden_size
@@ -367,7 +353,7 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             quant_dtype_a=torch.int8,
             dtype=self.moe.in_dtype,
             topk=self.moe.experts_per_token,
-            activation="silu",
+            activation=self._aiter_activation,
             backend="auto",
         )
         contract = (prepared.decision.family, prepared.layout)
@@ -459,7 +445,7 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
         resolve_runtime_weights(
             p1, p2, prepared, None, None,
             topk=self.moe.experts_per_token,
-            activation="silu",
+            activation=self._aiter_activation,
             quant_type=self._quant_type,
             quant_dtype_a=torch.int8,
             dtype=self.moe.in_dtype,
@@ -517,6 +503,6 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             quant_type=self._quant_type,
             quant_dtype_a=torch.int8,
             dtype=x.dtype,
-            activation="silu",
+            activation=self._aiter_activation,
             prepared=prepared,
         )

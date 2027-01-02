@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from functools import lru_cache
 from math import isfinite
 from types import MappingProxyType
-from typing import Any
+from typing import Any, NamedTuple
 
 
 def require_local_aiter():
@@ -31,6 +31,36 @@ def resolve_gemm1_limit(config, *layers):
         if value != limit:
             raise ValueError("AITER swiglu_limit differs between layer and MoE")
     return float(limit) if limit is not None else None
+
+
+class PackedActivation(NamedTuple):
+    """Arguments for AITER on split [gate | up] expert weights."""
+
+    name: str
+    alpha: float | None
+    limit: float | None
+
+    @property
+    def plain_silu(self):
+        return self.name == "silu" and self.alpha is None and self.limit is None
+
+
+def packed_activation(owner, *, allow_uninterleaved=False):
+    """Keep the position of the clamp, including a provider-owned default."""
+    activation = getattr(owner, "activation", "silu")
+    name = getattr(activation, "value", activation)
+    alpha = getattr(owner, "swiglu_alpha", None)
+    beta = getattr(owner, "swiglu_beta", None)
+    limit = resolve_gemm1_limit(owner)
+    if name in ("silu", "swiglustep") and alpha is None and beta is None:
+        return PackedActivation(name, None, limit)
+    # AITER swigluoai reads alternating pairs. Its silu + alpha ABI consumes
+    # split columns and adds 1 to the up branch.
+    if (allow_uninterleaved and name == "swigluoai_uninterleave" and limit is not None
+            and type(alpha) in (int, float) and isfinite(alpha) and alpha > 0
+            and type(beta) in (int, float) and beta == 1):
+        return PackedActivation("silu", float(alpha), limit)
+    raise ValueError("Unsupported packed AITER activation or alpha/beta overrides")
 
 
 def _flat_config(vendor):

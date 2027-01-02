@@ -232,9 +232,9 @@ def test_slimquant_ple_explicit_int8(monkeypatch, mode, declaration):
 
 @pytest.mark.parametrize("dtype,enabled,expected", [
     ("int8", True, True),
-    ("int8", False, False),
+    ("int8", False, True),
     ("fp8_e4m3", True, True),
-    ("fp8_e4m3", False, False),
+    ("fp8_e4m3", False, True),
     ("float8_e4m3fn", True, False),
     (None, True, False),
 ])
@@ -255,7 +255,8 @@ def test_core_ple_owner(monkeypatch, dtype, enabled, expected):
         assert native_ple._wrap_loader(native)(owner, sentinel) is sentinel
 
 
-def test_ct_sharded_embedding_without_dtype(monkeypatch):
+@pytest.mark.parametrize("enabled", [False, True])
+def test_ct_sharded_embedding_without_dtype(monkeypatch, enabled):
     from hcu_vllm_das.qwen4 import native_ple
 
     quant = object.__new__(ple.CompressedTensorsConfig)
@@ -264,7 +265,7 @@ def test_ct_sharded_embedding_without_dtype(monkeypatch):
     quant.ignore = []
     quant.packed_modules_mapping = {}
     quant.target_scheme_map = {"Linear": scheme}
-    monkeypatch.setattr(native_ple.hcu_env, "vllm_custom_ops_allowed", lambda: True)
+    monkeypatch.setattr(native_ple.hcu_env, "vllm_custom_ops_allowed", lambda: enabled)
     text = SimpleNamespace(split_ngram_parts=128)
     prefix = "model.layers.12.ple"
     table = f"{prefix}.ple_embedding.ngram_embedding"
@@ -310,8 +311,31 @@ def test_ct_sharded_embedding_without_dtype(monkeypatch):
     text.ple_embedding_dtype = "float8_e4m3fn"
     assert not native_ple._needs_ple_loader(text, quant, prefix)
     text.ple_embedding_dtype = None
-    monkeypatch.setattr(native_ple.hcu_env, "vllm_custom_ops_allowed", lambda: False)
-    assert not native_ple._needs_ple_loader(text, quant, prefix)
+    assert native_ple._needs_ple_loader(text, quant, prefix)
+
+
+@pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
+def test_ple_master_off_uses_torch_for_device_and_pinned(monkeypatch, dtype):
+    monkeypatch.setattr(ple.hcu_env, "vllm_custom_ops_allowed", lambda: False)
+    monkeypatch.setattr(ple, "_lookup_scaled_ple_embedding_kernel", None)
+    method = ple.Qwen4ExpPLEPerRowEmbeddingMethod(dtype)
+    weight = torch.tensor([[4, -6], [-128, 120]]).to(dtype)
+    scale = torch.tensor([[0.5], [0.25]])
+    layer = SimpleNamespace(
+        params_dtype=torch.bfloat16, embedding_dim=2, weight=weight,
+        weight_scale=scale, _uva_weight=weight,
+        shard_indices=SimpleNamespace(org_vocab_start_index=10, org_vocab_end_index=12),
+    )
+    method._uva_weight_scale = scale
+    ids = torch.tensor([[-1, 1], [0, 2]], dtype=torch.int32)
+    expected = torch.tensor([[[0, 0], [-32, 30]], [[2, -3], [0, 0]]], dtype=torch.bfloat16)
+    torch.testing.assert_close(method.embedding(layer, ids), expected)
+    output = torch.empty_like(expected)
+    method.lookup_from_pinned(layer, ids.flatten() + 10, output)
+    torch.testing.assert_close(output, expected)
+    layer.shard_indices.org_vocab_end_index = 10
+    method.lookup_from_pinned(layer, ids.flatten() + 10, output)
+    torch.testing.assert_close(output, torch.zeros_like(output))
 
 
 @pytest.fixture
@@ -347,11 +371,13 @@ def split_fp8(monkeypatch, tmp_path):
                            table=table, needs=needs, path=tmp_path / "model.safetensors")
 
 
-def test_linear_fp8_uses_proven_ple_rows(split_fp8, int8_table, monkeypatch):
+@pytest.mark.parametrize("enabled", [False, True])
+def test_linear_fp8_uses_proven_ple_rows(split_fp8, int8_table, monkeypatch, enabled):
     from safetensors.torch import save_file
     from hcu_vllm_das.qwen4 import fp8_ple
 
     case = split_fp8
+    monkeypatch.setattr(ple.hcu_env, "vllm_custom_ops_allowed", lambda: enabled)
     case.tensors[case.table + ".shard_0.hashstats_counts"] = torch.ones(2)
     case.tensors[case.table + ".token_lookup"] = torch.arange(2)
     save_file(case.tensors, str(case.path))
@@ -400,9 +426,11 @@ def test_linear_fp8_never_guesses_ple_storage(split_fp8, case):
             fixture.needs()
 
 
-def test_linear_fp8_respects_ple_overrides(split_fp8, monkeypatch):
+@pytest.mark.parametrize("enabled", [False, True])
+def test_linear_fp8_respects_ple_overrides(split_fp8, monkeypatch, enabled):
     from hcu_vllm_das.qwen4 import fp8_ple, native_ple
 
+    monkeypatch.setattr(native_ple.hcu_env, "vllm_custom_ops_allowed", lambda: enabled)
     monkeypatch.setattr(fp8_ple, "_read_tables", lambda _: pytest.fail("unexpected header scan"))
     case = split_fp8
     quant = case.runtime.quant_config
@@ -419,17 +447,15 @@ def test_linear_fp8_respects_ple_overrides(split_fp8, monkeypatch):
     for fmt in ("dummy", "ipc_cache"):
         case.runtime.load_config.load_format = fmt
         assert not case.needs()
-    case.runtime.load_config.load_format = "auto"
-    monkeypatch.setattr(native_ple.hcu_env, "vllm_custom_ops_allowed", lambda: False)
-    assert not case.needs()
 
 
+@pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("missing", [None, "row scales", "embedding rows"])
 @pytest.mark.parametrize("dtype", ["int8", None])
-def test_core_ple_loader_reentry(monkeypatch, int8_table, missing, dtype):
+def test_core_ple_loader_reentry(monkeypatch, int8_table, missing, dtype, enabled):
     from hcu_vllm_das.qwen4 import native_ple, ple_loader
 
-    monkeypatch.setattr(native_ple.hcu_env, "vllm_custom_ops_allowed", lambda: True)
+    monkeypatch.setattr(native_ple.hcu_env, "vllm_custom_ops_allowed", lambda: enabled)
     config = SimpleNamespace(ple_embedding_dtype=dtype, split_ngram_parts=2)
     monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: None)
 

@@ -26,15 +26,15 @@ class Tokenizer:
         return "".join({12: "\n", 13: " "}.get(token, "word") for token in ids)
 
 
-@pytest.fixture
-def registry(monkeypatch):
+@pytest.fixture(params=["0", "1"], ids=["stock-ops", "custom-ops"])
+def registry(monkeypatch, request):
     manager = ReasoningParserManager
     # Collection can already have activated the Plugin. Rebuild Core's real
     # aliases in private maps, then restore the caller's maps on teardown.
     monkeypatch.setattr(manager, "reasoning_parsers", {})
     monkeypatch.setattr(manager, "lazy_parsers", {})
     register_lazy_reasoning_parsers()
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", request.param)
     return manager
 
 
@@ -56,16 +56,14 @@ def test_stock_registration_only(registry, alias, core, patched):
 
 
 @pytest.mark.parametrize("alias", ["deepseek_r1", "deepseek_v3", "hy_v3"])
-@pytest.mark.parametrize("case", ["registered", "replaced", "absent", "disabled"])
-def test_preserve_owners_and_switch(registry, monkeypatch, alias, case):
+@pytest.mark.parametrize("case", ["registered", "replaced", "absent"])
+def test_preserve_owners(registry, alias, case):
     if case == "registered":
         registry.get_reasoning_parser(alias)
     elif case == "replaced":
         registry.lazy_parsers[alias] = ("other.parser", "OtherParser")
-    elif case == "absent":
-        del registry.lazy_parsers[alias]
     else:
-        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+        del registry.lazy_parsers[alias]
     before = (dict(registry.reasoning_parsers), dict(registry.lazy_parsers))
     install(alias)
     assert (registry.reasoning_parsers, registry.lazy_parsers) == before
@@ -90,7 +88,7 @@ def test_v3_counter_follows_core_delegate(registry, key, monkeypatch):
     assert identity.extract_reasoning("answer", None) == (None, "answer")
     parser.set_prompt_token_ids([10])
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
-    assert parser.count_reasoning_tokens(ids) == 1
+    assert parser.count_reasoning_tokens(ids) == 3
 
 
 @pytest.mark.parametrize(("suffix", "start", "end"), [(":opensource", 30, 31), ("", 10, 11)])
@@ -135,13 +133,13 @@ def test_hy_v3_identity_keeps_content_and_zero_usage(registry, kwargs):
     assert parser.count_reasoning_tokens((20, 21)) == 0
 
 
-def test_hy_v3_disabled_after_registration_uses_core_count(registry, monkeypatch):
+def test_hy_v3_kernel_switch_preserves_prompt_count(registry, monkeypatch):
     install("hy_v3")
     parser = registry.get_reasoning_parser("hy_v3")(Tokenizer(":opensource"), reasoning_effort="high")
     parser.set_prompt_token_ids([30])
     assert parser.count_reasoning_tokens((20, 31)) == 1
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
-    assert parser.count_reasoning_tokens((20, 31)) == 0
+    assert parser.count_reasoning_tokens((20, 31)) == 1
     assert parser.count_reasoning_tokens((30, 20, 31)) == 1
 
 

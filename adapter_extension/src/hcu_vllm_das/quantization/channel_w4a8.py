@@ -21,7 +21,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
 
 from .ct_text import TextTowerExclusions
 from .ct_w4a8_schema import channel_int4_group as _channel_int4
-from .ct_w4a8_schema import has_channel_w4a8_group, schema_matches
+from .ct_w4a8_schema import channel_int8_group, has_channel_w4a8_group
 from .ct_w4a8_weights import RawCTParameters
 from .dsv41_channel_fp8 import _is_hcu, _is_v41
 from .hy4_ct_policy import is_hy4
@@ -131,11 +131,7 @@ class DeepEPChannelInt8Method(CompressedTensorsW8A8Int8MoEMethod):
 def _channel_int8(scheme):
     from ..environment import optional_custom_ops_allowed
 
-    return (isinstance(scheme, dict) and scheme.get("format") == "int-quantized"
-            and not scheme.get("output_activations")
-            and schema_matches(scheme.get("weights"), scheme.get("input_activations"),
-                               weight_bits=8)
-            and _is_hcu() and optional_custom_ops_allowed())
+    return channel_int8_group(scheme) and _is_hcu() and optional_custom_ops_allowed()
 
 
 def _deep_ep_int8(scheme, moe):
@@ -343,10 +339,10 @@ def single_decoder_config(config):
     """Keep CT alias resolution local to the draft. No changes to the target."""
     from copy import copy, deepcopy
 
-    from ..environment import optional_custom_ops_allowed
-
+    # The decoder alias describes the checkpoint, including for Core Triton.
+    # Optional kernel selection remains in the backend dispatch.
     quant = getattr(config, "quant_config", None)
-    if not isinstance(quant, ChannelW4A8Config) or not optional_custom_ops_allowed():
+    if not isinstance(quant, ChannelW4A8Config):
         return config
     hf = config.model_config.hf_config
     index = getattr(hf, "num_hidden_layers", None)
@@ -367,8 +363,9 @@ def channel_moe_method(scheme, moe, prefix):
 
         return make_packed_method(scheme, moe)
     if moe.moe_backend == "aiter" and _channel_int4(scheme):
-        from .ct_aiter_tp import CTTPAiterW4A8Method, supports_packed_tp
+        from .ct_aiter_tp import maybe_packed_tp
 
-        if supports_packed_tp(scheme, moe):
-            return CTTPAiterW4A8Method(moe)
+        method = maybe_packed_tp(scheme, moe)
+        if method is not None:
+            return method
     return ChannelW4A8Method(scheme["weights"], scheme["input_activations"], moe, prefix)

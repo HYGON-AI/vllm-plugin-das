@@ -8,6 +8,7 @@ from weakref import ref
 
 import torch
 from compressed_tensors.quantization import QuantizationArgs
+from hcu_adapter.infra import hcu_env
 from torch import nn
 from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
@@ -357,6 +358,21 @@ def from_quant_config(
     return Qwen4ExpPLEUnquantizedEmbeddingMethod()
 
 
+def _torch_lookup(weight, scales, ids, output, start, end):
+    """Gather only requested local rows, including through Core's UVA views."""
+    if end <= start:
+        output.zero_()
+        return
+    flat = ids.reshape(-1).long()
+    owned = (flat >= start) & (flat < end)
+    rows = torch.where(owned, flat - start, 0)
+    # Gather bytes first so the backend does not need FP8 index_select.
+    values = weight.view(torch.uint8).index_select(0, rows).view(weight.dtype).float()
+    values.mul_(scales.index_select(0, rows).reshape(-1, 1))
+    values.masked_fill_(~owned[:, None], 0)
+    output.copy_(values.reshape_as(output))
+
+
 class Qwen4ExpPLEPerRowEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
     """Serialized INT8 or E4M3 rows with one scale per vocabulary entry."""
 
@@ -367,6 +383,7 @@ class Qwen4ExpPLEPerRowEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
         if storage_dtype not in (torch.int8, torch.float8_e4m3fn):
             raise ValueError("Row-scaled PLE storage must be INT8 or E4M3")
         self.storage_dtype = storage_dtype
+        self._use_custom_lookup = hcu_env.vllm_custom_ops_allowed()
         # Keep the shared config for post-load calls outside its context;
         # update_config replaces its load_config when switching loaders.
         self._vllm_config = get_current_vllm_config_or_none()
@@ -473,6 +490,9 @@ class Qwen4ExpPLEPerRowEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
             dtype=self.lookup_dtype(layer),
             device=input_.device,
         )
+        if not self._use_custom_lookup:
+            _torch_lookup(layer.weight, layer.weight_scale, input_, output, 0, layer.weight.shape[0])
+            return output
         _lookup_scaled_ple_embedding_kernel[(input_.numel(),)](
             layer.weight,
             layer.weight_scale,
@@ -491,6 +511,13 @@ class Qwen4ExpPLEPerRowEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
         ids: torch.Tensor,
         output: torch.Tensor,
     ) -> None:
+        if not self._use_custom_lookup:
+            _torch_lookup(
+                layer._uva_weight, self._uva_weight_scale, ids, output,
+                layer.shard_indices.org_vocab_start_index,
+                layer.shard_indices.org_vocab_end_index,
+            )
+            return
         _lookup_scaled_ple_embedding_kernel[(ids.numel(),)](
             layer._uva_weight,
             self._uva_weight_scale,

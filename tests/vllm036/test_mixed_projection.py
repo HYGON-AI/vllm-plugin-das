@@ -32,7 +32,6 @@ class TestMergedLinearStub(nn.Module):
 @pytest.fixture
 def setup(monkeypatch):
     monkeypatch.setattr(channel_w4a8, "_is_hcu", lambda: True)
-    monkeypatch.setattr(mixed, "optional_custom_ops_allowed", lambda: True)
     rule = dict(weights=dict(num_bits=8, strategy="channel", type="int"),
                 input_activations=dict(num_bits=8, strategy="token", type="int", dynamic=True),
                 format="int-quantized")
@@ -92,8 +91,8 @@ def test_core_loader_receives_shard_and_scale_names(setup):
         model.load_weights([("attn.q.weight", 7, {"loaded_shard_id": 0})])
 
 
-@pytest.mark.parametrize("mode", ["uniform", "packed_ignore", "packed_rule", "disabled"])
-def test_preserves_core_precedence(setup, monkeypatch, mode):
+@pytest.mark.parametrize("mode", ["uniform", "packed_ignore", "packed_rule"])
+def test_preserves_core_precedence(setup, mode):
     quant, build = setup
     if mode == "uniform":
         quant.ignore.clear()
@@ -101,9 +100,14 @@ def test_preserves_core_precedence(setup, monkeypatch, mode):
         quant.ignore.append("layers.0.attn.packed")
     elif mode == "packed_rule":
         quant.target_scheme_map[r"re:.*\.packed$"] = quant.target_scheme_map["Linear"]
-    else:
-        monkeypatch.setattr(mixed, "optional_custom_ops_allowed", lambda: False)
     assert type(build()) is TestMergedLinearStub
+
+
+def test_master_off_keeps_storage_without_enabling_int8_kernel(setup, monkeypatch):
+    quant, build = setup
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert not channel_w4a8._channel_int8(quant.target_scheme_map["Linear"])
+    assert len(build().parts) == 2
 
 
 def test_mixed_does_not_silently_invent_unsupported_scheme(setup):
@@ -113,15 +117,19 @@ def test_mixed_does_not_silently_invent_unsupported_scheme(setup):
         build()
 
 
+@pytest.mark.parametrize("enabled", ["0", "1"])
+@pytest.mark.parametrize("storage", ["ct", "slim_ignore", "slim_scopes"])
 @pytest.mark.parametrize("tp_size, rank", [(2, 1), (4, 3)])
-def test_glm5next_core_reloads_scales_and_replicated_shards(monkeypatch, tp_size, rank):
+def test_glm5next_core_reloads_scales_and_replicated_shards(
+    monkeypatch, tp_size, rank, storage, enabled,
+):
     """Use real Core TP loaders with a small checkpoint on a nonzero rank."""
     from vllm.model_executor import parameter
     from vllm.model_executor.layers import linear
     from vllm.models.glm5next.common import kda, model
 
     monkeypatch.setattr(channel_w4a8, "_is_hcu", lambda: True)
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", enabled)
     for module in (linear, parameter):
         for name, value in (("get_tensor_model_parallel_rank", rank),
                             ("get_tensor_model_parallel_world_size", tp_size)):
@@ -151,6 +159,13 @@ def test_glm5next_core_reloads_scales_and_replicated_shards(monkeypatch, tp_size
             "input_activations": dict(type="int", num_bits=8, strategy="token", dynamic=True),
         }},
     })
+    if storage != "ct":
+        from hcu_vllm_das.slimquant import SlimQuantConfig
+
+        gates = ["self_attn." + n + "_proj" for n in ("b", "f_a", "g_a")]
+        scopes = ({"ignore": ["language_model.model.layers.0." + n for n in gates]}
+                  if storage == "slim_ignore" else {"modules_to_not_convert": gates})
+        quant = SlimQuantConfig({"quant_method": "slimquant_w4a8", **scopes})
     quant.packed_modules_mapping = model.Glm5NextForConditionalGeneration.packed_modules_mapping
     prefix = "layers.0.self_attn."
     packed = prefix + "in_proj_qkvbfg_a"

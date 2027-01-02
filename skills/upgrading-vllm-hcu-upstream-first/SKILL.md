@@ -15,6 +15,12 @@ reviewed metadata and test inventory together.
 
 ## Verify shared paths before reporting model coverage
 
+Apply [修复范围必查](../vllm-hcu-mr-review/SKILL.md#修复范围必查) to every
+port and regression. Trace the failing example to the Core contract, inventory
+other callers and alternate implementations before editing, and put shared
+policy at their common entry point. In the PR, record each affected path,
+the evidence for any exclusion and the remaining untested cases.
+
 Gate optional transforms at the shared execution point. With
 `VLLM_HCU_USE_CUSTOM_OPS=0`, check the actual fallback inputs and outputs for
 both prefill and decode, including a previously selected graph scope. A G12
@@ -1247,6 +1253,13 @@ using the paired Adapter's EvalScope options `--graph-logs decode.before
 decode.after --expected-graph-mode PIECEWISE`. Count the target dispatches
 and DSpark proposals separately. The FULL bridge installation message alone
 cannot establish draft graph replay.
+
+Check the Engram table format separately from the MoE weight format. For
+private INT4 tables validate the quantization owner, BF16 scales, block size,
+head width and layer coverage before allocation. Compare hash offsets against
+Core and verify that the original HF config and native FP8 and MXFP4 paths
+remain intact. Exercise the real backbone constructor as well as table lookup.
+Do not infer table support from a checkpoint name, card type or TP size.
 
 For V4.1 Flash W4A8 on gfx936 DP8, verify both Engram table registrations.
 The default shared CPU path can register the first 94.42 GiB table and

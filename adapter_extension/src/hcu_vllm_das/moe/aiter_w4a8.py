@@ -33,17 +33,17 @@ class MissingShape(RuntimeError):
 
 
 def resolve_w4a8(query, tokens, experts, intermediate, hidden, topk, quant_type, solution,
-                 allow_raw=False):
+                 allow_raw=False, activation="silu"):
     ok, config = query(
         tokens, experts, 2 * intermediate, hidden, hidden, topk, 0, torch.bfloat16,
-        quant_type, activation='silu', gated=True,
+        quant_type, activation=activation, gated=True,
     )
     # Only standard TP can store the unshuffled signed-nibble layout. The
     # tiled loaders have a different ABI and require a shuffled solution.
     if ok and config.solution_type == 'triton' and not allow_raw:
         ok, config = query(
             tokens, experts, 2 * intermediate, hidden, hidden, topk, 0, torch.bfloat16,
-            quant_type, activation='silu', gated=True, spec_sol_type=solution,
+            quant_type, activation=activation, gated=True, spec_sol_type=solution,
         )
     if (ok and allow_raw and config.solution_type == 'triton'
             and config.quant_type == quant_type and config.dtype == torch.bfloat16
