@@ -15,7 +15,6 @@ from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compress
 )
 
 from ..adapter_api import adapter_module_name, optional_adapter_module
-from . import triton_quant_activation as _triton_qa
 from . import v41_int8_quant as sources
 from .v41_int8_quant import declared_method, native_quant, reviewed_function, source_matches
 
@@ -36,7 +35,7 @@ _SCHEME_APPLY = reviewed_function(
     sources.SCHEME_APPLY_SOURCE,
 )
 _KERNEL_APPLY = reviewed_function(
-    _triton_qa.native_int8_apply_binding(TritonInt8LinearKernel),
+    TritonInt8LinearKernel.apply_weights,
     sources.KERNEL_APPLY_SOURCE,
 )
 _KERNEL_PARAMS = reviewed_function(
@@ -110,22 +109,6 @@ def original_method(owner, name, expected) -> bool:
     return name not in owner.__dict__ and bound_method_matches(owner, name, expected)
 
 
-def _native_kernel_apply(kernel) -> bool:
-    if _KERNEL_APPLY is None:
-        return False
-    if original_method(kernel, 'apply_weights', _KERNEL_APPLY):
-        return True
-    binding = _triton_qa._INT8_APPLY_BINDING
-    if (
-        binding is not None
-        and binding[0] is type(kernel)
-        and binding[2] is _KERNEL_APPLY
-        and getattr(type(kernel), 'apply_weights', None) is binding[1]
-    ):
-        return original_method(kernel, 'apply_weights', binding[1])
-    return False
-
-
 def native_module_call(layer) -> bool:
     # nn.Module can run a compiled wrapper or an overridden call entry point
     # even when forward is unchanged and no hooks have been registered.
@@ -169,7 +152,7 @@ def native_channel_int8_consumer(layer, *, allow_hcu_linear=False) -> bool:
         and getattr(scheme, 'input_symmetric', False)
         and type(kernel) is TritonInt8LinearKernel
         and getattr(getattr(kernel, 'config', None), 'input_symmetric', False)
-        and _native_kernel_apply(kernel)
+        and original_method(kernel, 'apply_weights', _KERNEL_APPLY)
         and original_method(kernel, '_get_layer_params', _KERNEL_PARAMS)
         and type(names) in (list, tuple) and tuple(names) == _CHANNEL_PARAMS
         and getattr(layer, 'input_scale', None) is None

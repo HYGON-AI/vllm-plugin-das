@@ -89,7 +89,7 @@ class HcuDSV41CTW4A8Config(CompressedTensorsConfig):
         parallel = getattr(moe, "moe_parallel_config", None)
         cfg = get_current_vllm_config()
         pcp_ht_eager = (
-            getattr(cfg.model_config, "enforce_eager", False)
+            getattr(getattr(cfg, "model_config", None), "enforce_eager", False)
             and getattr(parallel, "tp_size", None) == 1
             and getattr(parallel, "dp_size", None) == 1
             and getattr(parallel, "use_deepep_ht_kernels", False)

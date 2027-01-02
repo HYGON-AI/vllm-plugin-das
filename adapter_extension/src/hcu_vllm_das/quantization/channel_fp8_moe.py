@@ -132,16 +132,13 @@ def create_channel_fp8_moe_method(weight_quant, input_quant, moe, layer_name=Non
     )
     backend = getattr(moe, "moe_backend", None)
     if backend == "deep_gemm_mega_moe":
-        is_v41_pcp_shape = (
-            getattr(moe, "num_logical_experts", None) == 384
-            and (
-                getattr(moe, "experts_per_token", None),
-                getattr(moe, "hidden_dim", None),
-                getattr(moe, "intermediate_size_per_partition", None),
-            )
-            == (6, 5120, 2304)
+        explicit_non_v41 = (
+            getattr(moe, "num_logical_experts", None) not in (None, 384)
+            or getattr(moe, "experts_per_token", None) not in (None, 6)
+            or getattr(moe, "hidden_dim", None) not in (None, 5120)
+            or getattr(moe, "intermediate_size_per_partition", None) not in (None, 2304)
         )
-        if ht_target and pcp_size in (4, 8) and ep_size == pcp_size and is_v41_pcp_shape:
+        if ht_target and pcp_size in (4, 8) and ep_size == pcp_size and not explicit_non_v41:
             from ..moe.dsv41_megamoe import HcuDSV41MegaMoEMethod, HcuDSV41PCP4MegaMoEMethod
 
             method = HcuDSV41PCP4MegaMoEMethod if pcp_size == 4 else HcuDSV41MegaMoEMethod

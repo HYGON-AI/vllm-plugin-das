@@ -481,12 +481,12 @@ def test_triton_quant_activation_and_attention_fusion_guards(monkeypatch):
 
     int8_k = object.__new__(TritonInt8LinearKernel)
     int8_k.config = SimpleNamespace(is_static_input_scheme=False, input_symmetric=True)
-    assert int8_k.input_quant_key() == kInt8DynamicTokenSym
+    # TritonInt8LinearKernel remains untouched so native INT8 callable anchors stay intact.
+    assert not hasattr(TritonInt8LinearKernel.apply_weights, "__wrapped__")
 
-    # Master switch OFF disables key exposure cleanly.
+    # Master switch OFF disables FP8 key exposure cleanly.
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
     assert fp8_k.input_quant_key() is None
-    assert int8_k.input_quant_key() is None
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS")
 
     # Attention fusion guards (non-short-circuiting via CUDA-like tensors).
@@ -604,20 +604,14 @@ def test_megamoe_dp_extent_chunk_padding_v4_pcp_and_int8_consumer(monkeypatch):
     v4_method = channel_fp8_moe.create_channel_fp8_moe_method(None, None, moe_v4_pcp, "layers.0.ffn.experts")
     assert isinstance(v4_method, mod.HcuDeepGemmMegaMoEMethod)
 
-    # 4. triton_quant_activation.install() preserves v41_int8_consumer admission while rejecting foreign wraps.
+    # 4. triton_quant_activation.install() leaves TritonInt8LinearKernel untouched for
+    #    both v41_int8_consumer and hcu_adapter lightop_int8_linear native anchors.
     assert triton_quant_activation.install() is True
+    assert not hasattr(TritonInt8LinearKernel.apply_weights, "__wrapped__")
     kernel = object.__new__(TritonInt8LinearKernel)
-    assert v41_int8_consumer._native_kernel_apply(kernel) is True
-    cur_apply = TritonInt8LinearKernel.apply_weights
-
-    @wraps(cur_apply)
-    def foreign_wrap(self, layer, x, bias=None):
-        return cur_apply(self, layer, x, bias=bias)
-
-    with monkeypatch.context() as mp:
-        mp.setattr(TritonInt8LinearKernel, "apply_weights", foreign_wrap)
-        assert v41_int8_consumer._native_kernel_apply(kernel) is False
-    assert v41_int8_consumer._native_kernel_apply(kernel) is True
+    assert v41_int8_consumer.original_method(
+        kernel, "apply_weights", v41_int8_consumer._KERNEL_APPLY
+    ) is True
 
     # 5. DSV4.1 DecoderReplayCudaGraphManager.run dtype alignment: int32 input_ids -> int64 buffer.
     from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
