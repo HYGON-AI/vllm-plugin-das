@@ -61,20 +61,26 @@ def select_projection(config, layer, prefix):
         return UnquantizedLinearMethod()
     parent = prefix.rpartition(".")[0]
     names = [f"{parent}.{name}" for name in _BRANCHES]
-    if not config.legacy_format and should_ignore_layer(
+    fused = not config.legacy_format and should_ignore_layer(
         prefix, config.dense_modules, use_fnmatch=True
-    ):
+    )
+    if fused:
         ignored = [config._ignored(name) for name in names]
         if all(ignored):
             return UnquantizedLinearMethod()
-        if any(ignored):
+        if not any(ignored):
+            return config._ct_method(layer, prefix)
+        # A broad include also matches the synthetic packed name. Only an
+        # explicit fused target takes precedence over shard selection.
+        if prefix in config.dense_modules:
             raise ValueError(f"Fused INT8 declaration conflicts with ignored shards at {prefix}")
-        return config._ct_method(layer, prefix)
     enabled = tuple(config.is_quantized_linear(name) for name in names)
     if all(enabled):
         # Uniform declarations may name just the constituent projections.
         return config._ct_method(layer, names[0])
     if not any(enabled):
+        if fused:
+            raise ValueError(f"Fused INT8 declaration conflicts with ignored shards at {prefix}")
         if all(config._ignored(name) for name in names):
             return UnquantizedLinearMethod()
         return None

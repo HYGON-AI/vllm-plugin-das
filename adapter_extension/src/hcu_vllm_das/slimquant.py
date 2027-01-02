@@ -8,6 +8,7 @@ from functools import wraps
 from glob import has_magic
 import re
 import sys
+from types import MethodType
 
 import torch
 from compressed_tensors.quantization import QuantizationArgs
@@ -107,16 +108,31 @@ class SlimQuantInt8Linear(CompressedTensorsLinearMethod):
         loader = layer.weight.weight_loader
         prefix = layer.prefix
 
-        @wraps(loader)
-        def load(param, loaded_weight, *args, **kwargs):
+        def check(loaded_weight):
             if loaded_weight.is_floating_point():
                 raise ValueError(
                     f"Floating-point weight for SlimQuant INT8 layer {prefix!r}: "
                     "check checkpoint exclusions or use a mixed-precision projection loader"
                 )
-            return loader(param, loaded_weight, *args, **kwargs)
 
-        layer.weight.weight_loader = load
+        # Core can detach a bound method from its owner in reload metadata.
+        # Neither the closure nor __wrapped__ may retain that owner.
+        if isinstance(loader, MethodType) and loader.__self__ is layer:
+            original = loader.__func__
+
+            @wraps(original)
+            def bound(owner, param, loaded_weight, *args, **kwargs):
+                check(loaded_weight)
+                return original(owner, param, loaded_weight, *args, **kwargs)
+
+            layer.weight.weight_loader = MethodType(bound, layer)
+        else:
+            @wraps(loader)
+            def load(param, loaded_weight, *args, **kwargs):
+                check(loaded_weight)
+                return loader(param, loaded_weight, *args, **kwargs)
+
+            layer.weight.weight_loader = load
         self._raw_weight_shape = tuple(layer.weight.shape)
         self.supports_pre_processed_weights = type(layer.scheme.kernel) in (
             AiterInt8LinearKernel,

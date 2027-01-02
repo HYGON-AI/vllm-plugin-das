@@ -130,6 +130,48 @@ def test_module_scopes_exclude_complete_segments_and_descendants(legacy):
         assert isinstance(cfg.get_quant_method(layer, base + name), SlimQuantInt8Linear)
 
 
+def test_int8_loader_preserves_reload_signature_without_retaining_layer(monkeypatch):
+    import gc
+    import inspect
+    import weakref
+    from types import SimpleNamespace as NS
+
+    import torch
+    from hcu_vllm_das.slimquant import (
+        CompressedTensorsLinearMethod, SlimQuantConfig, SlimQuantInt8Linear,
+    )
+    from vllm.model_executor.model_loader.reload.layerwise import (
+        LAYERWISE_INFO, make_online_process_loader, record_metadata_for_reloading,
+    )
+
+    class Layer(torch.nn.Module):
+        prefix = "projection"
+        scheme = NS(kernel=None)
+
+        def loader(self, param, loaded_weight, *, shard_id=None):
+            param.data.copy_(loaded_weight)
+            return shard_id
+
+    def create(self, layer, **kwargs):
+        layer.weight = torch.nn.Parameter(torch.zeros(4, dtype=torch.int8), requires_grad=False)
+        layer.weight.weight_loader = layer.loader
+
+    monkeypatch.setattr(CompressedTensorsLinearMethod, "create_weights", create)
+    layer = Layer()
+    SlimQuantInt8Linear(SlimQuantConfig(checkpoint_config(legacy=True))).create_weights(layer)
+    assert inspect.signature(layer.weight.weight_loader) == inspect.signature(layer.loader)
+    assert layer.weight.weight_loader(layer.weight, torch.ones(4, dtype=torch.int8), shard_id=3) == 3
+    with pytest.raises(ValueError, match="Floating-point weight"):
+        layer.weight.weight_loader(layer.weight, loaded_weight=torch.ones(4))
+    record_metadata_for_reloading(layer)
+    assert layer in LAYERWISE_INFO
+    assert inspect.signature(make_online_process_loader(layer, "weight")) == inspect.signature(layer.loader)
+    ref = weakref.ref(layer)
+    del layer
+    gc.collect()
+    assert ref() is None
+
+
 @pytest.mark.parametrize("merged", [False, True])
 def test_projection_rejects_bf16_before_copy(monkeypatch, merged):
     from types import SimpleNamespace as NS
@@ -1489,6 +1531,11 @@ def test_mixed_expert_layers_follow_config_and_preserve_int8(monkeypatch):
     ("explicit_fused", "int8"),
     ("fused_with_shard", "int8"),
     ("fused_partial_ignore", "conflict"),
+    ("wildcard", "split"),
+    ("path_glob", "split"),
+    ("regex", "split"),
+    ("explicit_and_glob", "conflict"),
+    ("glob_partial", "reject"),
     ("partial_qkv", "reject"),
     ("quantized_gate", "reject"),
 ])
@@ -1505,11 +1552,21 @@ def test_slimquant_kda_method_selection(case, expected):
     included = {"explicit_qkv": names[:3], "explicit_all": names, "explicit_fused": [fused],
                 "fused_partial_ignore": [fused], "fused_with_shard": [fused, names[0]],
                 "partial_qkv": names[:2], "quantized_gate": names[:4]}
+    patterns = {"wildcard": ["*"], "path_glob": ["language_model.model.layers.*.self_attn.*"],
+                "regex": [r"re:.*\.self_attn\..*"], "explicit_and_glob": ["*", fused],
+                "glob_partial": ["*"]}
+    included.update(patterns)
     raw = checkpoint_config(legacy=case not in included)
     if case in included:
         raw["mixed_precision"]["w8a8_include"]["modules"] = included[case]
         if case == "fused_partial_ignore":
             raw["ignore"] = [names[1]]
+        elif case in patterns:
+            if case == "regex":
+                raw["ignore"] = names[3:]
+            else:
+                excluded = branches[4:] if case == "glob_partial" else branches[3:]
+                raw["modules_to_not_convert"] = ["self_attn." + name for name in excluded]
     else:
         excluded = branches if case == "ignore_all" else branches[3:]
         raw["modules_to_not_convert"] = ["self_attn." + name for name in excluded]
@@ -1964,6 +2021,25 @@ def test_latent_slimquant_rejects_partial_or_conflicting_data(latent_mapper, cas
         list(mapper.apply(items))
     dense = weight.bfloat16()
     assert dict(mapper.apply([(name, dense)]))[name] is dense
+
+
+def test_latent_transfer_skips_unrelated_slimquant_models(latent_mapper):
+    from types import SimpleNamespace as NS
+
+    from hcu_vllm_das import slimquant
+    from hcu_vllm_das.quantization.channel_projections import uses_latent_transfer
+
+    quant, runner = latent_mapper
+    cfg = slimquant.get_current_vllm_config_or_none()
+    cfg.quant_config = quant
+    cfg.weight_transfer_config = object()
+    ctx = NS(vllm_config=cfg)
+    assert uses_latent_transfer(ctx)
+    assert not hasattr(runner, "_hcu_projection_update")
+    del runner.routed_input_transform, runner.routed_output_transform
+    assert not uses_latent_transfer(ctx)
+    cfg.compilation_config.static_all_moe_layers.clear()
+    assert not uses_latent_transfer(ctx)
 
 
 @pytest.mark.parametrize("scale_first", [True, False])

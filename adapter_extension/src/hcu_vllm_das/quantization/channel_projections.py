@@ -219,7 +219,8 @@ def uses_latent_transfer(context):
         return False
     from ..slimquant import SlimQuantConfig
 
-    return isinstance(getattr(config, "quant_config", None), SlimQuantConfig)
+    quant = getattr(config, "quant_config", None)
+    return isinstance(quant, SlimQuantConfig) and _latent_targets(quant, config)[0] is not None
 
 
 def bind_latent_transfer(context):
