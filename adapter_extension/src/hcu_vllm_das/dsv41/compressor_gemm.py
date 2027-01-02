@@ -296,9 +296,9 @@ def _try_mmac(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
     needs_warmup = (
         not can_run
         and not bf16_fp32_mmac._is_compiled(arch)
-        and weight.shape[0] in (1024, 2048)
-        and x.shape[1] >= 64
-        and x.shape[1] % 64 == 0
+        and weight.shape[0] in bf16_fp32_mmac.SUPPORTED_N
+        and x.shape[1] >= 128
+        and x.shape[1] % 128 == 0
     )
     if not can_run and not needs_warmup:
         return None

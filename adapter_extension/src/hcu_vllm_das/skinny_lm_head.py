@@ -315,14 +315,26 @@ def install() -> bool:
                         num_pad = int(getattr(shard, "num_org_vocab_padding", 0))
                         vocab_start = int(getattr(shard, "org_vocab_start_index", 0))
                         org_vocab_size = getattr(self, "org_vocab_size", None)
+                        lm_head_org_vocab = getattr(lm_head, "org_vocab_size", None)
+                        lm_head_org_padded = getattr(
+                            lm_head, "org_vocab_size_padded", None
+                        )
                         valid_n = n - num_pad
                         if isinstance(org_vocab_size, int):
                             valid_n = min(valid_n, org_vocab_size - vocab_start)
-                        # Require uniform admission across all TP ranks so no rank
-                        # can diverge into fallback while peers enter all_gather.
+                        if isinstance(lm_head_org_vocab, int):
+                            valid_n = min(valid_n, lm_head_org_vocab - vocab_start)
+                        # Require globally rank-invariant admission for TP>1 so
+                        # no rank can diverge into fallback while peers enter
+                        # tensor_model_parallel_all_gather (including models with
+                        # added/LoRA vocab or smaller lm_head.org_vocab_size).
                         tp_uniform_ok = tp_size == 1 or (
                             isinstance(org_vocab_size, int)
-                            and org_vocab_size > (tp_size - 1) * n
+                            and isinstance(lm_head_org_vocab, int)
+                            and isinstance(lm_head_org_padded, int)
+                            and lm_head_org_padded == tp_size * n
+                            and min(org_vocab_size, lm_head_org_vocab)
+                            > (tp_size - 1) * n
                             and vocab_start % n == 0
                         )
                         if (

@@ -516,6 +516,8 @@ def test_skinny_lm_head_argmax_vocab_cutoff_added_vocab_and_tp_uniform(
     lm_tp2 = NS(
         weight=w,
         tp_size=2,
+        org_vocab_size=2 * n - 64,
+        org_vocab_size_padded=2 * n,
         shard_indices=NS(
             org_vocab_start_index=0,
             num_org_vocab_padding=0,
@@ -548,6 +550,79 @@ def test_skinny_lm_head_argmax_vocab_cutoff_added_vocab_and_tp_uniform(
     with torch.no_grad():
         lp_tp2_unbal.get_top_tokens(lm_tp2, x, None)
     assert fallback_calls == ["tp2_fb"]
+
+    # 5) TP=2 with added vocab on rank 1 only (rank 0 shard has num_added_elements_padded=0,
+    #    but global org_vocab_size_padded != tp_size * n): BOTH rank 0 and rank 1 fall back
+    #    symmetrically, preventing TP collective deadlock.
+    lp_tp2_added = lp_mod.LogitsProcessor(
+        vocab_size=2 * n, org_vocab_size=2 * n - 128, scale=1.0, soft_cap=None
+    )
+    fallback_calls.clear()
+    monkeypatch.setattr(
+        lp_tp2_added,
+        "_apply_head",
+        lambda *a, **kw: fallback_calls.append("added_fb") or torch.zeros((4, 16)),
+    )
+    monkeypatch.setattr(lp_tp2_added, "_mask_outside_vocab", lambda lm, logits: logits)
+    lm_tp2_added_r0 = NS(
+        weight=w,
+        tp_size=2,
+        org_vocab_size=2 * n - 128,
+        org_vocab_size_padded=2 * n - 64,
+        shard_indices=NS(
+            org_vocab_start_index=0,
+            num_org_vocab_padding=0,
+            num_added_elements_padded=0,
+            num_org_elements_padded=n,
+        ),
+        quant_method=UnquantizedEmbeddingMethod(),
+    )
+    lm_tp2_added_r1 = NS(
+        weight=w,
+        tp_size=2,
+        org_vocab_size=2 * n - 128,
+        org_vocab_size_padded=2 * n - 64,
+        shard_indices=NS(
+            org_vocab_start_index=n,
+            num_org_vocab_padding=64,
+            num_added_elements_padded=64,
+            num_org_elements_padded=n - 64,
+        ),
+        quant_method=UnquantizedEmbeddingMethod(),
+    )
+    with torch.no_grad():
+        lp_tp2_added.get_top_tokens(lm_tp2_added_r0, x, None)
+        lp_tp2_added.get_top_tokens(lm_tp2_added_r1, x, None)
+    assert fallback_calls == ["added_fb", "added_fb"]
+
+    # 6) TP=2 where lm_head.org_vocab_size <= (tp_size - 1) * n < lp.org_vocab_size:
+    #    BOTH ranks fall back symmetrically.
+    lp_tp2_small_head = lp_mod.LogitsProcessor(
+        vocab_size=2 * n, org_vocab_size=2 * n - 64, scale=1.0, soft_cap=None
+    )
+    fallback_calls.clear()
+    monkeypatch.setattr(
+        lp_tp2_small_head,
+        "_apply_head",
+        lambda *a, **kw: fallback_calls.append("head_fb") or torch.zeros((4, 16)),
+    )
+    monkeypatch.setattr(lp_tp2_small_head, "_mask_outside_vocab", lambda lm, logits: logits)
+    lm_tp2_small_r0 = NS(
+        weight=w,
+        tp_size=2,
+        org_vocab_size=n - 16,
+        org_vocab_size_padded=2 * n,
+        shard_indices=NS(
+            org_vocab_start_index=0,
+            num_org_vocab_padding=0,
+            num_added_elements_padded=0,
+            num_org_elements_padded=n,
+        ),
+        quant_method=UnquantizedEmbeddingMethod(),
+    )
+    with torch.no_grad():
+        lp_tp2_small_head.get_top_tokens(lm_tp2_small_r0, x, None)
+    assert fallback_calls == ["head_fb"]
 
 
 def test_gdn_mtp_workspace_capture_isolation_and_hc_combine_guards(
@@ -594,7 +669,7 @@ def test_hyv4_single_group_route_respects_masks_padding_when_skip_padding_false(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import vllm.envs as vllm_envs
-    from vllm.forward_context import ForwardContext, set_forward_context
+    from vllm._aiter_ops import rocm_aiter_ops
     from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
         GroupedTopKRouter,
     )
@@ -602,6 +677,7 @@ def test_hyv4_single_group_route_respects_masks_padding_when_skip_padding_false(
 
     monkeypatch.setattr(sg, "_compiled_select", lambda: sg._select_impl)
     monkeypatch.setattr(sg, "is_hcu_platform", lambda: True)
+    monkeypatch.setattr(rocm_aiter_ops, "is_fused_moe_enabled", lambda: False)
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
     monkeypatch.setattr(vllm_envs, "VLLM_MOE_SKIP_PADDING", True)

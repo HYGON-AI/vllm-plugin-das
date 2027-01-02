@@ -69,7 +69,7 @@ def _get_kernel():
     import triton
     import triton.language as tl
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["M", "H"])
     def _mla_value_bmm_kernel(
         X,
         W,

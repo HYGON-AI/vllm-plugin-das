@@ -800,13 +800,16 @@ def test_skinny_lm_head_parity_padding_and_graph_replay_hcu(hcu_arch, monkeypatc
         n, m_test, vocab_start, num_pad = 248320, 24, 0, 64
 
     weight = torch.randn(n, k, dtype=torch.bfloat16, device=device) * 0.02
-    # Poison padded tail rows so argmax MUST respect valid_n = n - num_pad.
-    weight[n - num_pad :].fill_(5.0)
     x = torch.randn(m_test, k, dtype=torch.bfloat16, device=device) * 0.2
-    # Plant a distinct clear winner per row inside valid range [0, n - num_pad).
+    # Plant a distinct winner per row inside valid range [0, n - num_pad).
     expected_local = torch.arange(10, 10 + m_test, dtype=torch.int64, device=device)
     for row in range(m_test):
         weight[expected_local[row]] = x[row] * 4.0
+    # Poison padded tail rows with a STRONGER x-correlated vector (x * 8.0) so
+    # unmasked argmax provably selects the padded tail, ensuring valid_n masking
+    # is genuinely exercised rather than passing vacuously.
+    for row in range(m_test):
+        weight[n - num_pad + row] = x[row] * 8.0
 
     monkeypatch.setattr(
         lp_mod,
@@ -822,6 +825,8 @@ def test_skinny_lm_head_parity_padding_and_graph_replay_hcu(hcu_arch, monkeypatc
     lm_head = SimpleNamespace(
         weight=weight,
         tp_size=1,
+        org_vocab_size=vocab_start + n - num_pad,
+        org_vocab_size_padded=vocab_start + n,
         shard_indices=SimpleNamespace(
             org_vocab_start_index=vocab_start,
             num_org_vocab_padding=num_pad,
@@ -840,15 +845,24 @@ def test_skinny_lm_head_parity_padding_and_graph_replay_hcu(hcu_arch, monkeypatc
         ).item()
         assert cos > 0.99999
 
+        # Confirm unmasked argmax indeed lands in the poisoned padded tail.
+        unmasked_top = ref_logits.argmax(dim=-1)
+        assert torch.all(unmasked_top >= n - num_pad)
+
         got_top = lp.get_top_tokens(lm_head, x, None)
         assert torch.equal(got_top, expected_local + vocab_start)
 
         # Shared larger head: org_vocab_size < vocab_start + n - num_pad must clamp valid_n!
         weight_cutoff = weight.clone()
-        weight_cutoff[5000:6000].fill_(6.0)
+        for row in range(m_test):
+            weight_cutoff[5000 + row] = x[row] * 10.0
+        unmasked_cutoff_top = torch.nn.functional.linear(x, weight_cutoff).argmax(dim=-1)
+        assert torch.all((unmasked_cutoff_top >= 5000) & (unmasked_cutoff_top < 5000 + m_test))
         lm_head_cutoff = SimpleNamespace(
             weight=weight_cutoff,
             tp_size=1,
+            org_vocab_size=vocab_start + n - num_pad,
+            org_vocab_size_padded=vocab_start + n,
             shard_indices=lm_head.shard_indices,
             quant_method=UnquantizedEmbeddingMethod(),
         )
@@ -994,31 +1008,118 @@ def test_qwen3_next_fused_qk_rope_gate_hcu_parity_and_graph_replay(hcu_arch):
     assert torch.equal(gg, eg)
 
 
-def test_v41_target_engram_host_staging_graph_replay_hcu(hcu_arch):
-    """Verify HcuV41HostEngram fixed staging buffer replays changed indices inside a HIP Graph."""
+def test_v41_target_engram_host_staging_graph_replay_hcu(
+    hcu_arch, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify real HcuV41HostEngram + PrivateEngramEmbedding UVA lookup replays inside a HIP Graph."""
+    from vllm.models.deepseek_v41.common import engram as native
+    from hcu_vllm_das.v41_engram_int4 import PrivateEngramEmbedding
     from hcu_vllm_das.v41_target_engram import HcuV41HostEngram
 
     torch.manual_seed(43)
-    vocab, cols, head_dim, max_tokens = 64, 4, 32, 8
-    host_table = torch.randn((vocab, head_dim), dtype=torch.bfloat16, pin_memory=True)
+    vocab, cols, head_dim, max_tokens = 64, 4, 256, 8
+    monkeypatch.setattr(native, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(native, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(native, "get_engram_dp_size", lambda: 1)
+    monkeypatch.setattr(
+        native,
+        "get_engram_dp_group",
+        lambda: NS(rank_in_group=0, world_size=1),
+    )
+
+    table = PrivateEngramEmbedding(
+        vocab,
+        head_dim,
+        (16, 16, 16, 16),
+        cpu_offload=True,
+        dp_shared_memory=False,
+        use_thp=False,
+        quant_config=NS(engram_embed_int4=True),
+    )
+    assert table.weight.is_pinned() and table.weight_scale_inv.is_pinned()
+    raw_packed = torch.randint(
+        -2**31, 2**31 - 1, table.weight.shape, dtype=torch.int32
+    )
+    raw_scales = (torch.rand(table.weight_scale_inv.shape) * 0.5 + 0.1).to(
+        torch.bfloat16
+    )
+    table.weight.data.copy_(raw_packed)
+    table.weight_scale_inv.data.copy_(raw_scales)
+
+    def _ref_decode(ids_cpu: torch.Tensor) -> torch.Tensor:
+        w = raw_packed[ids_cpu]  # [T, H, 32]
+        sc = raw_scales[ids_cpu].float()  # [T, H, 8]
+        shifts = torch.arange(8, dtype=torch.int32) * 4
+        nibs = ((w.unsqueeze(-1) >> shifts) & 15) - 8  # [T, H, 32, 8]
+        vals = nibs.float().reshape(ids_cpu.shape[0], cols, 8, 32)
+        return (vals * sc.unsqueeze(-1)).reshape(ids_cpu.shape[0], cols, 256).to(
+            torch.bfloat16
+        )
+
     obj = object.__new__(HcuV41HostEngram)
-    obj.embed_tokens = NS(dp_size=1, part_n_hash_cols=cols)
-    obj._init_staging(max_tokens, head_dim)
+    torch.nn.Module.__init__(obj)
+    obj.embed_tokens = table
+    with torch.device("cuda"):
+        obj._init_staging(max_tokens, head_dim)
     assert obj._prefetch_stream is None and obj._prefetch_done is None
+    assert obj.staged_rows.is_cuda
     assert obj.staged_rows.shape == (max_tokens, cols, head_dim)
 
-    dev_table = host_table.to("cuda")
-    g_ids = torch.randint(0, vocab, (max_tokens, cols), dtype=torch.int64, device="cuda")
-    g_out = torch.empty((max_tokens, cols, head_dim), dtype=torch.bfloat16, device="cuda")
-    g_out.copy_(dev_table[g_ids])
+    ids1 = torch.randint(0, vocab, (max_tokens, cols), dtype=torch.int64)
+    g_ids = ids1.to("cuda")
+    # Warm up Triton kernel eagerly before capture.
+    obj.embed_tokens.lookup(g_ids, obj.staged_rows)
     torch.cuda.synchronize()
+    assert torch.equal(obj.staged_rows.cpu(), _ref_decode(ids1))
+
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
-        g_out.copy_(dev_table[g_ids])
+        obj.embed_tokens.lookup(g_ids, obj.staged_rows)
     torch.cuda.synchronize()
-    ids2 = torch.randint(0, vocab, (max_tokens, cols), dtype=torch.int64, device="cuda")
-    g_ids.copy_(ids2)
+
+    ids2 = torch.randint(0, vocab, (max_tokens, cols), dtype=torch.int64)
+    g_ids.copy_(ids2.to("cuda"))
     g.replay()
     torch.cuda.synchronize()
-    assert torch.equal(g_out, dev_table[ids2])
+    assert torch.equal(obj.staged_rows.cpu(), _ref_decode(ids2))
+
+
+def test_mla_value_bmm_graph_capture_non_mult16_after_eager_warmup_hcu(hcu_arch):
+    """Verify eager warmup at M=2048 enables direct HIP Graph capture at non-16x M=1000."""
+    if hcu_arch != "gfx938":
+        return
+    from hcu_vllm_das import mla_value_bmm
+
+    torch.manual_seed(47)
+    device = torch.device("cuda")
+    h, k, n = 16, 128, 128
+    w = torch.randn((h, k, n), dtype=torch.bfloat16, device=device) * 0.1
+
+    # Eager warmup strictly with M divisible by 16 (simulating profile_run).
+    x_warm = torch.randn((2048, h, k), dtype=torch.bfloat16, device=device) * 0.1
+    out_warm = torch.empty((2048, h, n), dtype=torch.bfloat16, device=device)
+    assert mla_value_bmm.can_use_mla_value_bmm(x_warm, w, out_warm) is True
+    mla_value_bmm.mla_value_bmm(x_warm, w, out_warm)
+    torch.cuda.synchronize()
+
+    # Capture directly at M=1000 (1000 % 16 == 8 != 0) without prior eager call for M=1000!
+    x_g = torch.randn((1000, h, k), dtype=torch.bfloat16, device=device) * 0.1
+    out_g = torch.empty((1000, h, n), dtype=torch.bfloat16, device=device)
+    assert mla_value_bmm.can_use_mla_value_bmm(x_g, w, out_g) is True
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        mla_value_bmm.mla_value_bmm(x_g, w, out_g)
+    torch.cuda.synchronize()
+
+    x2 = torch.randn((1000, h, k), dtype=torch.bfloat16, device=device) * 0.1
+    x_g.copy_(x2)
+    g.replay()
+    torch.cuda.synchronize()
+
+    ref = torch.bmm(x2.transpose(0, 1), w).transpose(0, 1)
+    cos = torch.nn.functional.cosine_similarity(
+        out_g.float().flatten(), ref.float().flatten(), dim=0
+    ).item()
+    assert cos > 0.9999
+    assert (out_g.float() - ref.float()).abs().max().item() <= 0.125
 

@@ -14,10 +14,12 @@ from .runtime import is_hcu_platform
 
 
 def _select_impl(logits, bias, k, renormalize, scale, sorted_ids):
-    # Keep the Core sigmoid, top-k order (including ties), normalization,
-    # and scaling. Bias changes the selected IDs but never their weights.
-    scores = logits.sigmoid()
-    ids = torch.topk(scores + bias.unsqueeze(0), k=k, dim=-1, sorted=sorted_ids).indices
+    # Keep the Core sigmoid (in FP32), top-k order (including ties),
+    # normalization, and scaling. Bias changes the selected IDs only.
+    scores = logits.float().sigmoid()
+    ids = torch.topk(
+        scores + bias.float().unsqueeze(0), k=k, dim=-1, sorted=sorted_ids
+    ).indices
     weights = scores.gather(1, ids)
     if renormalize:
         weights = weights / weights.sum(dim=-1, keepdim=True)
@@ -62,6 +64,8 @@ def _route(self, hidden_states, router_logits, indices_type, *, input_ids=None):
             padding = padding.unsqueeze(1)
             weights = weights.masked_fill(padding, 0)
             ids = ids.masked_fill(padding, -1)
+    if indices_type is not None and ids.dtype != indices_type:
+        ids = ids.to(indices_type)
     return weights, ids
 
 
