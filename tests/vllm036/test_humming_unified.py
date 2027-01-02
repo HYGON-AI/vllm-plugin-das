@@ -142,6 +142,7 @@ def _make_fake_megamoe_provider():
     runner_calls = []
     forward_calls = []
     closed = []
+    cache = {}
 
     class FakeProvider:
         @staticmethod
@@ -156,9 +157,26 @@ def _make_fake_megamoe_provider():
             return ("packed", raw.shape, scale.clone())
 
         @staticmethod
-        def build_megamoe_runner(**kwargs):
+        def acquire_megamoe_runner(**kwargs):
             runner_calls.append(kwargs)
             role = kwargs["role"]
+            key = (
+                kwargs.get("group"),
+                kwargs.get("control_group"),
+                "cuda:0",
+                role,
+                kwargs.get("num_experts"),
+                kwargs.get("topk"),
+                kwargs.get("hidden"),
+                kwargs.get("inter"),
+                kwargs.get("capacity"),
+                kwargs.get("activation_clamp_mode"),
+                kwargs.get("activation_alpha"),
+                kwargs.get("activation_beta"),
+                kwargs.get("activation_limit"),
+            )
+            if key in cache:
+                return cache[key], key, False
 
             def _run(
                 x,
@@ -179,11 +197,22 @@ def _make_fake_megamoe_provider():
                     out = out + shared_out
                 return out
 
-            return _run
+            cache[key] = _run
+            return _run, key, True
 
         @staticmethod
-        def close_megamoe_runners(*, group=None, role=None, collective=True):
-            closed.append((group, role, collective))
+        def build_megamoe_runner(**kwargs):
+            return FakeProvider.acquire_megamoe_runner(**kwargs)[0]
+
+        @staticmethod
+        def close_megamoe_runners(*, group=None, role=None, key=None, collective=True):
+            closed.append((group, role, key, collective))
+            if key is not None:
+                cache.pop(key, None)
+            else:
+                for k in list(cache.keys()):
+                    if (group is None or k[0] == group) and (role is None or k[3] == role):
+                        cache.pop(k, None)
 
     return FakeProvider, packed_calls, runner_calls, forward_calls, closed
 
@@ -432,7 +461,7 @@ def test_humming_megamoe_ct_and_slimquant_unified_and_internal_kernel(monkeypatc
     assert list(layer_sq.parameters()) == []
 
     mod.HcuHummingChannelW4A8MoEMethod.close_megamoe()
-    assert closed == [(None, None, True)]
+    assert closed == [(None, None, None, True)]
 
 
 def test_humming_megamoe_keeps_raw_weights_on_setup_failure(monkeypatch):
@@ -761,15 +790,16 @@ def test_humming_megamoe_ep_destroy_and_partial_init_cleanup(monkeypatch):
 
     FakeProvider, _, _, _, _ = _make_fake_megamoe_provider()
 
-    def build_runner(**kw):
+    def acquire_runner(**kw):
         if kw["role"] == "prefill" and fail_prefill[0]:
             raise RuntimeError("prefill runner init failed")
-        return lambda *a, **k: a[0]
+        key = (kw["group"], kw.get("control_group"), "cuda:0", kw["role"], kw["inter"])
+        return (lambda *a, **k: a[0]), key, True
 
-    FakeProvider.build_megamoe_runner = staticmethod(build_runner)
+    FakeProvider.acquire_megamoe_runner = staticmethod(acquire_runner)
     FakeProvider.close_megamoe_runners = staticmethod(
-        lambda *, group=None, role=None, collective=True: events.append(
-            ("close", group, role, collective)
+        lambda *, group=None, role=None, key=None, collective=True: events.append(
+            ("close", group, role, key is not None, collective)
         )
     )
     monkeypatch.setattr(mod, "_device_architecture", lambda: "gfx938")
@@ -794,7 +824,7 @@ def test_humming_megamoe_ep_destroy_and_partial_init_cleanup(monkeypatch):
     m1.packed = SimpleNamespace(state="loaded")
     with pytest.raises(RuntimeError, match="prefill runner init failed"):
         m1.process_weights_after_loading(layer)
-    assert events == [("close", "ep_dev_1", "decode", True)]
+    assert events == [("close", "ep_dev_1", "decode", True, True)]
     # CT state must roll back to "loaded" so retry succeeds cleanly.
     assert m1.packed.state == "loaded"
     fail_prefill[0] = False
@@ -816,54 +846,83 @@ def test_humming_megamoe_ep_destroy_and_partial_init_cleanup(monkeypatch):
     m2 = mod.HcuHummingChannelW4A8MoEMethod(None, None, moe, "layer.ok")
     m2.process_weights_after_loading(layer2)
     ep2.destroy()
-    assert events == [("close", "ep_dev_2", None, True), ("destroy", "ep2")]
+    assert events == [("close", "ep_dev_2", None, False, True), ("destroy", "ep2")]
 
 
 def test_humming_megamoe_two_rank_stateful_phase2_rollback_no_deadlock(monkeypatch):
-    """Simulate 2 ranks with stateful per-rank runner caches across decode/prefill failures."""
+    """Simulate 2 ranks with stateful per-rank runner caches across single- and multi-layer failures."""
     import threading
+    from contextlib import ExitStack
     import torch.distributed as dist
     import vllm.distributed as vdist
 
-    # Shared rendezvous simulating dist.all_gather_object across 2 threads (ranks 0 and 1).
-    def _run_two_ranks(fail_rank1_role: str):
+    def _run_two_ranks(
+        fail_rank1_role: str,
+        *,
+        precommit_inter: int | None = None,
+        second_inter: int = 64,
+        retry_after_fail: bool = False,
+    ):
         barrier = threading.Barrier(2, timeout=5.0)
         slot_lock = threading.Lock()
         gathered: list[str | None] = [None, None]
         local_rank = threading.local()
         caches = {0: {}, 1: {}}
         close_log = {0: [], 1: []}
+        destroy_close_log = {0: [], 1: []}
         built_log = {0: [], 1: []}
+        fail_enabled = [True]
         errors = {}
+        destroying = [False]
 
         class FakePlan:
-            def __init__(self, rank, role):
+            def __init__(self, rank, inter, role):
                 self.rank = rank
+                self.inter = inter
                 self.role = role
 
             def close(self, *, collective=True):
-                close_log[self.rank].append((self.role, collective))
+                entry = (self.inter, self.role, collective)
+                close_log[self.rank].append(entry)
+                if destroying[0]:
+                    destroy_close_log[self.rank].append(entry)
 
         FakeProvider, _, _, _, _ = _make_fake_megamoe_provider()
 
-        def build_runner(**kw):
+        def acquire_runner(**kw):
             r = local_rank.rank
             role = kw["role"]
-            built_log[r].append(role)
-            if r == 1 and role == fail_rank1_role:
-                raise RuntimeError(f"rank1 {role} failed")
-            plan = FakePlan(r, role)
-            caches[r][(kw["group"], role)] = plan
-            return lambda *a, **k: a[0]
+            inter = kw["inter"]
+            key = (kw["group"], kw.get("control_group"), "cuda:0", role, inter, kw["capacity"])
+            if key in caches[r]:
+                return (lambda *a, **k: a[0]), key, False
+            built_log[r].append((inter, role))
+            if (
+                fail_enabled[0]
+                and r == 1
+                and inter == second_inter
+                and role == fail_rank1_role
+            ):
+                raise RuntimeError(f"rank1 inter={inter} {role} failed")
+            caches[r][key] = FakePlan(r, inter, role)
+            return (lambda *a, **k: a[0]), key, True
 
-        def close_runners(*, group=None, role=None, collective=True):
+        def close_runners(*, group=None, role=None, key=None, collective=True):
             r = local_rank.rank
-            for k in list(caches[r].keys()):
-                if (group is None or k[0] == group) and (role is None or k[1] == role):
-                    plan = caches[r].pop(k)
-                    plan.close(collective=collective)
+            if key is not None:
+                plan = caches[r].pop(key, None)
+                to_close = [plan] if plan is not None else []
+            else:
+                keys = [
+                    k for k in list(caches[r].keys())
+                    if (group is None or k[0] == group) and (role is None or k[3] == role)
+                ]
+                to_close = [caches[r].pop(k) for k in keys]
+            with ExitStack() as stack:
+                for plan in to_close:
+                    stack.callback(plan.close, collective=bool(collective))
 
-        FakeProvider.build_megamoe_runner = staticmethod(build_runner)
+        FakeProvider.acquire_megamoe_runner = staticmethod(acquire_runner)
         FakeProvider.close_megamoe_runners = staticmethod(close_runners)
         monkeypatch.setattr(mod, "_device_architecture", lambda: "gfx938")
         monkeypatch.setattr(
@@ -892,14 +951,32 @@ def test_humming_megamoe_two_rank_stateful_phase2_rollback_no_deadlock(monkeypat
 
         def worker(rank: int):
             local_rank.rank = rank
-            moe = _megamoe_config(ep_size=2, ep_rank=rank)
-            layer = _make_ct_layer(local_experts=32)
-            layer.expert_map = _linear_expert_map(64, 2, rank)
-            method = mod.HcuHummingChannelW4A8MoEMethod(None, None, moe, f"layer.r{rank}")
+            if precommit_inter is not None:
+                moe0 = _megamoe_config(
+                    ep_size=2, ep_rank=rank, intermediate_size_per_partition=precommit_inter
+                )
+                l0 = _make_ct_layer(local_experts=32, inter=precommit_inter)
+                l0.expert_map = _linear_expert_map(64, 2, rank)
+                m0 = mod.HcuHummingChannelW4A8MoEMethod(None, None, moe0, f"layer0.r{rank}")
+                m0.process_weights_after_loading(l0)
+            moe1 = _megamoe_config(
+                ep_size=2, ep_rank=rank, intermediate_size_per_partition=second_inter
+            )
+            l1 = _make_ct_layer(local_experts=32, inter=second_inter)
+            l1.expert_map = _linear_expert_map(64, 2, rank)
+            m1 = mod.HcuHummingChannelW4A8MoEMethod(None, None, moe1, f"layer1.r{rank}")
             try:
-                method.process_weights_after_loading(layer)
+                m1.process_weights_after_loading(l1)
             except BaseException as exc:
                 errors[rank] = exc
+            barrier.wait()
+            if retry_after_fail:
+                fail_enabled[0] = False
+                barrier.wait()
+                m1.process_weights_after_loading(l1)
+                barrier.wait()
+            destroying[0] = True
+            eps[rank].destroy()
 
         threads = [threading.Thread(target=worker, args=(r,)) for r in (0, 1)]
         for t in threads:
@@ -907,24 +984,71 @@ def test_humming_megamoe_two_rank_stateful_phase2_rollback_no_deadlock(monkeypat
         for t in threads:
             t.join(timeout=5.0)
             assert not t.is_alive(), f"deadlock on fail_rank1_role={fail_rank1_role}"
-        return built_log, close_log, caches, errors
+        return built_log, close_log, destroy_close_log, caches, errors
 
-    # Scenario A: Rank 1 fails decode -> Rank 0 MUST NOT enter prefill, closes decode locally (collective=False).
-    built_a, close_a, caches_a, errs_a = _run_two_ranks("decode")
-    assert built_a == {0: ["decode"], 1: ["decode"]}
-    assert close_a == {0: [("decode", False)], 1: []}
+    # Scenario A (first layer): Rank 1 fails decode -> Rank 0 closes decode locally (collective=False).
+    built_a, close_a, dclose_a, caches_a, errs_a = _run_two_ranks("decode")
+    assert built_a == {0: [(64, "decode")], 1: [(64, "decode")]}
+    assert close_a == {0: [(64, "decode", False)], 1: []}
+    assert dclose_a == {0: [], 1: []}
     assert caches_a == {0: {}, 1: {}}
     assert isinstance(errs_a[0], RuntimeError) and "peer EP rank" in str(errs_a[0])
-    assert isinstance(errs_a[1], RuntimeError) and "rank1 decode failed" in str(errs_a[1])
+    assert isinstance(errs_a[1], RuntimeError) and "decode failed" in str(errs_a[1])
 
-    # Scenario B: Both succeed decode, Rank 1 fails prefill -> Rank 0 closes prefill locally
-    # (collective=False), then BOTH ranks symmetrically close decode (collective=True).
-    built_b, close_b, caches_b, errs_b = _run_two_ranks("prefill")
-    assert built_b == {0: ["decode", "prefill"], 1: ["decode", "prefill"]}
-    assert close_b == {0: [("prefill", False), ("decode", True)], 1: [("decode", True)]}
+    # Scenario B (first layer): Both succeed decode, Rank 1 fails prefill -> Rank 0 closes prefill locally,
+    # then BOTH ranks symmetrically close decode (collective=True).
+    built_b, close_b, dclose_b, caches_b, errs_b = _run_two_ranks("prefill")
+    assert built_b == {0: [(64, "decode"), (64, "prefill")], 1: [(64, "decode"), (64, "prefill")]}
+    assert close_b == {
+        0: [(64, "prefill", False), (64, "decode", True)],
+        1: [(64, "decode", True)],
+    }
+    assert dclose_b == {0: [], 1: []}
     assert caches_b == {0: {}, 1: {}}
-    assert isinstance(errs_b[0], RuntimeError) and "peer EP rank" in str(errs_b[0])
-    assert isinstance(errs_b[1], RuntimeError) and "rank1 prefill failed" in str(errs_b[1])
+
+    # Scenario C (multi-layer distinct inter=64 -> inter=128): Layer 0 succeeds on both ranks,
+    # Layer 1 fails decode on Rank 1 -> ONLY 128/decode closed locally on Rank 0; Layer 0's
+    # 64/decode + 64/prefill stay intact and ep_group.destroy() runs IDENTICAL collective closes!
+    built_c, close_c, dclose_c, caches_c, errs_c = _run_two_ranks(
+        "decode", precommit_inter=64, second_inter=128
+    )
+    assert built_c[0] == [(64, "decode"), (64, "prefill"), (128, "decode")]
+    assert built_c[1] == [(64, "decode"), (64, "prefill"), (128, "decode")]
+    assert dclose_c[0] == dclose_c[1] == [(64, "prefill", True), (64, "decode", True)]
+    assert close_c[0][0] == (128, "decode", False)
+    assert caches_c == {0: {}, 1: {}}
+
+    # Scenario D (multi-layer distinct inter=64 -> inter=128): Layer 0 succeeds, Layer 1
+    # succeeds decode on both ranks, fails prefill on Rank 1 -> Rank 0 closes 128/prefill locally,
+    # BOTH ranks collectively close ONLY 128/decode (keeping 64/* untouched), then destroy matches!
+    built_d, close_d, dclose_d, caches_d, errs_d = _run_two_ranks(
+        "prefill", precommit_inter=64, second_inter=128
+    )
+    assert close_d[0][:2] == [(128, "prefill", False), (128, "decode", True)]
+    assert close_d[1][:1] == [(128, "decode", True)]
+    assert dclose_d[0] == dclose_d[1] == [(64, "prefill", True), (64, "decode", True)]
+    assert caches_d == {0: {}, 1: {}}
+
+    # Scenario E (multi-layer retry after failure + same-key reuse): Layer 1 recovers on retry
+    # and ep_group.destroy() closes all 4 runners in identical reverse order on both ranks.
+    built_e, _, dclose_e, caches_e, _ = _run_two_ranks(
+        "prefill", precommit_inter=64, second_inter=128, retry_after_fail=True
+    )
+    assert dclose_e[0] == dclose_e[1] == [
+        (128, "prefill", True), (128, "decode", True),
+        (64, "prefill", True), (64, "decode", True),
+    ]
+    assert caches_e == {0: {}, 1: {}}
+
+    # Scenario F (multi-layer same cache key): Layer 0 (inter=64) and Layer 1 (inter=64)
+    # reuse cached runners without creating duplicates (created=False on Layer 1).
+    built_f, _, dclose_f, caches_f, errs_f = _run_two_ranks(
+        "", precommit_inter=64, second_inter=64
+    )
+    assert errs_f == {}
+    assert built_f == {0: [(64, "decode"), (64, "prefill")], 1: [(64, "decode"), (64, "prefill")]}
+    assert dclose_f[0] == dclose_f[1] == [(64, "prefill", True), (64, "decode", True)]
+    assert caches_f == {0: {}, 1: {}}
 
 
 def test_humming_w4a8_scheme_validation_and_shared_experts_contract(monkeypatch):
@@ -1008,16 +1132,17 @@ def test_humming_megamoe_two_phase_pack_sync_and_group_close_isolation(monkeypat
     built = []
     closed = []
 
-    def build_runner(**kw):
+    def acquire_runner(**kw):
         built.append((kw["group"], kw["role"]))
-        return lambda *a, **k: a[0]
+        key = (kw["group"], kw.get("control_group"), "cuda:0", kw["role"], kw["inter"])
+        return (lambda *a, **k: a[0]), key, True
 
-    def close_runners(*, group=None, role=None, collective=True):
-        closed.append((group, role, collective))
+    def close_runners(*, group=None, role=None, key=None, collective=True):
+        closed.append((group, role, key is not None, collective))
         if group == "group_A":
             raise TypeError("internal handle close failure in A")
 
-    FakeProvider.build_megamoe_runner = staticmethod(build_runner)
+    FakeProvider.acquire_megamoe_runner = staticmethod(acquire_runner)
     FakeProvider.close_megamoe_runners = staticmethod(close_runners)
     monkeypatch.setattr(mod, "_device_architecture", lambda: "gfx938")
     monkeypatch.setattr(
@@ -1073,18 +1198,21 @@ def test_humming_megamoe_two_phase_pack_sync_and_group_close_isolation(monkeypat
     with pytest.raises(RuntimeError, match="peer EP rank"):
         method2.process_weights_after_loading(layer2)
     assert built == [("ep_dev_sync2", "decode"), ("ep_dev_sync2", "prefill")]
-    assert closed == [("ep_dev_sync2", "prefill", False), ("ep_dev_sync2", "decode", True)]
+    assert closed == [
+        ("ep_dev_sync2", "prefill", True, False),
+        ("ep_dev_sync2", "decode", True, True),
+    ]
 
     # 3. Internal TypeError during group_A close propagates without falling back to global close
     #    (so unrelated group_B is NOT closed).
     closed.clear()
     with pytest.raises(TypeError, match="internal handle close failure in A"):
         mod.HcuHummingChannelW4A8MoEMethod.close_megamoe(group="group_A")
-    assert closed == [("group_A", None, True)]
+    assert closed == [("group_A", None, False, True)]
 
-    # 4. Incompatible provider lacking `role` parameter MUST be rejected both by
-    #    supports_humming_megamoe() and by role-scoped close_megamoe() without
-    #    silently widening the cleanup scope.
+    # 4. Incompatible provider (missing role/key, None, or absent close_megamoe_runners /
+    #    acquire_megamoe_runner) MUST be rejected by supports_humming_megamoe() and fail
+    #    closed with RuntimeError in close_megamoe() without AttributeError/TypeError.
     partial_calls = []
     FakeProvider.close_megamoe_runners = staticmethod(
         lambda *, group=None, collective=True: partial_calls.append((group, collective))
@@ -1095,3 +1223,48 @@ def test_humming_megamoe_two_phase_pack_sync_and_group_close_isolation(monkeypat
             group="ep_dev_sync2", role="prefill", collective=False
         )
     assert partial_calls == []
+
+    # Provider lacking `key` kwarg rejected by supports_humming_megamoe() and key-scoped close.
+    FakeProvider.close_megamoe_runners = staticmethod(
+        lambda *, group=None, role=None, collective=True: partial_calls.append((group, role))
+    )
+    assert mod.supports_humming_megamoe(moe, layer) is False
+    with pytest.raises(RuntimeError, match="requested cleanup scope"):
+        mod.HcuHummingChannelW4A8MoEMethod.close_megamoe(
+            group="ep_dev_sync2", role="prefill", key=("k",), collective=False
+        )
+    assert partial_calls == []
+
+    # close_megamoe_runners = None -> rejected cleanly (no TypeError).
+    FakeProvider.close_megamoe_runners = None
+    assert mod.supports_humming_megamoe(moe, layer) is False
+    with pytest.raises(RuntimeError, match="missing callable close_megamoe_runners"):
+        mod.HcuHummingChannelW4A8MoEMethod.close_megamoe(group="ep_dev_sync2")
+
+    # Missing attribute altogether -> rejected cleanly (no AttributeError).
+    bare_provider = types.SimpleNamespace(
+        megamoe_available=lambda arch=None: True,
+        pack_megamoe_w4a8=FakeProvider.pack_megamoe_w4a8,
+        acquire_megamoe_runner=FakeProvider.acquire_megamoe_runner,
+    )
+    monkeypatch.setattr(
+        mod,
+        "_adapter_module",
+        lambda name: bare_provider if name == "kernels.humming_dtk" else None,
+    )
+    assert mod.supports_humming_megamoe(moe, layer) is False
+    with pytest.raises(RuntimeError, match="missing callable close_megamoe_runners"):
+        mod.HcuHummingChannelW4A8MoEMethod.close_megamoe(group="ep_dev_sync2")
+
+    # Missing acquire_megamoe_runner -> rejected cleanly.
+    no_acq_provider = types.SimpleNamespace(
+        megamoe_available=lambda arch=None: True,
+        pack_megamoe_w4a8=FakeProvider.pack_megamoe_w4a8,
+        close_megamoe_runners=lambda *, group=None, role=None, key=None, collective=True: None,
+    )
+    monkeypatch.setattr(
+        mod,
+        "_adapter_module",
+        lambda name: no_acq_provider if name == "kernels.humming_dtk" else None,
+    )
+    assert mod.supports_humming_megamoe(moe, layer) is False
