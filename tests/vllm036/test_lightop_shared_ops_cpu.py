@@ -277,7 +277,7 @@ def test_fp8_group_quant_guards_and_fallback_signature(
 # ---------------------------------------------------------------------------
 
 
-def _fake_meta(shape, dtype, device="cuda"):
+def _fake_meta(shape, dtype, device="cuda:0"):
     import torch
 
     return SimpleNamespace(
@@ -1000,7 +1000,7 @@ def test_fake_quant_outputs_contiguous_for_transposed_inputs_and_gemma_alpha(
         shape=(64,),
         ndim=1,
         dtype=torch.bfloat16,
-        device=SimpleNamespace(type="cuda"),
+        device=SimpleNamespace(type="cuda", index=0),
         is_contiguous=lambda: False,
     )
     wf_nc = g_nc.call_function(torch.ops.prims.convert_element_type.default, (rw_nc, torch.float32))
@@ -1199,3 +1199,131 @@ def test_aten_fp8_quant_rejects_kwarg_keepdim_true_with_unsqueeze(
 
     assert mod._match_aten_dyn_fp8_quant(_build(keepdim_kwarg=True)) is None
     assert mod._match_aten_dyn_fp8_quant(_build(keepdim_kwarg=False)) is not None
+
+
+@pytest.mark.parametrize(
+    "arch_map",
+    [
+        {0: "gfx938", 1: "gfx936"},
+        {0: "gfx936", 1: "gfx938"},
+    ],
+    ids=["dev0-938-dev1-936", "dev0-936-dev1-938"],
+)
+def test_fp8_fusion_uses_actual_graph_device_arch_on_heterogeneous_gpus(
+    monkeypatch: pytest.MonkeyPatch,
+    arch_map: dict[int, str],
+) -> None:
+    """Same pass instance must fuse FP8 subgraphs ONLY on actual gfx938 device nodes."""
+    import operator
+    torch = pytest.importorskip("torch")
+    from torch import fx
+    from torch._higher_order_ops.auto_functionalize import auto_functionalized
+    from hcu_vllm_das import lightop_fusion_pass as mod
+
+    mod.ensure_custom_ops_registered()
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    monkeypatch.setattr(mod, "_device_arch", lambda idx=0: arch_map.get(idx, ""))
+    monkeypatch.setattr(mod, "_current_device_index", lambda: 0)
+    monkeypatch.setattr(
+        mod, "_visible_device_arches", lambda: tuple(arch_map[i] for i in sorted(arch_map))
+    )
+    monkeypatch.setattr(mod, "_has_lightop", lambda m, a: True)
+    monkeypatch.setattr(
+        mod, "_node_val", lambda n: n.meta.get("val") if isinstance(n, fx.Node) else None
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    cfg = SimpleNamespace(
+        model_config=None,
+        device_config=None,
+        compilation_config=SimpleNamespace(
+            pass_config=SimpleNamespace(
+                fuse_act_quant=True,
+                fuse_norm_quant=True,
+                uuid=lambda: "pc",
+            ),
+            custom_ops=(),
+            debug_dump_path=None,
+            splitting_ops=[],
+            use_inductor_graph_partition=False,
+        ),
+    )
+    pass_cls = mod._build_pass_class()
+    fusion_pass = pass_cls(cfg)
+
+    def _build_aten_silu_fp8_graph(device_str: str) -> fx.Graph:
+        g = fx.Graph()
+        x = g.placeholder("x")
+        x.meta["val"] = _fake_meta((2, 256), torch.bfloat16, device=device_str)
+        gate = g.call_function(torch.ops.aten.slice.Tensor, (x, -1, 0, 128))
+        gate.meta["val"] = _fake_meta((2, 128), torch.bfloat16, device=device_str)
+        up = g.call_function(torch.ops.aten.slice.Tensor, (x, -1, 128, 256))
+        up.meta["val"] = _fake_meta((2, 128), torch.bfloat16, device=device_str)
+        sg = g.call_function(torch.ops.aten.silu.default, (gate,))
+        sg.meta["val"] = _fake_meta((2, 128), torch.bfloat16, device=device_str)
+        y = g.call_function(torch.ops.aten.mul.Tensor, (sg, up))
+        y.meta["val"] = _fake_meta((2, 128), torch.bfloat16, device=device_str)
+        ab = g.call_function(torch.ops.aten.abs.default, (y,))
+        am = g.call_function(torch.ops.aten.amax.default, (ab, [-1], True))
+        tf = g.call_function(torch.ops.prims.convert_element_type.default, (am, torch.float32))
+        dv = g.call_function(torch.ops.aten.div.Tensor, (tf, 448.0))
+        sc = g.call_function(torch.ops.aten.clamp_min.default, (dv, 4.359654e-6))
+        sc.meta["val"] = _fake_meta((2, 1), torch.float32, device=device_str)
+        xf = g.call_function(torch.ops.prims.convert_element_type.default, (y, torch.float32))
+        rc = g.call_function(torch.ops.aten.reciprocal.default, (sc,))
+        ml = g.call_function(torch.ops.aten.mul.Tensor, (xf, rc))
+        cl = g.call_function(torch.ops.aten.clamp_min.default, (ml, -448.0))
+        ch = g.call_function(torch.ops.aten.clamp_max.default, (cl, 448.0))
+        qf = g.call_function(torch.ops.prims.convert_element_type.default, (ch, torch.float8_e4m3fn))
+        qf.meta["val"] = _fake_meta((2, 128), torch.float8_e4m3fn, device=device_str)
+        g.output((qf, sc))
+        return g
+
+    def _build_core_rms_fp8_graph(device_str: str) -> fx.Graph:
+        g = fx.Graph()
+        x = g.placeholder("x")
+        x.meta["val"] = _fake_meta((2, 128), torch.bfloat16, device=device_str)
+        w = g.placeholder("w")
+        w.meta["val"] = _fake_meta((128,), torch.bfloat16, device=device_str)
+        res = g.call_function(torch.ops.aten.empty.memory_format, ([2, 128],))
+        res.meta["val"] = _fake_meta((2, 128), torch.float8_e4m3fn, device=device_str)
+        sc = g.call_function(torch.ops.aten.empty.memory_format, ([2, 1],))
+        sc.meta["val"] = _fake_meta((2, 1), torch.float32, device=device_str)
+        af = g.call_function(
+            auto_functionalized,
+            args=(torch.ops._C.rms_norm_dynamic_per_token_quant.default,),
+            kwargs={"result": res, "input": x, "weight": w, "scale": sc, "epsilon": 1e-6},
+        )
+        g_res = g.call_function(operator.getitem, (af, 1))
+        g_res.meta["val"] = _fake_meta((2, 128), torch.float8_e4m3fn, device=device_str)
+        g_sc = g.call_function(operator.getitem, (af, 2))
+        g_sc.meta["val"] = _fake_meta((2, 1), torch.float32, device=device_str)
+        g.output((g_res, g_sc))
+        return g
+
+    # Process cuda:0 and cuda:1 sequentially on the SAME pass instance.
+    for dev_idx in (0, 1):
+        dev_str = f"cuda:{dev_idx}"
+        expect_fp8 = 1 if arch_map[dev_idx] == "gfx938" else 0
+
+        g_silu = _build_aten_silu_fp8_graph(dev_str)
+        fusion_pass(g_silu)
+        assert fusion_pass.last_counts.get("silu_mul_fp8_quant", 0) == expect_fp8
+
+        g_rms = _build_core_rms_fp8_graph(dev_str)
+        fusion_pass(g_rms)
+        assert fusion_pass.last_counts.get("rms_fp8_quant", 0) == expect_fp8
+
+    # Missing/unindexed `torch.device("cuda")` (index=None) MUST conservatively keep original graph.
+    g_unindexed = _build_aten_silu_fp8_graph("cuda")
+    fusion_pass(g_unindexed)
+    assert fusion_pass.last_counts.get("silu_mul_fp8_quant", 0) == 0
+    g_rms_unindexed = _build_core_rms_fp8_graph("cuda")
+    fusion_pass(g_rms_unindexed)
+    assert fusion_pass.last_counts.get("rms_fp8_quant", 0) == 0
+
+    # Pass cache uuid() reflects visible device architecture ordering.
+    u1 = fusion_pass.uuid()
+    monkeypatch.setattr(mod, "_visible_device_arches", lambda: ("gfx936", "gfx936"))
+    u2 = fusion_pass.uuid()
+    assert u1 != u2

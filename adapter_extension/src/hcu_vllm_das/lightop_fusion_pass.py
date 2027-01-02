@@ -62,6 +62,58 @@ def _device_arch(device_index: int = 0) -> str:
         return ""
 
 
+def _current_device_index() -> int:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return int(torch.cuda.current_device())
+    except Exception:
+        pass
+    return 0
+
+
+def _visible_device_arches() -> tuple[str, ...]:
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return ()
+        count = int(torch.cuda.device_count())
+        return tuple(_device_arch(i) for i in range(count))
+    except Exception:
+        return ()
+
+
+def _node_device_index(node: Any) -> int | None:
+    val = _node_val(node)
+    if val is None:
+        return None
+    dev = getattr(val, "device", None)
+    if dev is None or getattr(dev, "type", None) != "cuda":
+        return None
+    idx = getattr(dev, "index", None)
+    if isinstance(idx, int) and idx >= 0:
+        return idx
+    return None
+
+
+def _is_fp8_device_supported(*nodes: Any) -> bool:
+    """True only when every non-None node carries a concrete gfx938 CUDA device index."""
+    seen: int | None = None
+    for node in nodes:
+        if node is None:
+            continue
+        idx = _node_device_index(node)
+        if idx is None:
+            return False
+        if seen is None:
+            seen = idx
+        elif idx != seen:
+            return False
+    return seen is not None and _device_arch(seen) == "gfx938"
+
+
 def _resolve_lightop(module_name: str, attr: str):
     key = f"{module_name}.{attr}"
     cached = _LIGHTOP_CACHE.get(key)
@@ -1495,8 +1547,7 @@ def _build_pass_class():
             self._config = config
             self._pass_config = config.compilation_config.pass_config
             self._custom_ops = tuple(config.compilation_config.custom_ops)
-            self._arch = _device_arch(0)
-            self._fp8_ok = self._arch == "gfx938"
+            self._arch = _device_arch(_current_device_index())
             self.last_counts: dict[str, int] = {}
             ensure_custom_ops_registered()
 
@@ -1565,10 +1616,10 @@ def _build_pass_class():
             has_add_rms_i8 = _has_lightop(
                 "lightop.norm", "rms_norm_dynamic_per_token_quant_sglang"
             )
-            has_rms_fp8 = self._fp8_ok and _has_lightop(
+            has_rms_fp8 = _has_lightop(
                 "lightop.norm", "rms_norm_per_token_fp8_quant"
             ) and _has_lightop("lightop.op", "rms_norm_fp8_quant")
-            has_gemma_fp8 = self._fp8_ok and _has_lightop(
+            has_gemma_fp8 = _has_lightop(
                 "lightop.norm", "gemma_rms_norm_per_token_fp8_quant"
             ) and _has_lightop("lightop.op", "gemma_rms_norm_fp8_quant")
             has_gemma_i8 = _has_lightop(
@@ -1614,6 +1665,9 @@ def _build_pass_class():
                     if (
                         res_idx is not None
                         and scale_idx is not None
+                        and _is_fp8_device_supported(
+                            x_node, res_buf, scale_buf, w_node, residual_node
+                        )
                         and res_val is not None
                         and res_val.dtype == torch.float8_e4m3fn
                         and res_val.ndim == 2
@@ -1854,17 +1908,18 @@ def _build_pass_class():
                                     bump("gemma_rms_int8_quant")
                                     continue
 
-                # Dynamic per-token FP8 quant patterns (gfx938)
+                # Dynamic per-token FP8 quant patterns (gfx938, checked per graph device)
                 if (
-                    self._fp8_ok
-                    and dyn_fp8_default is not None
+                    dyn_fp8_default is not None
                     and op == dyn_fp8_default
                     and named.get("scale_ub") is None
                 ):
                     res_idx = out_idx.get("result")
                     scale_idx = out_idx.get("scale")
-                    res_val = _node_val(named.get("result"))
-                    scale_val = _node_val(named.get("scale"))
+                    res_buf = named.get("result")
+                    scale_buf = named.get("scale")
+                    res_val = _node_val(res_buf)
+                    scale_val = _node_val(scale_buf)
                     raw_inp = named.get("input")
                     if (
                         res_idx is None
@@ -1878,6 +1933,7 @@ def _build_pass_class():
                         or scale_val.ndim != 2
                         or not _is_contiguous_meta(scale_val)
                         or not isinstance(raw_inp, fx.Node)
+                        or not _is_fp8_device_supported(raw_inp, res_buf, scale_buf)
                     ):
                         continue
                     inp = _unwrap_single_use_contiguous(raw_inp)
@@ -1892,6 +1948,7 @@ def _build_pass_class():
                             silu_x is not None
                             and sx_v is not None
                             and sx_v.ndim == 2
+                            and _is_fp8_device_supported(silu_x, res_buf, scale_buf)
                             and _quant_buf_shapes_match(
                                 res_val, scale_val, sx_v.shape[0], sx_v.shape[1] // 2
                             )
@@ -1921,6 +1978,7 @@ def _build_pass_class():
                             x_v = _node_val(x_n)
                             if (
                                 _is_cuda_low_prec(x_n)
+                                and _is_fp8_device_supported(x_n, res_buf, scale_buf)
                                 and x_v is not None
                                 and x_v.ndim == 2
                                 and _quant_buf_shapes_match(
@@ -1986,6 +2044,7 @@ def _build_pass_class():
                             x_v, r_v = _node_val(x_n), _node_val(r_n)
                             if (
                                 _is_cuda_low_prec(x_n)
+                                and _is_fp8_device_supported(x_n, r_n, res_buf, scale_buf)
                                 and x_v is not None
                                 and x_v.ndim == 2
                                 and _quant_buf_shapes_match(
@@ -2074,7 +2133,7 @@ def _build_pass_class():
             #     at M=16..1024; standalone RMSNorm without residual stays with
             #     Core Inductor where single-kernel Triton wins at M<=64).
             # ---------------------------------------------------------------
-            if self._fp8_ok and (
+            if (
                 (fuse_act and has_silu_quant)
                 or (fuse_norm and (has_rms_fp8 or has_gemma_fp8))
             ):
@@ -2085,6 +2144,8 @@ def _build_pass_class():
                     if matched_aten is None:
                         continue
                     src_node, _raw_y, scale_node, dead_scale_users = matched_aten
+                    if not _is_fp8_device_supported(src_node, node, scale_node):
+                        continue
 
                     # 2e-i. SiluAndMul + ATen dynamic FP8 quant
                     if fuse_act and has_silu_quant:
@@ -2094,6 +2155,7 @@ def _build_pass_class():
                             silu_x is not None
                             and sx_v is not None
                             and sx_v.ndim == 2
+                            and _is_fp8_device_supported(silu_x, node, scale_node)
                             and _all_users_after(
                                 scale_node, node, graph, ignore=dead_scale_users
                             )
@@ -2135,6 +2197,7 @@ def _build_pass_class():
                             h_dim = _const_int(x_v.shape[-1]) if x_v is not None else None
                             if (
                                 _is_cuda_low_prec(x_n)
+                                and _is_fp8_device_supported(x_n, r_n, node, scale_node)
                                 and x_v is not None
                                 and x_v.ndim == 2
                                 and h_dim is not None
@@ -2398,12 +2461,13 @@ def _build_pass_class():
             )
             return self.hash_dict(
                 {
-                    "pass": "hcu_lightop_fusion_v3",
+                    "pass": "hcu_lightop_fusion_v4",
                     "module_sha": module_sha,
                     "enabled": optional_custom_ops_allowed(),
                     "batch_invariant": bool(envs.VLLM_BATCH_INVARIANT),
                     "gemma_enabled": gemma_rms_norm_enabled(),
-                    "arch": self._arch,
+                    "current_arch": _device_arch(_current_device_index()),
+                    "device_arches": _visible_device_arches(),
                     "custom_ops": self._custom_ops,
                     "fuse_act_quant": bool(self._pass_config.fuse_act_quant) or core_none_default,
                     "fuse_norm_quant": bool(self._pass_config.fuse_norm_quant) or core_none_default,
