@@ -990,3 +990,73 @@ def test_fake_quant_outputs_contiguous_for_transposed_inputs_and_gemma_alpha(
     assert mod._match_gemma_weight(make_gemma_add({"alpha": 1.0}), torch.bfloat16) is not None
     assert mod._match_gemma_weight(make_gemma_add({"alpha": 2.0}), torch.bfloat16) is None
     assert mod._match_gemma_weight(make_gemma_add({"alpha": True}), torch.bfloat16) is None
+
+
+def test_decomposed_silu_alpha_and_symbolic_half_width_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import operator
+    torch = pytest.importorskip("torch")
+    from torch import fx
+    from hcu_vllm_das import lightop_fusion_pass as mod
+
+    monkeypatch.setattr(mod, "_node_val", lambda n: n.meta.get("val") if isinstance(n, fx.Node) else None)
+
+    # 1. Decomposed SiLU denominator must reject non-unit alpha (e.g. exp(-x) + 1.0 * 2.0)
+    def make_decomposed_silu(add_kwargs):
+        g = fx.Graph()
+        x = g.placeholder("x")
+        x.meta["val"] = _fake_meta((4, 32), torch.bfloat16)
+        xf = g.call_function(torch.ops.prims.convert_element_type.default, (x, torch.float32))
+        neg = g.call_function(torch.ops.aten.neg.default, (xf,))
+        exp_n = g.call_function(torch.ops.aten.exp.default, (neg,))
+        add_n = g.call_function(torch.ops.aten.add.Tensor, (exp_n, 1.0), add_kwargs)
+        div_n = g.call_function(torch.ops.aten.div.Tensor, (xf, add_n))
+        out = g.call_function(torch.ops.prims.convert_element_type.default, (div_n, torch.bfloat16))
+        out.meta["val"] = _fake_meta((4, 32), torch.bfloat16)
+        return out
+
+    assert mod._match_silu_input(make_decomposed_silu({})) is not None
+    assert mod._match_silu_input(make_decomposed_silu({"alpha": 1.0})) is not None
+    assert mod._match_silu_input(make_decomposed_silu({"alpha": 2.0})) is None
+    assert mod._match_silu_input(make_decomposed_silu({"alpha": True})) is None
+
+    # 2. Symbolic half-width must require sym_size(x, last_dim) // 2 and matching half-width slices
+    class _SymHalf:
+        def __init__(self, name: str, scale: int = 1):
+            self.name = name
+            self.scale = scale
+
+        def __mul__(self, other: int):
+            return _SymHalf(self.name, self.scale * other)
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, _SymHalf) and self.name == other.name and self.scale == other.scale
+
+    sym_full = _SymHalf("D", 2)
+    sym_half = _SymHalf("D", 1)
+
+    def make_symbolic_silu_mul(sym_axis: int, gate_w, up_w, out_w):
+        g = fx.Graph()
+        x = g.placeholder("x")
+        x.meta["val"] = _fake_meta((2, sym_full), torch.bfloat16)
+        sz = g.call_function(torch.ops.aten.sym_size.int, (x, sym_axis))
+        half = g.call_function(operator.floordiv, (sz, 2))
+        s1 = g.call_function(torch.ops.aten.slice.Tensor, (x, -1, 0, half))
+        s1.meta["val"] = _fake_meta((2, gate_w), torch.bfloat16)
+        s2 = g.call_function(torch.ops.aten.slice.Tensor, (x, -1, half, 9223372036854775807))
+        s2.meta["val"] = _fake_meta((2, up_w), torch.bfloat16)
+        si = g.call_function(torch.ops.aten.silu.default, (s1,))
+        si.meta["val"] = _fake_meta((2, gate_w), torch.bfloat16)
+        mul = g.call_function(torch.ops.aten.mul.Tensor, (si, s2))
+        mul.meta["val"] = _fake_meta((2, out_w), torch.bfloat16)
+        return mul
+
+    # Wrong axis (batch dim 0 instead of last dim) must be rejected
+    assert mod._match_silu_and_mul(make_symbolic_silu_mul(0, 1, 31, 31), ()) is None
+    assert mod._match_silu_and_mul(make_symbolic_silu_mul(0, sym_half, sym_half, sym_half), ()) is None
+    # Mismatched slice widths even on last dim must be rejected
+    assert mod._match_silu_and_mul(make_symbolic_silu_mul(-1, 1, 31, 31), ()) is None
+    # Valid sym_size(x, -1) // 2 with matching half-widths is accepted
+    assert mod._match_silu_and_mul(make_symbolic_silu_mul(-1, sym_half, sym_half, sym_half), ()) is not None
+    assert mod._match_silu_and_mul(make_symbolic_silu_mul(1, sym_half, sym_half, sym_half), ()) is not None

@@ -958,6 +958,7 @@ def _parse_af_call(node: fx.Node, af_ops: tuple) -> tuple[Any, dict[str, Any], d
 
 
 def _is_half_dim_expr(val_expr: Any, x_node: fx.Node, x_val: torch.Tensor) -> bool:
+    import torch
     from torch import fx
 
     last_dim = x_val.shape[-1]
@@ -968,9 +969,20 @@ def _is_half_dim_expr(val_expr: Any, x_node: fx.Node, x_val: torch.Tensor) -> bo
         and val_expr.op == "call_function"
         and val_expr.target is operator.floordiv
         and len(val_expr.args) == 2
+        and not isinstance(val_expr.args[1], bool)
         and val_expr.args[1] == 2
     ):
-        return True
+        num = val_expr.args[0]
+        if (
+            isinstance(num, fx.Node)
+            and num.op == "call_function"
+            and num.target == torch.ops.aten.sym_size.int
+            and len(num.args) == 2
+            and num.args[0] is x_node
+            and not isinstance(num.args[1], bool)
+            and num.args[1] in (-1, x_val.ndim - 1)
+        ):
+            return True
     return False
 
 
@@ -1006,9 +1018,19 @@ def _match_silu_input(node: fx.Node) -> fx.Node | None:
             and den.op == "call_function"
             and den.target == torch.ops.aten.add.Tensor
             and len(den.args) == 2
+            and set(den.kwargs).issubset({"alpha"})
+            and not isinstance(den.kwargs.get("alpha", 1), bool)
+            and den.kwargs.get("alpha", 1) in (1, 1.0)
         ):
             a, b = den.args
-            exp_node = a if (b == 1 or b == 1.0) else (b if (a == 1 or a == 1.0) else None)
+            if isinstance(a, bool) or isinstance(b, bool):
+                exp_node = None
+            else:
+                exp_node = (
+                    a
+                    if (b == 1 or b == 1.0)
+                    else (b if (a == 1 or a == 1.0) else None)
+                )
             if (
                 isinstance(exp_node, fx.Node)
                 and exp_node.op == "call_function"
@@ -1135,6 +1157,31 @@ def _match_silu_and_mul(node: fx.Node, af_ops: tuple) -> fx.Node | None:
             continue
         if not _is_half_dim_expr(end1, x1, x_val):
             continue
+        gate_val = _node_val(gate_slice)
+        last_dim = x_val.shape[-1]
+        if isinstance(last_dim, int):
+            if (
+                out_val.ndim != x_val.ndim
+                or out_val.shape[-1] * 2 != last_dim
+                or (gate_val is not None and tuple(gate_val.shape) != tuple(out_val.shape))
+                or (up_val is not None and tuple(up_val.shape) != tuple(out_val.shape))
+            ):
+                continue
+        else:
+            if gate_val is None or up_val is None:
+                continue
+            try:
+                if (
+                    gate_val.ndim != x_val.ndim
+                    or up_val.ndim != x_val.ndim
+                    or out_val.ndim != x_val.ndim
+                    or tuple(gate_val.shape) != tuple(up_val.shape)
+                    or tuple(gate_val.shape) != tuple(out_val.shape)
+                    or gate_val.shape[-1] * 2 != last_dim
+                ):
+                    continue
+            except Exception:
+                continue
         if not (
             (isinstance(end2, int) and (end2 >= (1 << 62) or end2 == x_val.shape[-1]))
             or end2 is None
