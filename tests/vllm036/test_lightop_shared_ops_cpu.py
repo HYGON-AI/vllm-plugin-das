@@ -925,6 +925,27 @@ def test_fusion_pass_rejects_3d_nonidentity_view_custom_floor_and_topo_violation
     p = pass_cls(cfg); p(g_pad_fp8); g_pad_fp8.lint()
     assert p.last_counts.get("silu_mul_fp8_quant", 0) == 0
 
+    # 8. Core-fused rms_norm_dynamic_per_token_quant with padded [17, 64] buffers on [1, 64] input must be rejected.
+    core_rms_fp8 = getattr(torch.ops._C, "rms_norm_dynamic_per_token_quant", None)
+    if core_rms_fp8 is not None:
+        g_pad_rms = fx.Graph()
+        xr = g_pad_rms.placeholder("x"); xr.meta["val"] = _fake_meta((1, 64), torch.bfloat16)
+        wr = g_pad_rms.placeholder("w"); wr.meta["val"] = _fake_meta((64,), torch.bfloat16)
+        rr = g_pad_rms.call_function(torch.ops.aten.empty.memory_format, ([17, 64],), {"dtype": torch.float8_e4m3fn})
+        rr.meta["val"] = _fake_meta((17, 64), torch.float8_e4m3fn)
+        sr = g_pad_rms.call_function(torch.ops.aten.empty.memory_format, ([17, 1],), {"dtype": torch.float32})
+        sr.meta["val"] = _fake_meta((17, 1), torch.float32)
+        af_r = g_pad_rms.call_function(
+            auto_functionalized,
+            (core_rms_fp8.default,),
+            {"result": rr, "input": xr, "weight": wr, "scale": sr, "epsilon": 1e-6, "scale_ub": None, "residual": None},
+        )
+        gr1 = g_pad_rms.call_function(operator.getitem, (af_r, 1)); gr1.meta["val"] = _fake_meta((17, 64), torch.float8_e4m3fn)
+        gr2 = g_pad_rms.call_function(operator.getitem, (af_r, 2)); gr2.meta["val"] = _fake_meta((17, 1), torch.float32)
+        g_pad_rms.output((gr1, gr2))
+        p = pass_cls(cfg); p(g_pad_rms); g_pad_rms.lint()
+        assert p.last_counts.get("rms_fp8_quant", 0) == 0
+
 
 def test_provider_lookup_never_locks_during_dynamo_tracing(monkeypatch: pytest.MonkeyPatch) -> None:
     torch = pytest.importorskip("torch")

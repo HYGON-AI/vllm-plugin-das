@@ -1568,8 +1568,13 @@ def _build_pass_class():
                         and _is_cuda_low_prec(x_node)
                         and x_val is not None
                         and x_val.ndim == 2
+                        and _quant_buf_shapes_match(
+                            res_val, scale_val, x_val.shape[0], x_val.shape[1]
+                        )
                         and w_val is not None
+                        and w_val.ndim == 1
                         and w_val.dtype == x_val.dtype
+                        and _is_contiguous_meta(w_val)
                         and isinstance(eps, (int, float))
                         and math.isfinite(eps)
                     ):
