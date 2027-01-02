@@ -49,6 +49,20 @@ class MiniMax31SlimQuantConfig(SlimQuantW4A8Int8Config):
     """Preserve target checkpoint precision and retain explicit cache identity."""
 
     def get_quant_method(self, layer, prefix):
+        from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+        if (
+            isinstance(layer, RoutedExperts)
+            and getattr(layer.moe_config, "moe_backend", None) == "humming"
+        ):
+            from ..parallel import minimax31_ep_runner
+
+            if minimax31_ep_runner._installed_factory is not None:
+                raise ValueError(
+                    "MiniMax31 minimax31_pcp_ep runner does not support "
+                    "--moe-backend humming; omit --moe-backend humming or "
+                    "disable minimax31_pcp_ep"
+                )
         method = super().get_quant_method(layer, prefix)
         if isinstance(method, SlimQuantW4A8Int8LinearMethod):
             return MiniMax31W8A8LinearMethod(self)

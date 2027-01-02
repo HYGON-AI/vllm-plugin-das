@@ -84,6 +84,16 @@ class HcuDSV4SlimQuantConfig(SlimQuantConfig):
                     from ..moe.dsv4_aiter import V4AiterTP8Method
 
                     return V4AiterTP8Method(layer.moe_config, config)
+            if getattr(layer.moe_config, "moe_backend", None) == "humming":
+                from ..moe.humming_w4a8 import (
+                    HcuHummingChannelW4A8MoEMethod,
+                    supports_humming_w4a8_moe,
+                )
+
+                if supports_humming_w4a8_moe(None, layer.moe_config):
+                    return HcuHummingChannelW4A8MoEMethod.from_slimquant(
+                        layer.moe_config, prefix
+                    )
             return HcuDSV4SlimQuantMoEMethod(layer.moe_config, config)
         if isinstance(layer, LinearBase):
             if not prefix.endswith(_INT8_SUFFIXES):

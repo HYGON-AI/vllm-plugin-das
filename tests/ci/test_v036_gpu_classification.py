@@ -415,6 +415,7 @@ class HardwareClassificationTests(unittest.TestCase):
             'HY4_PD_PROXY_PATH': {'source', 'portable'},
             'DSV41_W4A8_CHECKPOINT': {'device', 'device-gfx938'},
             'RUN_HCU_HY4_IHC_GPU': {'device-gfx938'},
+            'RUN_HCU_HUMMING_GPU': {'device', 'device-gfx938'},
         }
         self.assertEqual(set(runner.EXTERNAL_INPUTS.values()), set(expected))
         configured = dict.fromkeys(expected, '1')
