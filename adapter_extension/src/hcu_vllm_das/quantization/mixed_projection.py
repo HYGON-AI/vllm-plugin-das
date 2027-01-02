@@ -5,12 +5,12 @@ from functools import wraps
 import torch
 from torch import nn
 
-from ..environment import optional_custom_ops_allowed
+from .ct_w4a8_schema import channel_int8_group
 
 
 def projection_groups(linear, quant, prefix, sizes):
     """Resolve the original names using Core's rules, before creating weights."""
-    if quant is None or not optional_custom_ops_allowed():
+    if quant is None:
         return None
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
         CompressedTensorsConfig,
@@ -29,14 +29,19 @@ def projection_groups(linear, quant, prefix, sizes):
     if (any(find_matching_patterns(prefix, quant.ignore))
             or any(find_matching_patterns(prefix, quant.target_scheme_map))):
         return None
-    # CT uses the module class name to resolve the Linear fallback.
-    probe = object.__new__(linear)
-    rules = [quant.get_scheme_dict(probe, f"{parent}.{name}") for name in shards]
+    from ..slimquant import SlimQuantConfig
+
+    if isinstance(quant, SlimQuantConfig):
+        # The CT Linear fallback alone misses SlimQuant's per-shard scopes.
+        rules = [quant.target_scheme_map["Linear"] if quant.is_quantized_linear(
+            f"{parent}.{name}") else None for name in shards]
+    else:
+        # CT uses the module class name to resolve the Linear fallback.
+        probe = object.__new__(linear)
+        rules = [quant.get_scheme_dict(probe, f"{parent}.{name}") for name in shards]
     if all(rule == rules[0] for rule in rules):
         return None
-    from .channel_w4a8 import _channel_int8
-
-    if not all(rule is None or _channel_int8(rule) for rule in rules):
+    if not all(rule is None or channel_int8_group(rule) for rule in rules):
         raise ValueError(f"Unsupported mixed compressed-tensors projections in {prefix}")
     boundaries = [0] + [i for i in range(1, len(rules)) if rules[i] != rules[i - 1]]
     return [(start, shards[start:end]) for start, end in
@@ -124,8 +129,8 @@ def _bind_loader(module):
 
 
 def install():
-    if optional_custom_ops_allowed():
-        from hcu_adapter.infra import post_import
+    # Mixed dtypes require separate Core parameters even with stock kernels.
+    from hcu_adapter.infra import post_import
 
-        post_import.on_module_loaded("vllm.models.glm5next.common.kda", _bind_linear)
-        post_import.on_module_loaded("vllm.models.glm5next.common.model", _bind_loader)
+    post_import.on_module_loaded("vllm.models.glm5next.common.kda", _bind_linear)
+    post_import.on_module_loaded("vllm.models.glm5next.common.model", _bind_loader)

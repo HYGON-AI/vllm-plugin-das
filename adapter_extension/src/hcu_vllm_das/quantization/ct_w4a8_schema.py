@@ -16,6 +16,14 @@ def schema_matches(weight, activation, *, weight_bits=4):
         and value(activation,'dynamic') is True)
 
 
+def channel_int8_group(scheme):
+    """Checkpoint storage contract, independent of optional kernel selection."""
+    return (isinstance(scheme, dict) and scheme.get("format") == "int-quantized"
+            and not scheme.get("output_activations")
+            and schema_matches(scheme.get("weights"), scheme.get("input_activations"),
+                               weight_bits=8))
+
+
 def packed_channel(scheme, default_format):
     if not scheme or (scheme.get("format") or default_format) != "pack-quantized":
         return False
