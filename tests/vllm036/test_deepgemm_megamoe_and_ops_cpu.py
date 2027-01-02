@@ -288,12 +288,13 @@ def test_deepgemm_megamoe_two_phase_sync_destroy_padding_and_empty_rank(monkeypa
     # 2. Successful FP8 load -> runs M>0 with -1 padding sanitization AND M==0 without skipping collective -> ep.destroy releases SymmBuffer BEFORE orig_destroy.
     calls.clear()
     destroyed.clear()
+    order = []
     ep_ok = SimpleNamespace(
         world_size=2,
         rank_in_group=0,
         device_group="dev_ok",
         cpu_group="cpu_ok",
-        destroy=lambda: ep_destroyed.append("ep_ok"),
+        destroy=lambda: (order.append("ep_ok"), ep_destroyed.append("ep_ok")),
     )
     monkeypatch.setattr(mod, "get_ep_group", lambda: ep_ok)
     monkeypatch.setattr(dist, "all_gather_object", lambda out, obj, group=None: [out.__setitem__(i, obj) for i in range(len(out))])
@@ -347,12 +348,13 @@ def test_deepgemm_megamoe_two_phase_sync_destroy_padding_and_empty_rank(monkeypa
     assert any(c[0] == "launch" and c[1] == 0 for c in calls)
 
     # Verify ep.destroy destroys SymmBuffer BEFORE underlying ep_ok.destroy.
-    order = []
     orig_buf_destroy = next(iter(ep_ok._hcu_unified_mega_buffers.values())).destroy
-    next(iter(ep_ok._hcu_unified_mega_buffers.values())).destroy = lambda: (order.append("buf"), orig_buf_destroy())
+    next(iter(ep_ok._hcu_unified_mega_buffers.values())).destroy = lambda: (
+        order.append("buf"),
+        orig_buf_destroy(),
+    )
     ep_ok.destroy()
-    assert order == ["buf"]
-    assert "ep_ok" in ep_destroyed
+    assert order == ["buf", "ep_ok"]
     assert destroyed == [("w8a8", 512)]
 
 
@@ -573,10 +575,20 @@ def test_triton_quant_activation_and_attention_fusion_guards(monkeypatch):
     # TritonInt8LinearKernel remains untouched so native INT8 callable anchors stay intact.
     assert not hasattr(TritonInt8LinearKernel.apply_weights, "__wrapped__")
 
-    # Master switch OFF disables FP8 key exposure cleanly.
+    # Master switch OFF and -quant_fp8 opt-out disable FP8 key exposure cleanly.
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
     assert fp8_k.input_quant_key() is None
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS")
+
+    import vllm.model_executor.custom_op as custom_op_mod
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            custom_op_mod,
+            "get_cached_compilation_config",
+            lambda: SimpleNamespace(custom_ops=["none", "-quant_fp8"]),
+        )
+        assert fp8_k.input_quant_key() is None
 
     # Attention fusion guards (non-short-circuiting via CUDA-like tensors).
     monkeypatch.setattr(gate_mod, "_device_arch", lambda idx: "gfx938")
@@ -600,6 +612,96 @@ def test_triton_quant_activation_and_attention_fusion_guards(monkeypatch):
     assert norm_mod._is_eligible(norm_ok, x3, z3, kFp8DynamicTokenSym) is True
     assert norm_mod._is_eligible(norm_ok, x3, z3, kInt8DynamicTokenSym) is True
     assert norm_mod._is_eligible(norm_bad, x3, z3, kFp8DynamicTokenSym) is False
+
+    # Explicit -rms_norm_gated opt-out or forward_native dispatch MUST disable
+    # fused gated RMSNorm+quant and delegate to the original projection path.
+    for opt_out_ops in (["all", "-rms_norm_gated"], ["none", "-rms_norm_gated"]):
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                custom_op_mod,
+                "get_cached_compilation_config",
+                lambda _ops=opt_out_ops: SimpleNamespace(custom_ops=_ops),
+            )
+            assert norm_mod._is_eligible(norm_ok, x3, z3, kFp8DynamicTokenSym) is False
+            assert norm_mod._is_eligible(norm_ok, x3, z3, kInt8DynamicTokenSym) is False
+
+    class _FakeNormWithNative:
+        name = "rms_norm_gated"
+        weight = w1
+        bias = None
+        norm_before_gate = True
+        activation = "silu"
+        group_size = None
+        eps = 1e-6
+
+        def forward_native(self, x, z=None):
+            return x
+
+        def forward_hip(self, x, z=None):
+            return x
+
+    native_norm = _FakeNormWithNative()
+    native_norm._forward_method = native_norm.forward_hip
+    assert norm_mod._is_eligible(native_norm, x3, z3, kFp8DynamicTokenSym) is True
+    native_norm._forward_method = native_norm.forward_native
+    assert norm_mod._is_eligible(native_norm, x3, z3, kFp8DynamicTokenSym) is False
+    assert norm_mod._is_eligible(native_norm, x3, z3, kInt8DynamicTokenSym) is False
+
+    # Verify wrapped QwenGatedDeltaNetAttention._output_projection delegates to
+    # original when -rms_norm_gated is configured (even with forward_hip active)
+    # instead of launching the fused op.
+    from vllm.model_executor.layers.fusion.quant_activation import expose_input_quant_key
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        QwenGatedDeltaNetAttention,
+    )
+
+    native_norm._forward_method = native_norm.forward_hip
+    fp8_k.config = SimpleNamespace(activation_quant_key=kFp8DynamicTokenSym)
+    assert norm_mod.install() is True
+    orig_calls = []
+    orig_proj = QwenGatedDeltaNetAttention._output_projection
+    fake_out_proj = torch.nn.Module()
+    fake_out_proj.input_scale_ub = None
+    fake_out_proj.forward = lambda qa: ("fused_out", None)
+    expose_input_quant_key(fake_out_proj, fp8_k)
+    fake_attn = SimpleNamespace(norm=native_norm, out_proj=fake_out_proj)
+    fused_calls = []
+    with monkeypatch.context() as mp:
+        wrapped_orig = orig_proj._hcu_original
+        mp.setattr(
+            QwenGatedDeltaNetAttention,
+            "_output_projection",
+            lambda self, x, z: orig_calls.append((x, z)) or "delegated",
+        )
+        assert norm_mod.install() is True
+        mp.setattr(
+            torch.ops.vllm,
+            "hcu_gated_rmsnorm_dynamic_quant",
+            lambda x, z, w, eps, is_fp8: (
+                fused_calls.append(is_fp8),
+                (torch.empty((x.shape[0], x.shape[1] * x.shape[2]), dtype=torch.float8_e4m3fn),
+                 torch.ones((x.shape[0], 1), dtype=torch.float32)),
+            )[1],
+        )
+        # Positive control: without -rms_norm_gated, the wrapper launches the fused op.
+        mp.setattr(
+            custom_op_mod,
+            "get_cached_compilation_config",
+            lambda: SimpleNamespace(custom_ops=["all"]),
+        )
+        assert QwenGatedDeltaNetAttention._output_projection(fake_attn, x3, z3) == "fused_out"
+        assert fused_calls == [True] and orig_calls == []
+
+        # Negative check: with -rms_norm_gated, the wrapper delegates to original.
+        mp.setattr(
+            custom_op_mod,
+            "get_cached_compilation_config",
+            lambda: SimpleNamespace(custom_ops=["all", "-rms_norm_gated"]),
+        )
+        assert QwenGatedDeltaNetAttention._output_projection(fake_attn, x3, z3) == "delegated"
+        assert fused_calls == [True] and len(orig_calls) == 1
+        mp.setattr(QwenGatedDeltaNetAttention, "_output_projection", orig_proj)
+        assert getattr(QwenGatedDeltaNetAttention._output_projection, "_hcu_original", None) is wrapped_orig
 
     # gfx936 must reject FP8 quant key while keeping INT8 enabled.
     monkeypatch.setattr(gate_mod, "_device_arch", lambda idx: "gfx936")

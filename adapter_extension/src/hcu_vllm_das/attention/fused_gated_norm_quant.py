@@ -181,6 +181,29 @@ def _ensure_op_registered() -> None:
     _OP_REGISTERED = True
 
 
+def _gated_norm_opted_out(norm: object) -> bool:
+    """Return True when the gated RMSNorm op is opted out or dispatched to native."""
+    norm_name = getattr(norm, "name", None) or "rms_norm_gated"
+    try:
+        from vllm.model_executor.custom_op import get_cached_compilation_config
+
+        custom_ops = get_cached_compilation_config().custom_ops
+        if f"-{norm_name}" in custom_ops:
+            return True
+    except Exception:
+        pass
+    selected = getattr(norm, "_forward_method", None)
+    native = getattr(norm, "forward_native", None)
+    if (
+        selected is not None
+        and native is not None
+        and getattr(selected, "__func__", selected)
+        is getattr(native, "__func__", native)
+    ):
+        return True
+    return False
+
+
 def _is_eligible(
     norm: object,
     x: torch.Tensor,
@@ -192,6 +215,7 @@ def _is_eligible(
         or not optional_custom_ops_allowed()
         or envs.VLLM_BATCH_INVARIANT
         or _op_disabled()
+        or _gated_norm_opted_out(norm)
     ):
         return False
     from vllm.model_executor.layers.quantization.utils.quant_utils import (

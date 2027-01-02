@@ -35,6 +35,15 @@ def _op_disabled() -> bool:
         return False
 
 
+def _quant_fp8_opted_out() -> bool:
+    try:
+        from vllm.model_executor.custom_op import get_cached_compilation_config
+
+        return "-quant_fp8" in get_cached_compilation_config().custom_ops
+    except Exception:
+        return False
+
+
 def install() -> bool:
     """Enable official QuantizedActivation consumption on Triton FP8 linear kernels."""
     try:
@@ -55,6 +64,7 @@ def install() -> bool:
                 not optional_custom_ops_allowed()
                 or envs.VLLM_BATCH_INVARIANT
                 or _op_disabled()
+                or _quant_fp8_opted_out()
                 or getattr(self, "fp8_dtype", None) != torch.float8_e4m3fn
                 or self.get_output_padding() is not None
             ):
