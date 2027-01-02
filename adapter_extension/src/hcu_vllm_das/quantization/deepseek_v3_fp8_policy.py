@@ -35,9 +35,10 @@ def _bind_channel_fp8():
 
     @wraps(original)
     def select(self, layer, prefix):
-        # Specialized loaders can call super(). Keep them on their own policy.
-        if (type(self) is CT and self.quant_format == "float-quantized"
-                and isinstance(layer, RoutedExperts) and layer.moe_config.moe_backend == "aiter"):
+        # Subclasses reach this selector only for layers they delegate to CT.
+        # Resolve their effective schemes, including any projection overrides.
+        if (isinstance(layer, RoutedExperts) and layer.moe_config.moe_backend == "aiter"
+                and hcu_env.vllm_custom_ops_allowed()):
             from .ct_aiter_fp8 import channel_method
 
             method = channel_method(self, layer, prefix)

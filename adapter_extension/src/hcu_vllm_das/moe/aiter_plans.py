@@ -4,8 +4,33 @@
 import os
 from dataclasses import dataclass, replace
 from functools import lru_cache
+from math import isfinite
 from types import MappingProxyType
 from typing import Any
+
+
+def require_local_aiter():
+    """Check explicit providers before allocating or reordering expert weights."""
+    from hcu_vllm_das.environment import optional_custom_ops_allowed
+
+    if not optional_custom_ops_allowed():
+        raise ValueError(
+            "Local AITER MoE is disabled by VLLM_HCU_USE_CUSTOM_OPS=0. "
+            "Select a Core backend supported by the checkpoint."
+        )
+
+
+def resolve_gemm1_limit(config, *layers):
+    """Translate Core's optional SwiGLU clamp once, before preparing weights."""
+    limit = getattr(config, "swiglu_limit", None)
+    for owner in (config, *layers):
+        value = getattr(owner, "swiglu_limit", None)
+        if value is not None and (type(value) not in (int, float) or not 0 < value
+                                  or not isfinite(value)):
+            raise ValueError("AITER swiglu_limit must be positive and finite")
+        if value != limit:
+            raise ValueError("AITER swiglu_limit differs between layer and MoE")
+    return float(limit) if limit is not None else None
 
 
 def _flat_config(vendor):

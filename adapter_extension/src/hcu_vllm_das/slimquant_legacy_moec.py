@@ -44,7 +44,8 @@ def qualified_host():
 def qualified_geometry(moe, layer):
     parallel = moe.moe_parallel_config
     return (
-        layer._slimquant_geometry == (32, 7168, 2048)
+        getattr(moe, "swiglu_limit", None) is None
+        and layer._slimquant_geometry == (32, 7168, 2048)
         and moe.num_experts == 256
         and moe.experts_per_token == 8
         and moe.in_dtype == torch.bfloat16

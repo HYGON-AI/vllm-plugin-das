@@ -125,6 +125,13 @@ class ReleaseGateTests(unittest.TestCase):
                               env={**os.environ, 'GITHUB_EVENT_NAME': 'push', **self.good, **overrides},
                               capture_output=True, text=True).returncode
 
+    def test_multi_hcu_gate_only_accepts_selected_success(self):
+        self.assertEqual(self.gate(MULTI_SELECTED='false', MULTI_RESULT='skipped'), 0)
+        self.assertEqual(self.gate(MULTI_SELECTED='true', MULTI_RESULT='success'), 0)
+        for result in ('failure', 'cancelled', 'skipped', ''):
+            with self.subTest(result=result):
+                self.assertNotEqual(self.gate(MULTI_SELECTED='true', MULTI_RESULT=result), 0)
+
     def test_pr_gate_needs_the_confirmed_child(self):
         values = dict(GITHUB_EVENT_NAME='pull_request_target', SOURCE_RESULT='skipped',
                       IMAGE_RESULT='skipped', DEVICE_RESULT='skipped', GFX938_RESULT='skipped',

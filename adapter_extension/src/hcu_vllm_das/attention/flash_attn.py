@@ -71,6 +71,10 @@ def _run_vendor_varlen(**kwargs: Any) -> Any:
                 or table.numel() * _KERNEL_BLOCK_SIZE > _CAPTURE_GATHER_KV_TOKENS):
             from hcu_vllm_das.attention.e4m3_attention import _prefill
 
+            if kwargs["k"].dtype == torch.float8_e5m2:
+                from hcu_vllm_das.attention.e5m2_gather import select_gather
+
+                return _prefill(_vendor_varlen_func(), kwargs, gather=select_gather(kwargs))
             return _prefill(_vendor_varlen_func(), kwargs)
     return run_paged_attention(_vendor_varlen_func(), kwargs)
 

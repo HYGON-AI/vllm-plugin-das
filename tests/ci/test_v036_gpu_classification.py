@@ -275,11 +275,13 @@ class HardwareClassificationTests(unittest.TestCase):
 
         def execute(argv, **kwargs):
             self.assertIn('--nproc-per-node=8', argv)
-            self.assertIn('junit_suite_name', argv[argv.index('-ec') + 1])
+            worker = argv[argv.index('-ec') + 1]
+            self.assertIn('junit_suite_name', worker)
+            self.assertIn('-o xfail_strict=true', worker)
             self.assertIn('tests/vllm036/multigpu/' + filename + '.py', argv)
-            if fault == 'launcher':
-                return SimpleNamespace(returncode=9)
             for rank in range(8):
+                if fault == 'launcher' and rank == 3:
+                    return SimpleNamespace(returncode=9)
                 issue = fault if rank == 6 else None
                 if issue == 'missing':
                     continue
@@ -297,31 +299,48 @@ class HardwareClassificationTests(unittest.TestCase):
                     suite.set('tests', '2')
                 root = runner.ET.Element('testsuites')
                 root.append(suite)
-                runner.ET.ElementTree(root).write(Path(argv[-1]) / f'rank-{rank}.xml')
+                if issue == 'orphan':
+                    runner.ET.SubElement(root, 'testcase', classname=module, name=case)
+                report = Path(argv[-1]) / f'rank-{rank}.xml'
+                written[report.name] = b'<partial' if issue == 'malformed' else runner.ET.tostring(root)
+                report.write_bytes(written[report.name])
             return SimpleNamespace(returncode=0)
 
         modules = {'torch': SimpleNamespace(cuda=cuda),
                    CAPABILITIES: SimpleNamespace(AITER_MOE_ARCHES=frozenset(('gfx938',)))}
         with tempfile.TemporaryDirectory() as directory, patch.dict(
                 runner.sys.modules, modules), patch.object(
-                runner.subprocess, 'run', side_effect=execute):
+                runner.subprocess, 'run', side_effect=execute), patch('builtins.print') as log:
             junit = Path(directory) / f'{tier}.xml'
-            for fault in (None, 'launcher', 'missing', 'wrong-rank', 'skipped', 'failure',
-                          'error', 'name', 'classname', 'duplicate', 'bad-count'):
+            old = Path(directory) / f'{junit.name}.failed-old'
+            old.mkdir()
+            (old / 'rank-6.xml').write_bytes(b'old')
+            for fault in ('launcher', 'missing', 'wrong-rank', 'skipped', 'failure',
+                          'error', 'name', 'classname', 'duplicate', 'bad-count',
+                          'orphan', 'malformed', None):
                 with self.subTest(fault=fault):
+                    written = {}
+                    previous = set(Path(directory).iterdir())
+                    log.reset_mock()
                     junit.write_text('<testsuite><testcase/></testsuite>')
                     if fault is None:
                         self.assertEqual(runner.run_multi_hcu(tier, {}, junit), 0)
                         suites = runner.ET.parse(junit).findall('testsuite')
                         self.assertEqual([s.get('name') for s in suites],
                                          [f'{tier}-rank-{rank}' for rank in range(8)])
+                        self.assertEqual(set(Path(directory).iterdir()), previous | {junit})
                         continue
                     if fault == 'launcher':
                         self.assertEqual(runner.run_multi_hcu(tier, {}, junit), 9)
                     else:
-                        with self.assertRaises((ValueError, FileNotFoundError)):
+                        with self.assertRaises((ValueError, FileNotFoundError, runner.ET.ParseError)):
                             runner.run_multi_hcu(tier, {}, junit)
                     self.assertFalse(junit.exists())
+                    saved, = set(Path(directory).iterdir()) - previous
+                    self.assertTrue(saved.name.startswith(f'{junit.name}.failed-'))
+                    self.assertIn(str(saved), log.call_args.args[0])
+                    self.assertEqual({p.name: p.read_bytes() for p in saved.iterdir()}, written)
+            self.assertEqual((old / 'rank-6.xml').read_bytes(), b'old')
 
     def test_v41_staging_runs_on_both_devices_without_a_checkpoint(self):
         staging = 'tests/vllm036/test_dsv41_megamoe_staging_hcu.py'
@@ -383,6 +402,13 @@ class HardwareClassificationTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(files.count(path), 1)
                 self.assertNotIn(path, other)
+
+    def test_activation_preflight_keeps_full_installed_suite(self):
+        fixture = 'tests/vllm036/test_extension.py'
+        source = runner.selected_files('source', {'HCU_ADAPTER_SOURCE_ROOT': 'target-adapter'})
+        self.assertIn(fixture + '::test_activation_accepts_the_vllm_036_release_line', source)
+        self.assertIn(fixture, runner.test_files('portable'))
+        self.assertFalse(any(node.startswith(fixture) for node in runner.selected_files('source', {})))
 
     def test_external_assets_require_explicit_inputs(self):
         expected = {

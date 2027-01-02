@@ -11,15 +11,18 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
-from hcu_vllm_das.adapter_api import adapter_module as _adapter_module
 
 PLUGIN_SOURCE_ROOT = (
     Path(__file__).resolve().parents[2] / "adapter_extension" / "src"
 )
-sys.path.insert(0, os.fspath(PLUGIN_SOURCE_ROOT))
+if os.environ.get("HCU_V036_VERIFY_INSTALLED") == "0" and os.environ.get("HCU_ADAPTER_SOURCE_ROOT"):
+    adapter_root = Path(os.environ["HCU_ADAPTER_SOURCE_ROOT"]).resolve()
+    assert (adapter_root / "hcu_adapter/extensions.py").is_file()
+    sys.path[:0] = [os.fspath(PLUGIN_SOURCE_ROOT), os.fspath(adapter_root)]
 
 from hcu_adapter.extensions import ExtensionCommitError, ExtensionContext, ExtensionSpec
 from hcu_vllm_das import extension
+from hcu_vllm_das.adapter_api import adapter_module as _adapter_module
 
 
 def context(version: str | None = "0.36.0") -> ExtensionContext:
@@ -53,7 +56,9 @@ _MODEL_INSTALLERS = (
     "hcu_vllm_das.offline_placement",
     "hcu_vllm_das.mtp_checkpoint",
     "hcu_vllm_das.models.ling_csa.registration",
+    "hcu_vllm_das.models.minimax_m3_kv",
     "hcu_vllm_das.quantization.mixed_projection",
+    "hcu_vllm_das.quantization.channel_qkv",
 )
 
 
@@ -912,7 +917,7 @@ def test_published_required_entry_point_preflights_provider_when_switches_are_of
     from hcu_adapter.extensions import RequiredExtensionError, activate_extensions
 
     project = PLUGIN_SOURCE_ROOT.parent / "pyproject.toml"
-    metadata = tomllib.loads(project.read_text())["project"]["entry-points"]
+    metadata = tomllib.loads(project.read_text(encoding="utf-8"))["project"]["entry-points"]
     group = "hcu_adapter.extensions"
     points = [EntryPoint(name=name, value=value, group=group)
               for name, value in metadata[group].items()

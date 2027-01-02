@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import tempfile
 import textwrap
@@ -19,6 +20,37 @@ def job_block(source, name):
 
 
 class ImagePolicyTests(unittest.TestCase):
+    def test_multi_hcu_pools_are_explicit_and_use_the_release_image(self):
+        source = WORKFLOW.read_text()
+        select = job_block(source, 'select').split('name: Select dedicated multi-HCU', 1)[1]
+        multi = job_block(source, 'v036-multi-hcu')
+        required = job_block(source, 'v036-ci-gate').split('MULTI_SELECTED:', 1)[1].split('MULTI_RESULT:', 1)[0]
+        self.assertIn("vars.HCU_CI_MULTI_RUNNERS != ''", required)
+        self.assertNotIn("needs.select.outputs.multi", required)
+        for check in ("github.ref == 'refs/heads/main'", "!inputs.pr_number"):
+            self.assertIn(check, required)
+            self.assertIn(check, select)
+            self.assertIn(check, multi)
+        for check in ("github.event_name != 'pull_request_target'", 'ref: ${{ github.sha }}',
+                      'needs.resolve-target.outputs.head_sha == github.sha',
+                      "needs.authorize-device.outputs.authorized == 'true'",
+                      'image: ${{ needs.resolve-device-image.outputs.image }}',
+                      'options: ${{ needs.resolve-device-image.outputs.container_options }}',
+                      'persist-credentials: false', 'if: always()', 'if-no-files-found: error'):
+            self.assertIn(check, multi)
+        matrix = runpy.run_path(str(ROOT / '.github/scripts/hcu_ci/v036_multi_matrix.py'))['matrix']
+        pools = [{'pool': 'ep', 'tiers': ['ct-fp8-ep8', 'ct-w4a8-ep8']},
+                 {'pool': 'cp', 'tiers': ['gfx938-cp2']}]
+        self.assertEqual(matrix(json.dumps(pools)), {'include': [
+            {'pool': 'ep', 'tier': 'ct-fp8-ep8'}, {'pool': 'ep', 'tier': 'ct-w4a8-ep8'},
+            {'pool': 'cp', 'tier': 'gfx938-cp2'}]})
+        for bad in ([], {}, pools + pools, [dict(pool='bad\nlabel', tiers=['gfx938-dp8'])],
+                    [dict(pool='pool', tiers=[])],
+                    [dict(pool='ep', tiers=['ct-fp8-ep8', 'gfx938-cp2'])],
+                    [dict(pool='ep', tiers=['device'])], [dict(pool='cp', tiers=['gfx938-cp2'] * 2)]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                matrix(json.dumps(bad))
+
     @classmethod
     def setUpClass(cls):
         cls.source = WORKFLOW.read_text()

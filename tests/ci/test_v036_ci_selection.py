@@ -160,6 +160,15 @@ class SelectionTests(unittest.TestCase):
             with self.subTest(tier=tier):
                 self.assertTrue(expected.issubset(test_files(tier)))
 
+    def test_situ_graph_runs_once_on_both_hcu_tiers(self):
+        sys.path.insert(0, str(ROOT / 'tools'))
+        from run_v036_ci import test_files
+        suite = 'tests/vllm036/test_slimquant_situ_hcu.py'
+        for tier in ('device', 'device-gfx938'):
+            self.assertEqual(test_files(tier).count(suite), 1)
+        for tier in ('source', 'portable'):
+            self.assertNotIn(suite, test_files(tier))
+
     def test_attention_runs_on_both_devices_and_units_stay_portable(self):
         sys.path.insert(0, str(ROOT / 'tools'))
         from run_v036_ci import test_files

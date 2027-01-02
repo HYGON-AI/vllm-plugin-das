@@ -4,6 +4,12 @@
 import torch
 
 
+def map_packed_ep_expert_ids(topk_ids, expert_map):
+    """Translate global ids only at the rank-local provider boundary."""
+    local_ids = expert_map[topk_ids.clamp_min(0).long()]
+    return torch.where(topk_ids >= 0, local_ids, -1)
+
+
 def prepare_packed_provider_inputs(x, topk_weights, topk_ids):
     """Translate Core's padding slots to safe, zero-contribution vendor routes.
 

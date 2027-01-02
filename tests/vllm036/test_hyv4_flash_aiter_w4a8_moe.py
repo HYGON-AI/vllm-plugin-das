@@ -105,15 +105,17 @@ def test_native_decision_and_storage_ownership_are_frozen(monkeypatch):
         method.process_weights_after_loading(layer)
 
 
-def test_apply_maps_integer_activation_clipping_and_propagates_vendor_error(monkeypatch):
+@pytest.mark.parametrize("limit", [None, 6.5, 10.0])
+def test_apply_maps_integer_activation_clipping_and_propagates_vendor_error(monkeypatch, limit):
     module, method, layer, calls, vendor = fixture(monkeypatch)
+    method.moe.swiglu_limit = layer.swiglu_limit = limit
     method.process_weights_after_loading(layer)
     x = torch.zeros(1, 8, dtype=torch.bfloat16)
     ids = torch.tensor([[0, 1]], dtype=torch.int32)
     weights = torch.ones(1, 2, dtype=torch.float32) / 2
     result = method.apply(layer, x, weights, ids, None, None)
     assert result.shape == x.shape
-    assert calls[-1][2]['gemm1_limit'] == 10.
+    assert calls[-1][2]['gemm1_limit'] == limit
     assert calls[-1][2]['moe_config'] is method._config_for_tokens(1)
     assert calls[-1][2]['use_weight_shuffle'] is True
     assert calls[-1][2]['w1_scale'] is layer.w13_weight_scale

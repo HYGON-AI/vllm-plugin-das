@@ -25,6 +25,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
     CompressedTensorsW8A8Fp8MoEMethod,
 )
 
+from hcu_vllm_das.environment import optional_custom_ops_allowed
 from hcu_vllm_das.moe import aiter_fp8 as common
 
 logger = init_logger(__name__)
@@ -199,8 +200,18 @@ def _is_channel_fp8_scheme(scheme, quant_format):
 
 class Qwen4ChannelConfig(CompressedTensorsConfig):
     def get_quant_method(self, layer, prefix):
-        if not isinstance(layer, RoutedExperts):
+        if not isinstance(layer, RoutedExperts) or not optional_custom_ops_allowed():
             return super().get_quant_method(layer, prefix)
+        # A promoted Linear target would let the Qwen4 method claim this
+        # layer before the base CT selector can see stacked overrides.
+        if (getattr(self, "_qwen4_channel_fp8", False)
+                and _is_channel_fp8_scheme(self.target_scheme_map.get("Linear"), self.quant_format)):
+            from ..quantization.ct_aiter_fp8 import resolved_expert_config
+
+            resolved = resolved_expert_config(self, layer, prefix)
+            if resolved is not None:
+                scoped, scheme = resolved
+                return scoped._expert_method(layer, prefix, [scheme])
         schemes = [
             self.get_scheme_dict(layer, f"{prefix}.{expert}.{projection}")
             for expert in range(layer.moe_config.num_logical_experts)
@@ -216,7 +227,7 @@ class Qwen4ChannelConfig(CompressedTensorsConfig):
             _is_channel_fp8_scheme(s, self.quant_format) for s in schemes
         ):
             return super().get_quant_method(layer, prefix)
-        if not schemes or schemes[0] is None or any(s != schemes[0] for s in schemes[1:]):
+        if not schemes or any(s != schemes[0] for s in schemes[1:]):
             raise ValueError("Qwen4 HCU AITER requires identical non-ignored expert schemes")
         if (self.kv_cache_scheme is not None or self.transform_config is not None
                 or self.online_quantization_config is not None

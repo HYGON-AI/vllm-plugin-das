@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import sys
+from inspect import unwrap
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -14,6 +15,42 @@ def hcu(monkeypatch):
     platform = SimpleNamespace(is_rocm=lambda: True, device_name="hcu")
     monkeypatch.setitem(sys.modules, "vllm.platforms", SimpleNamespace(current_platform=platform))
     return platform
+
+
+def test_v4_draft_shards_use_core_filter_and_keep_checkpoint_aliases(tmp_path, monkeypatch, hcu):
+    import torch
+    from safetensors.torch import save_file
+    from vllm.model_executor.model_loader.weight_utils import filter_safetensors_files_by_weight_name
+    from vllm.model_executor.models import utils
+
+    class Draft:
+        config = SimpleNamespace(num_hidden_layers=7, num_nextn_predict_layers=2)
+        model = SimpleNamespace(mtp_start_layer_idx=7, num_mtp_layers=2)
+
+    checkpoint.bind_v4_filter(utils, Draft)
+    unused = Draft().is_unused_checkpoint_weight
+    files = []
+    for i, names in enumerate((
+        ("layers.0.ffn.w1.weight", "model.layers.6.attn.weight_scale"),
+        ("layers.4.ffn.w1.weight", "mtp.0.emb.tok_emb.weight"),
+        ("mtp.1.head.weight", "mtp.1.ffn.w2.weight_scale"),
+        ("model.layers.7.ffn.w1.weight",),
+        ("layers.8.ffn.w3.weight",),
+    )):
+        path = tmp_path / f"{i}.safetensors"
+        save_file({name: torch.ones(1) for name in names}, str(path))
+        files.append(str(path))
+    assert filter_safetensors_files_by_weight_name(files, unused) == files[1:]
+    assert not unused("model.language_model.layers.8.attn.scale")
+    assert not unused("model.mtp.0.head.weight")
+    native = Draft.is_unused_checkpoint_weight
+    checkpoint.bind_v4_filter(utils, Draft)
+    assert Draft.is_unused_checkpoint_weight is native
+    Draft.model.num_mtp_layers = 1
+    assert not unused("layers.1.ffn.w1.weight")
+    Draft.model.num_mtp_layers = 2
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert filter_safetensors_files_by_weight_name(files, unused) == files
 
 
 def test_lazy_activation_preserves_core_ownership_and_master_switch(monkeypatch, hcu):
@@ -72,6 +109,71 @@ def test_lazy_activation_preserves_core_ownership_and_master_switch(monkeypatch,
     assert not Draft().is_unused_checkpoint_weight(target)
 
 
+def test_ct_exclusions_use_core_draft_mapping_only(monkeypatch):
+    from hcu_adapter.infra import registry
+    from vllm.models.hy_v4.nvidia import mtp
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(current_platform, "device_name", "hcu")
+    watched = {}
+    monkeypatch.setattr(checkpoint.post_import, "on_module_loaded", watched.__setitem__)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    checkpoint.install()
+    bind = watched[mtp.__name__]
+    attrs = ("ignored_layers", "exclude_modules")
+    monkeypatch.setattr(mtp, "_MTP_QUANT_EXCLUSION_ATTRS", attrs)
+
+    def replace(owner, name, value, *, namespace, expected):
+        assert getattr(owner, name) is expected is attrs
+        monkeypatch.setattr(owner, name, value)
+
+    monkeypatch.setattr(registry, "replace", replace)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    bind(mtp)
+    assert mtp._MTP_QUANT_EXCLUSION_ATTRS is attrs
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    bind(mtp)
+    bind(mtp)
+    assert mtp._MTP_QUANT_EXCLUSION_ATTRS == (*attrs, "ignore")
+    original = ["model.mtp_layers.0.self_attn.linear_gate",
+                "model.mtp_layers.1.mlp.gate", "model.layers.0.mlp.gate"]
+    target = SimpleNamespace(ignore=original.copy())
+    draft = mtp._remap_mtp_quant_exclusions(target, 23, 2)
+    assert target.ignore == original
+    assert draft.ignore == original + ["model.layers.23.self_attn.linear_gate",
+                                       "model.layers.24.mlp.gate"]
+    # The other projections still require their checkpoint scales.
+    assert "model.layers.23.self_attn.q_a_proj" not in draft.ignore
+    target.ignored_layers = ["model.mtp_layers.0.norm"]
+    draft = mtp._remap_mtp_quant_exclusions(target, 23, 2)
+    assert draft.ignored_layers[-1] == "model.layers.23.norm"
+    assert draft.ignore == original
+
+
+def test_core_mtp_still_rejects_a_missing_fp8_projection_scale():
+    import torch
+    from vllm.models.hy_v4.nvidia.mtp import HYV4MTP
+
+    # Exercise Core's checkpoint rewrite and scale coverage without allocating
+    # the whole draft model. Only the second projection is quantized.
+    draft = HYV4MTP.__new__(HYV4MTP)
+    torch.nn.Module.__init__(draft)
+    draft.config = SimpleNamespace(num_hidden_layers=23, n_routed_experts=0)
+    draft.quant_config = SimpleNamespace(ignore=["model.layers.23.self_attn.linear_gate"])
+    params = {
+        "linear_gate.weight": torch.ones(1, dtype=torch.bfloat16),
+        "o_proj.weight": torch.ones(1).to(torch.float8_e4m3fn),
+        "o_proj.weight_scale": torch.ones(1),
+    }
+    prefix = "model.layers.23.mtp_block.self_attn."
+    draft.named_parameters = lambda: [(prefix + k, torch.empty_like(v)) for k, v in params.items()]
+    weights = [("model.mtp_layers.0.self_attn." + k, v) for k, v in params.items()]
+    with pytest.raises(ValueError, match=r"Missing MTP checkpoint weight scales: .*o_proj\.weight_scale"):
+        draft.load_weights(weights[:-1])
+    assert draft.load_weights(weights) == {prefix + k for k in params}
+
+
 def _write_shards(tmp_path, shards):
     import torch
     from safetensors.torch import save_file
@@ -81,6 +183,87 @@ def _write_shards(tmp_path, shards):
         files.append(str(tmp_path / f"{i}.safetensors"))
         save_file({key: torch.ones(1) for key in keys}, files[-1])
     return files
+
+
+def test_minimax_requires_actual_draft_layers_on_complete_load_only(monkeypatch, hcu):
+    watched = {}
+    monkeypatch.setattr(checkpoint.post_import, "on_module_loaded", watched.__setitem__)
+    checkpoint.install()
+
+    class Draft:
+        # Core reports post-mapping parameter names, not checkpoint keys.
+        model = SimpleNamespace(layers={"0": object(), "1": object()})
+
+        def _map_checkpoint_name(self, key):
+            if key.startswith("shared."):
+                return "lm_head.weight"
+            return key.removeprefix("draft.") if key.startswith("draft.") else None
+
+        def load_weights(self, weights):
+            return {mapped for key in weights if (mapped := self._map_checkpoint_name(key))}
+
+    module = SimpleNamespace(MiniMaxM3MTP=Draft, weight_update_active=lambda: False)
+    bind = watched["vllm.models.minimax_m3.amd.mtp"]
+    bind(module)
+    load = Draft.load_weights
+    bind(module)
+    assert Draft.load_weights is load
+    draft = Draft()
+    first = "draft.model.layers.0.norm.weight"
+    second = "draft.model.layers.1.norm.weight"
+    assert draft.is_unused_checkpoint_weight("target.weight")
+    assert not draft.is_unused_checkpoint_weight("shared.weight")
+    assert not draft.is_unused_checkpoint_weight(second)
+    assert draft.load_weights(iter([second, first])) == {
+        "model.layers.0.norm.weight", "model.layers.1.norm.weight",
+    }
+    for keys in ([], ["shared.weight"], [first, first, "draft.model.layers.10.norm.weight"]):
+        with pytest.raises(ValueError, match="MTP.*1"):
+            draft.load_weights(iter(keys))
+    module.weight_update_active = lambda: True
+    assert draft.load_weights([first]) == {"model.layers.0.norm.weight"}
+    module.weight_update_active = lambda: False
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert not draft.is_unused_checkpoint_weight("target.weight")
+    assert not draft.load_weights([])
+
+
+@pytest.mark.parametrize("prefix", ["", "language_model."])
+def test_minimax_native_loader_rejects_shared_only_shards(monkeypatch, tmp_path, prefix):
+    import torch
+    from vllm.model_executor.model_loader.weight_utils import filter_safetensors_files_by_weight_name
+    from vllm.models.minimax_m3.amd import mtp
+    from vllm.platforms import current_platform
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(current_platform, "device_name", "hcu")
+    monkeypatch.setattr(mtp, "fused_moe_make_expert_params_mapping", lambda *a, **kw: [])
+
+    class Draft(torch.nn.Module):
+        load_weights = unwrap(mtp.MiniMaxM3MTP.load_weights)
+        _map_checkpoint_name = mtp.MiniMaxM3MTP._map_checkpoint_name
+
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(num_local_experts=1)
+            self._tracks_own_embed = True
+            self.model = torch.nn.Module()
+            self.model.layers = torch.nn.ModuleDict({"0": torch.nn.LayerNorm(1, bias=False)})
+            self.model.embed_tokens = torch.nn.LayerNorm(1, bias=False)
+            self.lm_head = torch.nn.LayerNorm(1, bias=False)
+
+    checkpoint._bind_minimax(SimpleNamespace(MiniMaxM3MTP=Draft,
+                                             weight_update_active=mtp.weight_update_active))
+    draft = Draft()
+    shared = [prefix + "model.embed_tokens.weight", prefix + "lm_head.weight"]
+    layer = prefix + "model.mtp.layers.0.weight"
+    files = _write_shards(tmp_path, [("target.weight",), shared, ("target.other", layer)])
+    keep = filter_safetensors_files_by_weight_name(files, draft.is_unused_checkpoint_weight)
+    assert keep == files[1:]
+    with pytest.raises(ValueError, match="MTP.*0"):
+        draft.load_weights((key, torch.ones(1)) for key in shared)
+    assert draft.load_weights([(layer, torch.ones(1))]) == {"model.layers.0.weight"}
 
 
 @pytest.mark.parametrize("separate", [False, True])

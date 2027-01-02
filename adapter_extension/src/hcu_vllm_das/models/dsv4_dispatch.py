@@ -16,6 +16,7 @@ from vllm.models.deepseek_v4.amd import (
 
 from ..adapter_api import optional_adapter_module
 from ..dsv4_registration import is_channel_quantization
+from ..mtp_checkpoint import bind_v4_filter
 from ..quantization.dsv4_scale_loader import ChannelScaleParameters, load_channel_scales
 
 
@@ -25,6 +26,15 @@ def _uses_channel_int8_scales(quant):
         return False
     bridge = optional_adapter_module("hcu_adapter.features.dsv4.vllm_channel_int8")
     return bridge is not None and bridge.uses_channel_int8_scales(quant)
+
+
+def _configure_channel_scales(model, quant):
+    """Share load-time aliases across V4 loaders, keeping INT8 kernels separate."""
+    channel_int8 = _uses_channel_int8_scales(quant)
+    model._hcu_channel_scales = channel_int8 or is_channel_quantization(quant)
+    if channel_int8:
+        _bind_grouped_wo_a(model)
+    return channel_int8
 
 
 def _projection_config(config):
@@ -103,11 +113,7 @@ def _bind_grouped_wo_a(model):
 class ChannelDeepseekV4Model(ChannelScaleParameters, core_model.DeepseekV4Model):
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__(vllm_config=_projection_config(vllm_config), prefix=prefix)
-        quant = vllm_config.quant_config
-        channel_int8 = _uses_channel_int8_scales(quant)
-        if channel_int8:
-            _bind_grouped_wo_a(self)
-        self._hcu_channel_scales = is_channel_quantization(quant) or channel_int8
+        _configure_channel_scales(self, vllm_config.quant_config)
 
     def load_weights(self, weights):
         if not self._hcu_channel_scales:
@@ -133,11 +139,7 @@ class DSparkDeepseekV4ForCausalLM(ChannelScaleParameters, core_dspark.DSparkDeep
             active.quant_config = local.quant_config
             with set_current_vllm_config(active):
                 super().__init__(vllm_config=local, prefix=prefix)
-        quant = vllm_config.quant_config
-        channel_int8 = _uses_channel_int8_scales(quant)
-        if channel_int8:
-            _bind_grouped_wo_a(self)
-        self._hcu_channel_scales = is_channel_quantization(quant) or channel_int8
+        _configure_channel_scales(self, vllm_config.quant_config)
 
     def load_weights(self, weights):
         if not self._hcu_channel_scales:
@@ -158,14 +160,16 @@ class _MTPChannelInt8Linear(CompressedTensorsLinearMethod):
 class DeepSeekV4MTP(ChannelScaleParameters, core_mtp.DeepSeekV4MTP):
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__(vllm_config=_projection_config(vllm_config), prefix=prefix)
-        if _uses_channel_int8_scales(self.quant_config):
-            _bind_grouped_wo_a(self)
+        if _configure_channel_scales(self, self.quant_config):
             for block in self.model.layers.values():
                 method = block.h_proj.quant_method
                 if type(method) is CompressedTensorsLinearMethod:
                     block.h_proj.quant_method = _MTPChannelInt8Linear(method.quantization_config)
 
     def load_weights(self, weights):
-        if not _uses_channel_int8_scales(self.quant_config):
+        if not self._hcu_channel_scales:
             return super().load_weights(weights)
         return load_channel_scales(self, core_mtp.DeepSeekV4MTP.load_weights, weights)
+
+
+bind_v4_filter(core_mtp, DeepSeekV4MTP)

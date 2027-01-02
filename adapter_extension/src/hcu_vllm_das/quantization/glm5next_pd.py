@@ -4,13 +4,14 @@ from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
 )
+from .ct_text import TextTowerExclusions
 from .dsv4_channel_fp8 import is_channel_scheme
 from .dsv41_channel_fp8 import _field, _is_hcu
 
 NAME = "hcu_glm5next_pd_channel_fp8"
 
 
-class Glm5NextPDConfig(CompressedTensorsConfig):
+class Glm5NextPDConfig(TextTowerExclusions, CompressedTensorsConfig):
     @classmethod
     def get_name(cls):
         return NAME

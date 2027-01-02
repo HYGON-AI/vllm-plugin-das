@@ -17,38 +17,60 @@ from .moe.int8_experts import _device_architecture
 logger = init_logger(__name__)
 
 
-def _eligible(cfg):
-    if (cfg is None or current_platform.device_name != "hcu"
-            or not optional_custom_ops_allowed() or cfg.speculative_config is not None):
-        return False
-    model = cfg.model_config
-    text = model.hf_text_config
-    p = cfg.parallel_config
-    arch = _device_architecture()
-    # Dedicated P/D kernels own their cache layout. Only use the regular
-    # upstream pooled path on the matching unpartitioned TP configuration.
-    if arch == 'gfx938':
-        if p.tensor_parallel_size != 4 or getattr(cfg, 'kv_transfer_config', None) is not None:
-            return False
-        if getattr(model, 'quantization', None) != 'fp8':
-            # Share the Adapter's packed NoPE admission for channel weights.
-            from hcu_adapter.kernels import vllm_sparse_flashmla_dtk as dtk
-            supports = getattr(dtk, "supports_glm5next_packed_nope", None)
-            if supports is None or not supports(cfg, arch):
-                return False
-    elif arch != 'gfx936' or p.tensor_parallel_size != 8:
-        return False
+def _supports_packed_kpool(cfg):
+    # Adapter checks this registered capability after validating the reader
+    # layout. Never call the reader from this predicate.
     return (
-        getattr(text, "model_type", None) == "glm5_next_text"
-        and text.index_kpool == 4 and text.index_kpool_compress
-        and text.index_head_dim == 128 and text.index_n_heads == 32
-        and text.index_topk == 2048 and model.dtype == torch.bfloat16
-        # Core sizes the pooled index from max_pool_len, including long
-        # contexts. The unpooled HIP entry requires global AITER even here.
-        and p.data_parallel_size == p.pipeline_parallel_size == 1
-        and p.prefill_context_parallel_size == p.decode_context_parallel_size == 1
+        cfg is not None and current_platform.device_name == "hcu"
+        and optional_custom_ops_allowed()
+        and getattr(cfg, "kv_transfer_config", None) is None
+        and getattr(cfg.parallel_config, "nnodes", 1) == 1
         and not native.rocm_aiter_ops.is_enabled()
+        and cfg.kernel_config.sparse_indexer_topk_backend in ("auto", "torch", "per_row")
     )
+
+
+def _eligible(cfg):
+    if not _supports_packed_kpool(cfg):
+        return False
+
+    # Match the reader's packed NoPE ABI. Older Adapters qualify a narrower
+    # set of devices and TP sizes, so let them decide without widening it.
+    from hcu_adapter.kernels import vllm_sparse_flashmla_dtk as dtk
+
+    supports = getattr(dtk, "supports_packed_nope", None)
+    if supports is not None:
+        return supports(cfg)
+    legacy = getattr(dtk, "supports_glm5next_packed_nope", None)
+    return legacy is not None and legacy(cfg, _device_architecture())
+
+
+def use_packed_breakable(cfg):
+    """Reuse Core's breakable default only for the packed Kpool reader."""
+    from vllm.config import CompilationMode
+    from vllm.config.utils import is_runtime_default
+    from vllm.config.vllm import OPTIMIZATION_LEVEL_TO_CONFIG
+
+    model = cfg.model_config
+    if (not getattr(getattr(model, "hf_text_config", None), "index_kpool_compress", False)
+            or model.enforce_eager):
+        return False
+    # Do not run the legacy Adapter's device probe during engine configuration.
+    from hcu_adapter.kernels import vllm_sparse_flashmla_dtk as dtk
+    if not hasattr(dtk, "supports_packed_nope"):
+        return False
+    cc = cfg.compilation_config
+    # Core resolves breakable graphs before applying the optimization level.
+    # A copied configuration may already carry the result of that decision.
+    if not is_runtime_default(cc.mode) and not (
+        cc.mode == CompilationMode.NONE and cc.use_breakable_cudagraph
+    ):
+        return False
+    mode = cc.cudagraph_mode
+    if is_runtime_default(mode):
+        defaults = OPTIMIZATION_LEVEL_TO_CONFIG[cfg.optimization_level]
+        mode = defaults["compilation_config"]["cudagraph_mode"]
+    return mode.requires_piecewise_compilation() and _eligible(cfg)
 
 
 def _tiles(chunk, heads, budget):
@@ -254,6 +276,8 @@ def _pooled(hidden_states, k_cache_prefix, kv_cache, q_quant, *args,
 
 
 class HcuGlm5NextKpool(native.SparseAttnIndexerKpool):
+    supports_packed_kpool = staticmethod(_supports_packed_kpool)
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         from .glm_pd_profile import pd_role
@@ -266,14 +290,12 @@ class HcuGlm5NextKpool(native.SparseAttnIndexerKpool):
                 raise ValueError("GLM P/D requires NORMAL FP8 KPool with D128")
             from .glm_pd_kpool import forward
             self._pd_forward = forward
-        self._hcu_kpool = (
-            self.tail_cache is not None and not self.use_fp4_cache
-            and not self.skip_k_cache_insert and self.topk_backend == "auto"
-            and self.quant_block_size == self.head_dim == 128
-            and self.topk_tokens == 2048 and self.scale_fmt == "ue8m0"
-            and _eligible(native.get_current_vllm_config_or_none())
-        )
+        self._hcu_kpool = _eligible(native.get_current_vllm_config_or_none())
         if self._hcu_kpool:
+            if (self.tail_cache is None or self.use_fp4_cache or self.skip_k_cache_insert
+                    or self.quant_block_size != 128 or self.head_dim != 128
+                    or self.topk_tokens != 2048 or self.scale_fmt != "ue8m0"):
+                raise ValueError("Packed D512 requires FP8 KPool with tail cache, D128 and top-k 2048")
             _require_shuffle_decode()
             logger.info_once("HCU %s GLM5Next using Core FP8 Kpool indexer", _device_architecture())
 

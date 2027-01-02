@@ -101,6 +101,9 @@ def pytest_sessionstart(session):
         _OWNERS[prefix] = frozenset(Path(installed.locate_file(item)).resolve()
                                    for item in installed.files)
     _verify_installed_modules()
+    # Direct installed-wheel pytest runs need the same Core AST fixtures as
+    # the CI runner. Resolve before tests temporarily replace vllm modules.
+    os.environ.setdefault('VLLM_TARGET_ROOT', str(Path(sys.modules['vllm'].__file__).resolve().parent.parent))
 
 
 def pytest_collection_finish(session):

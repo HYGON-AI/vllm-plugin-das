@@ -45,6 +45,9 @@ class InstalledOrigins(unittest.TestCase):
             script = '''
 import importlib.util, os, sys
 os.environ['HCU_V036_VERIFY_INSTALLED'] = '1'
+os.environ.pop('VLLM_TARGET_ROOT', None)
+if MODE == 'path-after':
+    os.environ['VLLM_TARGET_ROOT'] = SOURCE
 sys.path.insert(0, SITE)
 spec = importlib.util.spec_from_file_location('installed_guard', GUARD)
 guard = importlib.util.module_from_spec(spec)
@@ -52,6 +55,7 @@ spec.loader.exec_module(guard)
 if MODE == 'shadow-before': sys.path.insert(0, SOURCE)
 try:
     guard.pytest_sessionstart(None)
+    assert os.path.samefile(os.environ['VLLM_TARGET_ROOT'], SOURCE if MODE == 'path-after' else SITE)
     if MODE == 'foreign-after':
         spec = importlib.util.spec_from_file_location('hcu_vllm_das.foreign', FOREIGN)
         module = importlib.util.module_from_spec(spec)

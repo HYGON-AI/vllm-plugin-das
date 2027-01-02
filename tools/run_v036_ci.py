@@ -81,6 +81,7 @@ HY4_GFX938_TESTS = ('tests/vllm036/test_hy4_fused_routing_padding_gpu.py',
 INT8_DEVICE_TESTS = ('tests/vllm036/test_aiter_int8_public_hcu.py',
                     'tests/vllm036/test_aiter_ct_w4a8_tp_hcu.py',
                     'tests/vllm036/test_ct_int8_ll_hcu.py',
+                    'tests/vllm036/test_slimquant_situ_hcu.py',
                     'tests/vllm036/test_aiter_int8_ct_graph_hcu.py',
                     'tests/vllm036/test_dsv41_megamoe_staging_hcu.py',
                     'tests/vllm036/test_v41_int8_projections_hcu.py')
@@ -133,6 +134,11 @@ EXTERNAL_INPUTS = {
 def selected_files(tier, environment):
     """External assets are opt-in. Invalid configured paths must still fail."""
     files = test_files(tier)
+    if tier == 'source' and environment.get('HCU_ADAPTER_SOURCE_ROOT'):
+        # Catch missing installer fixtures before scheduling the installed tier.
+        files = [*files,
+                 'tests/vllm036/test_extension.py::test_activation_accepts_the_vllm_036_release_line',
+                 'tests/vllm036/test_extension.py::test_repeated_and_concurrent_activation_registers_capability_once']
     if tier == 'source' and environment.get('HY4_PD_PROXY_PATH'):
         files = [*files, 'tests/vllm036/test_hy4_standard_pd_proxy.py']
     for name, key in EXTERNAL_INPUTS.items():
@@ -776,7 +782,7 @@ def validate_multi_suite(tier, report, rank=None):
     module = Path(MULTI_HCU_TESTS[tier][1]).with_suffix('').as_posix().replace('/', '.')
     names = MULTI_HCU_CASES[tier]
     cases = suite.findall('testcase')
-    if (suite.get('tests') != str(len(names))
+    if (cases != list(root.iter('testcase')) or suite.get('tests') != str(len(names))
             or any(suite.get(key) != '0' for key in ('errors', 'failures', 'skipped'))
             or any(c.get('classname') != module for c in cases)
             or sorted(c.get('name', '') for c in cases) != sorted(names)):
@@ -794,21 +800,36 @@ def run_multi_hcu(tier, environment, junit):
         if not status:
             validate_multi_suite(tier, junit)
         return status
-    with tempfile.TemporaryDirectory() as reports:
+    with tempfile.TemporaryDirectory(dir=junit.parent.resolve()) as reports:
         command = [sys.executable, '-m', 'torch.distributed.run', '--standalone',
                    f'--nproc-per-node={count}', '--no-python', 'bash', '-ec',
                    '"$1" -m pytest -q "$2" --strict-markers -p no:cacheprovider '
+                   '-o xfail_strict=true '
                    f'-o junit_suite_name="{tier}-rank-$LOCAL_RANK" '
                    '--junitxml="$3/rank-$LOCAL_RANK.xml"', 'worker',
                    sys.executable, path, reports]
-        result = subprocess.run(command, cwd=ROOT, env=environment)
-        if result.returncode:
-            return result.returncode
-        suites = ET.Element('testsuites')
-        for rank in range(count):
-            report = Path(reports) / f'rank-{rank}.xml'
-            suites.append(validate_multi_suite(tier, report, rank))
-        ET.ElementTree(suites).write(junit, encoding='utf-8', xml_declaration=True)
+        paths = [Path(reports) / f'rank-{rank}.xml' for rank in range(count)]
+        published = False
+        try:
+            result = subprocess.run(command, cwd=ROOT, env=environment)
+            if result.returncode:
+                return result.returncode
+            suites = ET.Element('testsuites')
+            for rank, report in enumerate(paths):
+                suites.append(validate_multi_suite(tier, report, rank))
+            merged = Path(reports) / 'merged.tmp'
+            ET.ElementTree(suites).write(merged, encoding='utf-8', xml_declaration=True)
+            merged.replace(junit)
+            published = True
+        finally:
+            # Keep even truncated XML from interrupted ranks, separate from any rerun.
+            if not published:
+                available = [p for p in paths if p.is_file() and not p.is_symlink()]
+                if available:
+                    saved = Path(tempfile.mkdtemp(dir=junit.parent, prefix=f'{junit.name}.failed-'))
+                    print(f'{tier}: failed rank reports in {saved}', file=sys.stderr)
+                    for report in available:
+                        report.replace(saved / report.name)
     return 0
 
 

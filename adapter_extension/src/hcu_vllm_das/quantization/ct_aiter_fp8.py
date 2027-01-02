@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Explicit HCU AITER for ordinary, resident CT channel-FP8 routed experts."""
+from copy import copy
 from dataclasses import replace
 
 import torch
@@ -21,11 +22,13 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8Static
 
 from ..adapter_api import adapter_module
 from ..moe import aiter_fp8
+from ..moe.aiter_plans import resolve_gemm1_limit
 from ..moe.int8_asm import _prepare_sorting_routes
 from ..moe.packed_reload import require_update_preflight
 from ..slimquant_routes import prepare_packed_provider_inputs
 from . import deepseek_v3_fp8_policy as policy
 from .channel_fp8_linear import is_channel_fp8
+from .packed_names import expert_pair
 
 logger = init_logger(__name__)
 _FP8_WEIGHT_ARCH = "gfx938"
@@ -72,9 +75,127 @@ def _validate_expert_map(moe, expert_map, device, *, check_values=True):
             raise ValueError("AITER channel FP8 EP requires the canonical linear expert map")
 
 
+_MISSING = object()
+
+
+def _expert_rules(config, layer):
+    """Keep CT subclass name remapping and ignores in the same lookup."""
+    # Core can already have added RoutedExperts on an earlier layer. A real
+    # class target takes precedence even if its scheme equals Linear's.
+    targets = config.target_scheme_map
+    declared = any("RoutedExperts" in group["targets"]
+                   for group in (config.config or {}).get("config_groups", {}).values())
+    inferred = (not declared and "Linear" in targets
+                and targets.get("RoutedExperts") is targets["Linear"])
+    direct = copy(config)
+    # Core writes the default format back to the selected dict.
+    direct.target_scheme_map = rules = {
+        key: dict(value, format=value.get("format") or config.quant_format)
+        for key, value in targets.items()
+    }
+    direct.packed_modules_mapping = {}  # never collapse shards into shard zero
+    candidate = next((s for s in rules.values() if is_channel_fp8(s)), None)
+    if candidate is None:
+        return None
+    if inferred:
+        del rules["RoutedExperts"]
+    # Check each spelling separately after CT subclass remapping. Core's
+    # packed check would see only one spelling for each logical shard.
+    probe = copy(direct)
+    # CT tries paths before class names. Mark the first class match by
+    # identity, including when the checkpoint has a class-name regex.
+    cls = type(layer).__name__
+    fallback = dict(candidate)
+    probe.target_scheme_map = {cls: fallback}
+    probe.target_scheme_map.update((k, v) for k, v in rules.items() if k != cls)
+
+    def lookup(name, *, alias=None):
+        if alias is not None:
+            primary = probe.get_scheme_dict(layer, name)
+            alternate = probe.get_scheme_dict(layer, alias)
+            if primary is not fallback:
+                if alternate is not fallback and primary != alternate:
+                    raise ValueError(f"conflicting expert rules for {name} and {alias}")
+                return primary
+            if alternate is not fallback:
+                return alternate
+            # Neither spelling has a path rule. Keep the real class
+            # default, if declared, or proceed to the stacked lookup.
+        scheme = direct.get_scheme_dict(layer, name)
+        if scheme is None:
+            if probe.get_scheme_dict(layer, name) is None:
+                return None
+            return _MISSING
+        return scheme
+
+    def ignored(name):
+        return probe.get_scheme_dict(layer, name) is None
+
+    return direct, lookup, ignored
+
+
+def resolved_expert_config(config, layer, prefix):
+    """Resolve one fused layer without exposing its Linear default to Core again."""
+    names = (layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name)
+    projections = tuple(name for name in names if name is not None)
+    fused, shards = expert_pair(config.packed_modules_mapping, prefix, *names[:2])
+    query = _expert_rules(config, layer)
+    if not projections or query is None:
+        return None
+    direct, lookup, ignored = query
+    aliases = dict(zip(names[:2], shards)) if shards and len(shards) == 2 else {}
+    stacked = {}
+
+    def projection(parent, proj):
+        # Check both spellings in the same expert and the same checkpoint
+        # coordinates (including draft-layer renames) before using defaults.
+        alias = aliases.get(proj, proj)
+        return lookup(f"{parent}.{proj}", alias=f"{parent}.{alias}" if alias != proj else None)
+
+    def resolve(proj):
+        if fused and proj in names[:2]:
+            # A fused declaration wins over shard targets, never exclusions.
+            # Resolve both spellings once per stacked projection, not per expert.
+            if fused not in stacked:
+                stacked[fused] = lookup(f"{prefix}.{fused}")
+            if stacked[fused] is not _MISSING:
+                if stacked[fused] is not None and config.ignore and any(
+                    ignored(f"{prefix}.{name}") for name in {proj, aliases.get(proj, proj)}
+                ):
+                    return None
+                return stacked[fused]
+        return projection(prefix, proj)
+
+    scheme = _MISSING
+    for index in range(layer.moe_config.num_logical_experts):
+        for proj in projections:
+            current = projection(f"{prefix}.{index}", proj)
+            if current is _MISSING:
+                if proj not in stacked:
+                    stacked[proj] = resolve(proj)
+                current = stacked[proj]
+                if current is _MISSING:
+                    current = direct.target_scheme_map.get("Linear")
+            if scheme is _MISSING:
+                scheme = current
+            elif current != scheme:
+                raise ValueError("AITER channel FP8 requires uniform, non-ignored expert projections")
+    if scheme is _MISSING:
+        return None
+    # Core otherwise promotes Linear and retries stacked aliases against raw
+    # MTP names. Use the verified class only for this projection group.
+    direct.target_scheme_map = {} if scheme is None else {"RoutedExperts": scheme}
+    direct.ignore = []
+    return direct, scheme
+
+
 def channel_method(config, layer, prefix):
     moe = layer.moe_config
     p = moe.moe_parallel_config
+    try:
+        resolve_gemm1_limit(moe, layer)
+    except ValueError:
+        return None  # Preserve Core dispatch for unsupported activations.
     if (moe.moe_backend != "aiter" or not _parallel_supported(p)
             or config.online_quantization_config is not None or config.transform_config is not None
             or config.kv_cache_scheme is not None or moe.in_dtype != torch.bfloat16
@@ -88,26 +209,25 @@ def channel_method(config, layer, prefix):
             or moe.intermediate_size_per_partition != moe.intermediate_size_per_partition_unpadded
             or moe.require_partial_expert_execution or moe.is_fused_shared_expert_requested
             or any(getattr(obj, name, None) is not None for obj in (layer, moe)
-                   for name in ("swiglu_alpha", "swiglu_beta", "swiglu_limit"))
+                   for name in ("swiglu_alpha", "swiglu_beta"))
             or adapter_module("kill_switch").op_disabled("vllm_aiter_fp8_moe")
             or not _supported_device() or AiterFp8ChannelExperts._supports_current_device()
             or Fp8MoEKernelOracle.maybe_skip_for_requantization_source() is not None):
         return None
     context = get_current_vllm_config_or_none()
-    if (context is None or context.parallel_config.pipeline_parallel_size != 1
-            or context.load_config.load_format not in ("auto", "safetensors")):
+    # Pipeline stages own disjoint layers. Expert ownership is local to the
+    # stage and is checked against the TP/EP layout above.
+    if context is None or context.load_config.load_format not in ("auto", "safetensors"):
         return None
     offload = context.offload_config
     if offload and (offload.uva.cpu_offload_gb or offload.prefetch.offload_group_size):
         return None
-    config._add_fused_moe_to_target_scheme_map()
-    projections = (layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name)
-    scheme = config.get_scheme_dict(layer, f"{prefix}.0.{projections[0]}")
-    if not is_channel_fp8(scheme):
+    resolved = resolved_expert_config(config, layer, prefix)
+    if resolved is None:
         return None
-    if any(config.get_scheme_dict(layer, f"{prefix}.{index}.{proj}") != scheme
-           for index in range(moe.num_logical_experts) for proj in projections):
-        raise ValueError("AITER channel FP8 requires uniform, non-ignored expert projections")
+    scoped, scheme = resolved
+    if not is_channel_fp8(scheme):
+        return CompressedTensorsMoEMethod.get_moe_method(scoped, layer, layer_name=prefix)
     return CTChannelFp8Method(scheme, moe, context.compilation_config.cudagraph_capture_sizes)
 
 
@@ -162,7 +282,8 @@ class CTChannelFp8Method(CompressedTensorsW8A8Fp8MoEMethod):
         self.experts_cls = CTChannelFp8Experts
         self.problem = aiter_fp8.Problem(
             1, moe.num_local_experts, 2 * moe.intermediate_size_per_partition,
-            moe.hidden_dim, moe.hidden_dim, moe.experts_per_token, moe.in_dtype, architecture=_FP8_WEIGHT_ARCH,
+            moe.hidden_dim, moe.hidden_dim, moe.experts_per_token, moe.in_dtype,
+            gemm1_limit=resolve_gemm1_limit(moe), architecture=_FP8_WEIGHT_ARCH,
         )
         self._sizes = tuple(sizes or ())
         self.prepared = None
@@ -184,14 +305,18 @@ class CTChannelFp8Method(CompressedTensorsW8A8Fp8MoEMethod):
             if (1 < tokens <= self.moe.max_num_tokens
                     and _plan(self.problem, tokens).layout_key != selected.layout_key):
                 raise ValueError(f"Incompatible AITER channel FP8 layout at M={tokens}")
-        self.prepared = aiter_fp8.prepare_weights(*weights, selected).copy_into(weights)
-        self.moe_quant_config = self.get_fused_moe_quant_config(layer)
-        self.moe_kernel = make_fp8_moe_kernel(
-            self.moe_quant_config, self.moe, self.experts_cls, self.fp8_backend,
+        quant = self.get_fused_moe_quant_config(layer)
+        kernel = make_fp8_moe_kernel(
+            quant, self.moe, self.experts_cls, self.fp8_backend,
             routing_tables=layer._expert_routing_tables(),
         )
-        experts = self.moe_kernel.fused_experts
-        experts.problem, experts.prepared = self.problem, self.prepared
+        experts = kernel.fused_experts
+        if experts.activation_config.clamp_limit != self.problem.gemm1_limit:
+            raise ValueError("AITER channel FP8 activation limit differs from Core")
+        # Commit the in-place layout only after validating Core's activation.
+        prepared = aiter_fp8.prepare_weights(*weights, selected).copy_into(weights)
+        experts.problem, experts.prepared = self.problem, prepared
+        self.moe_quant_config, self.moe_kernel, self.prepared = quant, kernel, prepared
         logger.info_once("HCU CT channel FP8 AITER prepared E=%d H=%d I=%d topk=%d TP=%d EP=%d (%s)",
                          self.problem.experts, self.problem.k, self.problem.n1 // 2,
                          self.problem.topk, self.moe.tp_size, self.moe.ep_size, selected.provenance)
