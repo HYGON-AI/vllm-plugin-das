@@ -17,7 +17,7 @@ topologies and checkpoints without model-name routing or redundant env vars.
 from __future__ import annotations
 
 from contextlib import ExitStack
-from functools import lru_cache
+from functools import lru_cache, wraps
 import inspect
 import logging
 import math
@@ -682,6 +682,50 @@ class _UnifiedMegaExperts(mk.FusedMoEExpertsModular):
         self.run(output, hidden_states, topk_ids, topk_weights)
 
 
+def _patch_dsv41_decoder_replay_input_ids_dtype() -> None:
+    """Align AMD DSV4.1 int32 input_ids with shared DecoderReplayCudaGraphManager.
+
+    Core 0.36's shared ``DecoderReplayCudaGraphManager`` allocates ``input_ids``
+    static replay buffers as ``int64`` whenever ``moe_backend`` is in
+    ``NATIVE_MEGA_MOE_BACKENDS`` (including ``deep_gemm_mega_moe``), matching
+    NVIDIA's ``DeepseekV4Model.forward`` which casts ``input_ids`` to ``int64``.
+    AMD's ``DeepseekV41Model.forward`` keeps ``input_ids`` as ``int32``, causing
+    ``torch.index_select(t, 0, rows, out=buf[:num_rows])`` to raise a dtype
+    mismatch during replay. Casting ``int32`` inputs into ``int64`` buffers
+    before ``index_select`` preserves captured graphs without touching Core.
+    """
+    try:
+        from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
+            DecoderReplayCudaGraphManager,
+        )
+    except Exception:
+        return
+    orig_run = getattr(DecoderReplayCudaGraphManager, "run", None)
+    if not callable(orig_run) or getattr(orig_run, "_hcu_megamoe_dtype_fix", False):
+        return
+
+    @wraps(orig_run)
+    def _run_with_dtype_align(self, rows: torch.Tensor, inputs: tuple):
+        aligned = []
+        changed = False
+        for buf, t in zip(self.input_buffers, inputs):
+            if (
+                isinstance(t, torch.Tensor)
+                and isinstance(buf, torch.Tensor)
+                and t.dtype != buf.dtype
+                and t.dtype == torch.int32
+                and buf.dtype == torch.int64
+            ):
+                aligned.append(t.to(buf.dtype))
+                changed = True
+            else:
+                aligned.append(t)
+        return orig_run(self, rows, tuple(aligned) if changed else inputs)
+
+    _run_with_dtype_align._hcu_megamoe_dtype_fix = True
+    DecoderReplayCudaGraphManager.run = _run_with_dtype_align
+
+
 class _UnifiedMegaKernel(mk.FusedMoEKernel):
     """Bypass stock M==0 early-return so empty EP ranks still enter IPC collectives."""
 
@@ -1136,6 +1180,7 @@ class HcuDeepGemmMegaMoEMethod(FusedMoEMethodBase):
             clamp=clamp,
         )
         self.moe_kernel = _UnifiedMegaKernel(_UnifiedMegaPrepare(), experts)
+        _patch_dsv41_decoder_replay_input_ids_dtype()
 
         if self._packed_ct is not None:
             self._packed_ct.state = "ready"

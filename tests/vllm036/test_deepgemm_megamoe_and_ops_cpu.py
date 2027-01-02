@@ -618,3 +618,30 @@ def test_megamoe_dp_extent_chunk_padding_v4_pcp_and_int8_consumer(monkeypatch):
         mp.setattr(TritonInt8LinearKernel, "apply_weights", foreign_wrap)
         assert v41_int8_consumer._native_kernel_apply(kernel) is False
     assert v41_int8_consumer._native_kernel_apply(kernel) is True
+
+    # 5. DSV4.1 DecoderReplayCudaGraphManager.run dtype alignment: int32 input_ids -> int64 buffer.
+    from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
+        DecoderReplayCudaGraphManager,
+    )
+
+    mod._patch_dsv41_decoder_replay_input_ids_dtype()
+    seen_inputs = []
+    mgr = object.__new__(DecoderReplayCudaGraphManager)
+    mgr.input_buffers = [
+        torch.zeros((4, 8), dtype=torch.bfloat16),
+        torch.zeros((4,), dtype=torch.int64),
+        torch.zeros((4,), dtype=torch.int64),
+    ]
+    mgr.breakable_cg_runner = lambda *args: (seen_inputs.extend(args), (args[0].clone(),))[1]
+    monkeypatch.setattr(
+        "vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph.get_forward_context",
+        lambda: SimpleNamespace(batch_descriptor=SimpleNamespace(num_tokens=2)),
+    )
+    rows = torch.tensor([0, 2], dtype=torch.int64)
+    in_h = torch.randn((3, 8), dtype=torch.bfloat16)
+    in_pos = torch.tensor([10, 11, 12], dtype=torch.int64)
+    in_ids_i32 = torch.tensor([101, 102, 103], dtype=torch.int32)
+    out = mgr.run(rows, (in_h, in_pos, in_ids_i32))
+    assert out[0].shape == (2, 8)
+    assert mgr.input_buffers[2][:2].tolist() == [101, 103]
+    assert mgr.input_buffers[2].dtype == torch.int64
