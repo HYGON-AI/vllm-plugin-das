@@ -1006,6 +1006,24 @@ class HcuDeepGemmMegaMoEMethod(FusedMoEMethodBase):
         quant = self.get_fused_moe_quant_config(layer)
         self.moe_quant_config = quant
 
+        # Install packed tensors into layer parameters FIRST and rebind l1/l2
+        # to the installed parameter views so replace_parameter's in-storage
+        # copy does not retain a duplicate copy of every layer's expert weights.
+        w1_installed, w2_installed = l1[0], l2[0]
+        for idx, name in enumerate(raw_names):
+            if hasattr(layer, name):
+                packed_t = l1[0] if idx == 0 else l2[0]
+                replace_parameter(layer, name, packed_t)
+                installed = getattr(layer, name).data
+                if idx == 0:
+                    w1_installed = installed
+                else:
+                    w2_installed = installed
+        l1 = (w1_installed, l1[1])
+        l2 = (w2_installed, l2[1])
+        packed_t = None
+        del packed_result, packed_t
+
         experts = _UnifiedMegaExperts(
             self.moe,
             quant,
@@ -1021,13 +1039,6 @@ class HcuDeepGemmMegaMoEMethod(FusedMoEMethodBase):
         )
         self.moe_kernel = _UnifiedMegaKernel(_UnifiedMegaPrepare(), experts)
 
-        # Free raw checkpoint weight storage now that packed tensors are resident.
-        # Keep the parameter attributes bound to the packed tensors so Core's
-        # layer.w13_weight / w2_weight lookups remain valid without extra VRAM.
-        for idx, name in enumerate(raw_names):
-            if hasattr(layer, name):
-                packed_t = l1[0] if idx == 0 else l2[0]
-                replace_parameter(layer, name, packed_t)
         if self._packed_ct is not None:
             self._packed_ct.state = "ready"
         self._processed = True

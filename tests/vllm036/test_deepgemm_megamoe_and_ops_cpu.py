@@ -260,6 +260,9 @@ def test_deepgemm_megamoe_two_phase_sync_destroy_padding_and_empty_rank(monkeypa
 
     m_ok = mod.HcuDeepGemmMegaMoEMethod(None, None, moe, "layer.1", quant_mode="fp8")
     m_ok.process_weights_after_loading(layer)
+    # Packed weight tensors MUST alias installed layer parameters (zero duplicate VRAM).
+    assert m_ok.moe_kernel.fused_experts.l1[0].data_ptr() == layer.w13_weight.data_ptr()
+    assert m_ok.moe_kernel.fused_experts.l2[0].data_ptr() == layer.w2_weight.data_ptr()
 
     # Test M=2 with padded slot (-1)
     x = torch.randn((2, 512), dtype=torch.bfloat16)
