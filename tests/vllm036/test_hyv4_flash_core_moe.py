@@ -839,6 +839,7 @@ def test_production_imports_only_core_and_no_registration():
         or module in (
             "vllm",
             "hcu_vllm_das.models.hy_v4_flash.aiter_w4a8_moe",
+            "hcu_vllm_das.models.hy_v4_flash.single_group",
             "hcu_vllm_das.models.hy_v4_flash.tp_policy",
         )
         for module in imports

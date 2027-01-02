@@ -2,8 +2,8 @@
 """Private registered host storage for native V41 PCP1 target Engram.
 
 Keep native TP/Engram-DP sharding, hash gather, local token/head restoration,
-checkpoint loading and gate forward. Only allocation and eager stream policy
-are owned; no PCP coordinate is introduced into this DP path.
+checkpoint loading and gate forward. Own allocation and stream selection
+without adding a PCP coordinate to this DP path.
 """
 from __future__ import annotations
 
@@ -29,8 +29,8 @@ def validate_host_config(cfg):
     if (p.prefill_context_parallel_size != 1 or p.decode_context_parallel_size != 1
             or p.pipeline_parallel_size != 1):
         raise ValueError('HCU target Engram host route requires PCP1/DCP1/PP1')
-    if not uses_gpu_model_runner(cfg) or not cfg.model_config.enforce_eager:
-        raise ValueError('HCU target Engram host route requires eager MRV2; Graph not validated')
+    if not uses_gpu_model_runner(cfg):
+        raise ValueError('HCU target Engram host route requires MRV2')
     if cfg.lora_config is not None or p.enable_eplb or p.enable_elastic_ep or p.enable_dbo:
         raise ValueError('HCU target Engram host route does not support LoRA/EPLB/ElasticEP/DBO')
 
@@ -78,8 +78,8 @@ class HcuV41HostEngram(RocmEngram):
     _create_embedding = _factory()
 
     def _init_staging(self, max_tokens, head_dim):
-        # Eager target DP metadata drives native gather/restore. Keep lookup on
-        # the calling stream; native asynchronous prefetch is not required.
+        # Reuse one staging address across replays. Lookup and the native DP
+        # gather run on the caller's stream, including during graph capture.
         self.staged_rows = torch.empty(max_tokens * self.embed_tokens.dp_size,
             self.embed_tokens.part_n_hash_cols, head_dim, dtype=torch.bfloat16)
         self._prefetch_stream = self._prefetch_done = None

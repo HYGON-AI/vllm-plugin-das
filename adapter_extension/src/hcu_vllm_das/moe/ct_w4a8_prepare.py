@@ -203,6 +203,31 @@ class HcuCTLLPrepareAndFinalize(DeepEPLLPrepareAndFinalize):
         self.reset_before_dispatch = reset_before_dispatch
         self.preserve_agrs_quantization = preserve_agrs_quantization
 
+    def _clean_shared_buffer_once(self, hidden: int, num_experts: int, num_topk: int) -> None:
+        # DeepEP auto latches one mode per forward, and LL kernels re-zero
+        # their next buffer internally. Cleaning once per forward (captured
+        # into the FULL graph when capturing) avoids two EP barriers per layer.
+        if not is_forward_context_available():
+            self.buffer.clean_low_latency_buffer(
+                self.max_tokens_per_rank, hidden, num_experts,
+                quant_group_size=0, num_topk=num_topk,
+            )
+            return
+        cleaned = get_forward_context().additional_kwargs.setdefault(
+            "hcu_ct_w4a8_ll_cleaned_buffers", {},
+        )
+        geometry = (self.max_tokens_per_rank, hidden, num_experts, num_topk)
+        key = id(self.buffer)
+        if key in cleaned:
+            if cleaned[key] != geometry:
+                raise RuntimeError("DeepEP auto shared LL layout changed within a forward")
+            return
+        self.buffer.clean_low_latency_buffer(
+            self.max_tokens_per_rank, hidden, num_experts,
+            quant_group_size=0, num_topk=num_topk,
+        )
+        cleaned[key] = geometry
+
     def prepare_async(self, a1, topk_weights, topk_ids, num_experts, expert_map,
                       apply_router_weight_on_input, quant_config, defer_input_quant=False):
         _check_quant(quant_config)
@@ -232,11 +257,7 @@ class HcuCTLLPrepareAndFinalize(DeepEPLLPrepareAndFinalize):
             weights = torch.ones_like(topk_weights)
         ids = topk_ids if self.global_to_physical is None else self.global_to_physical[topk_ids]
         if self.reset_before_dispatch:
-            # Emit even when the previous Python call used the same layout:
-            # graph replay may transition between different captured layouts.
-            self.buffer.clean_low_latency_buffer(
-                self.max_tokens_per_rank, a1.shape[1], num_experts,
-                quant_group_size=0, num_topk=ids.shape[1])
+            self._clean_shared_buffer_once(a1.shape[1], num_experts, ids.shape[1])
         received, counts, handle, _, hook = self.buffer.low_latency_dispatch(
             a1, ids, weights, self.max_tokens_per_rank, num_experts,
             quant_type=0 if self.preserve_agrs_quantization else 1,

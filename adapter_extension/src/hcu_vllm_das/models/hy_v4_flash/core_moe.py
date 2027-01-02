@@ -288,6 +288,13 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
             self.experts.router = HYV4FlashStableRouter.from_router(self.experts.router)
         elif latent is not None:
             _maybe_fuse_router(self, config, quant_config, prefix)
+            router = getattr(self.experts, "router", None)
+            if router is not None:
+                from hcu_vllm_das.models.hy_v4_flash.single_group import (
+                    bind_single_group,
+                )
+
+                bind_single_group(router)
         self.combine_output_norm = (
             RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             if config.sandwich_norm

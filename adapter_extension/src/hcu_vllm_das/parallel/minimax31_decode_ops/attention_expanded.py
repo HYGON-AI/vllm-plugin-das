@@ -12,6 +12,10 @@ import torch
 from hcu_vllm_das.parallel.minimax31_hisparse import MappedHostStorage,HeadwisePageState
 
 
+_SMALL_FLASH_MLA_BATCHES = (1, 2, 4, 5, 6)
+_EXISTING_BATCHES = (8, 10, 12, 16, 18)
+
+
 class Verify8Runtime:
     def __init__(self,*,index_native,decode_native,page_native,requests=16,
                  history_stride=148608,host_slots=2378880,main_slots=493696,
@@ -30,8 +34,12 @@ class Verify8Runtime:
                 raise RuntimeError("FlashMLA lacks Verify8 page selection or int8 span attention")
         if not fake_zero_history:
             raise ValueError('offline fake-PD backend requires explicit fake_zero_history; no implicit request history')
-        if requests not in (8, 10, 12, 16, 18) or layers != 60 or history_stride != 148608:
-            raise ValueError('requires Verify8 with 8, 10, 12, 16, or 18 requests, 147K history and 60 layers')
+        if layers != 60 or history_stride != 148608:
+            raise ValueError("Verify8 requires 147K history and 60 layers")
+        if type(requests) is not int or requests not in _EXISTING_BATCHES + _SMALL_FLASH_MLA_BATCHES:
+            raise ValueError("unsupported Verify8 request count")
+        if requests in _SMALL_FLASH_MLA_BATCHES and msa_selector != "flash_mla":
+            raise ValueError("small Verify8 batches require the FlashMLA selector")
         if host_slots<128+requests*history_stride or main_slots<128+requests*30848:
             raise ValueError('cache capacity does not contain the complete active workload')
         self.resident_args = ()

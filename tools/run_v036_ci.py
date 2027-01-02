@@ -90,6 +90,7 @@ ATTENTION_DEVICE_TESTS = ('tests/vllm036/test_flash_attention_hcu.py',
                           'tests/vllm036/test_flash_batch_invariance_hcu.py',
                           'tests/vllm036/test_paged_attention_hcu.py',
                           'tests/vllm036/test_dense_varlen_hcu.py',
+                          'tests/vllm036/test_curated_branch_opts_hcu.py',
                           'tests/vllm036/test_glm_loop_sparse_hcu.py',
                           'tests/vllm036/test_ling_csa_hcu.py',
                           E4M3_ATTENTION_TEST,
@@ -102,7 +103,8 @@ QWEN_DEVICE_TESTS = ('tests/vllm036/test_gdn_prefill_hcu.py',
                      'tests/vllm036/test_gemma_rms_norm_hcu.py',
                      'tests/vllm036/test_rms_norm_gated_hcu.py')
 DENSE_DEVICE_TESTS = ('tests/vllm036/test_distill_qwen_dense_hcu.py',
-                      'tests/vllm036/test_nn_sharded_export.py')
+                      'tests/vllm036/test_nn_sharded_export.py',
+                      'tests/vllm036/test_curated_wave5_hcu.py')
 
 
 def _has_hcu_contracts(path):

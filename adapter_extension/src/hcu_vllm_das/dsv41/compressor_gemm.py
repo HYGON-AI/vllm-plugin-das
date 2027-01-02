@@ -266,7 +266,56 @@ class _HipBlasLtRunner:
 
 
 _runner = _HipBlasLtRunner()
+_mmac_disabled = False
 _last_backend = "none"
+
+
+def _try_mmac(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
+    global _mmac_disabled
+    if _mmac_disabled:
+        return None
+    from ..environment import optional_custom_ops_allowed
+
+    if not optional_custom_ops_allowed():
+        return None
+    try:
+        from vllm import envs
+
+        if envs.VLLM_BATCH_INVARIANT:
+            return None
+    except Exception:
+        pass
+    from . import bf16_fp32_mmac
+
+    # Pre-warm JIT compilation outside capture even when profile_run only
+    # exercises large M > 64, so subsequent small-M decode graph captures hit.
+    arch = bf16_fp32_mmac._device_arch(x.device.index or 0)
+    with torch.cuda.device(x.device):
+        capturing = torch.cuda.is_current_stream_capturing()
+    if not capturing and not bf16_fp32_mmac._is_compiled(arch) and arch in bf16_fp32_mmac._MAX_M_BY_ARCH:
+        try:
+            bf16_fp32_mmac.warmup(x.device)
+        except Exception as exc:
+            _mmac_disabled = True
+            logger.warning(
+                "HCU compressor MMAC warmup failed; falling back to Split-N/torch.mm: %s",
+                exc,
+            )
+            return None
+    if not bf16_fp32_mmac.supported(x, weight):
+        return None
+    if capturing and not bf16_fp32_mmac._is_compiled(arch):
+        return None
+    try:
+        return bf16_fp32_mmac.linear_bf16_fp32_mmac(x, weight)
+    except Exception as exc:
+        _mmac_disabled = True
+        logger.warning(
+            "HCU compressor MMAC BF16->FP32 path disabled after error; "
+            "falling back to Split-N/torch.mm: %s",
+            exc,
+        )
+        return None
 
 
 def get_last_backend() -> str:
@@ -309,9 +358,11 @@ def compressor_kv_score_mm(
     """
     global _last_backend
 
-    mode = os.getenv(MODE_ENV, "split_n").strip().lower()
+    raw_mode = os.getenv(MODE_ENV)
+    mode = (raw_mode or "split_n").strip().lower()
+    allow_mmac = not raw_mode or mode in ("auto", "mmac")
     eligible = (
-        mode in ("split_n", "hipblaslt")
+        mode in ("split_n", "hipblaslt", "auto", "mmac")
         and x.ndim == 2
         and weight.ndim == 2
         and x.dtype == torch.bfloat16
@@ -333,13 +384,19 @@ def compressor_kv_score_mm(
         _last_backend = "empty"
         return torch.empty((0, weight.shape[0]), dtype=torch.float32, device=x.device)
 
+    if allow_mmac:
+        out = _try_mmac(x, weight)
+        if out is not None:
+            _last_backend = "mmac"
+            return out
+
     if mode == "hipblaslt" and torch.version.hip is not None:
         out = _runner.matmul(x, weight)
         if out is not None:
             _last_backend = "hipblaslt"
             return out
 
-    if mode in ("hipblaslt", "split_n"):
+    if mode in ("hipblaslt", "split_n", "auto", "mmac"):
         out = _try_split_n(x, weight)
         if out is not None:
             _last_backend = "split_n"

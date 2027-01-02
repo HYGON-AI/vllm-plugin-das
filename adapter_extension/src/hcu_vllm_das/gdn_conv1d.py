@@ -25,6 +25,7 @@ import torch
 
 from .environment import causal_conv1d_enabled
 from .gdn_backend import require_exact_signature
+from . import gdn_conv1d_prefill
 from .gdn_installation import installation
 
 _OWNER = "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"
@@ -224,6 +225,23 @@ def _build_wrapper(official, PAD_SLOT_ID, NULL_BLOCK_ID):
                 "HCU GDN causal conv1d does not support torch.compile; "
                 "use --enforce-eager for Qwen3.5 serving"
             )
+        if metadata is not None:
+            prefill_hit, prefill_out = gdn_conv1d_prefill.try_run(
+                x,
+                weight,
+                bias,
+                conv_states,
+                query_start_loc,
+                cache_indices,
+                has_initial_state,
+                activation,
+                metadata,
+                validate_data,
+                pad_slot_id=pad_slot_id,
+                expected_pad_slot_id=PAD_SLOT_ID,
+            )
+            if prefill_hit:
+                return prefill_out
         if not _claims(
             x,
             weight,
@@ -300,6 +318,17 @@ def install(*, importer=importlib.import_module, transaction=None) -> bool:
         constants = importer("vllm.v1.attention.backends.utils")
         _validate_core_abi(official, constants.PAD_SLOT_ID, constants.NULL_BLOCK_ID)
         wrapper = _build_wrapper(official, constants.PAD_SLOT_ID, constants.NULL_BLOCK_ID)
+        try:
+            gdn_attn = importer("vllm.v1.attention.backends.gdn_attn")
+        except (ImportError, KeyError):
+            gdn_attn = None
+        if gdn_attn is not None:
+            builder = getattr(gdn_attn, "GDNAttentionMetadataBuilder", None)
+            orig_build = getattr(builder, "build", None)
+            if builder is not None and callable(orig_build):
+                wrapped_build = gdn_conv1d_prefill.wrap_metadata_builder(orig_build)
+                if wrapped_build is not orig_build:
+                    plan.bind(builder, "build", wrapped_build)
         plan.bind(module, "causal_conv1d_fn", wrapper)
         plan.bind(stage, "_installed", (module, official, wrapper, None))
         return True

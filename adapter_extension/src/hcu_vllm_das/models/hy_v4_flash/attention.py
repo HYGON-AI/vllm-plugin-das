@@ -10,7 +10,7 @@ from torch import nn
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CompilationMode
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_forward_context, in_piecewise_cudagraph
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -76,12 +76,56 @@ def _flash_indexer_and_attn_fake(
     return None
 
 
-def _mla_class(is_window_layer, num_local_heads):
-    if is_window_layer and num_local_heads == 16:
-        from .direct32 import DirectSWA
+class _EncodedPcpMlaMixin:
+    """Gather already encoded 656B FP8 rows when PCP replicates the MLA cache."""
 
-        return DirectSWA
-    return HYV4FlashMLAAttention
+    def update_kv_cache(
+        self, kv_c_normed, k_pe, kv_cache, slot_mapping, attn_metadata,
+        kv_cache_dtype, k_scale,
+    ):
+        if (
+            self.use_pcp
+            and not in_piecewise_cudagraph()
+            and kv_cache_dtype == "fp8_ds_mla"
+            and getattr(self.impl, "_hcu_fp8_ds_mla_writer", False)
+            and self.hisparse_cache is None
+            and slot_mapping is not None
+            and slot_mapping.shape[0] > kv_c_normed.shape[0]
+            and attn_metadata is not None
+            and attn_metadata.num_decode_tokens is not None
+        ):
+            from .fp8_ds_mla_cache import write_fp8_ds_mla_cache
+
+            return write_fp8_ds_mla_cache(
+                kv_c_normed.contiguous(), k_pe.contiguous(), kv_cache, slot_mapping,
+                pcp_num_decode_tokens=attn_metadata.num_decode_tokens,
+                pcp_shard_decode_requests=self.pcp_shard_decode_requests,
+            )
+        return super().update_kv_cache(
+            kv_c_normed, k_pe, kv_cache, slot_mapping, attn_metadata,
+            kv_cache_dtype, k_scale,
+        )
+
+
+class _FlashMLAAttention(_EncodedPcpMlaMixin, HYV4FlashMLAAttention):
+    pass
+
+
+_FLASH_DIRECT_SWA_CLS = None
+
+
+def _mla_class(is_window_layer, num_local_heads):
+    global _FLASH_DIRECT_SWA_CLS
+    if is_window_layer and num_local_heads == 16:
+        if _FLASH_DIRECT_SWA_CLS is None:
+            from .direct32 import DirectSWA
+
+            class _FlashDirectSWA(_EncodedPcpMlaMixin, DirectSWA):
+                pass
+
+            _FLASH_DIRECT_SWA_CLS = _FlashDirectSWA
+        return _FLASH_DIRECT_SWA_CLS
+    return _FlashMLAAttention
 
 
 class HYV4FlashAttention(HYV4MLAAttention):

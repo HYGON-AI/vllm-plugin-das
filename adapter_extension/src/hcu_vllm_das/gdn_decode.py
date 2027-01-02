@@ -40,6 +40,7 @@ from .gdn_backend import (
     require_exact_signature,
     resolve_stage_compile_identity,
 )
+from . import gdn_mtp_fused
 from .gdn_installation import installation
 
 _TARGET_MODULE = "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"
@@ -63,6 +64,7 @@ _installing = False
 _failure: str | None = None
 _installed: tuple[ModuleType, dict[str, Callable], dict[str, Callable], object] | None = None
 _plan_state: tuple[dict[str, dict[str, Callable]], dict[str, str]] | None = None
+_fused_mtp_kernel: Callable[..., torch.Tensor] | None = None
 
 
 def _after_fork_child() -> None:
@@ -358,9 +360,20 @@ def _prepare_decode_attention_oot(qwen, importer):
     class HcuQwenGatedDeltaNetAttention(target):
         _hcu_gdn_decode_owner = True
 
+        def _hcu_aiter_fused_mtp_active(self) -> bool:
+            return (
+                _installed is not None
+                and _fused_mtp_kernel is not None
+                and gdn_decode_backend() == AITER
+                and not getattr(self, "use_replayssm", False)
+                and getattr(self, "_hcu_gdn_replay", None) is None
+            )
+
         @property
         def enable_fused_gdn_spec_decode(self):
-            return self._hcu_core_fused_spec_decode and gdn_core_fused_mtp_allowed()
+            return self._hcu_core_fused_spec_decode and (
+                gdn_core_fused_mtp_allowed() or self._hcu_aiter_fused_mtp_active()
+            )
 
         @enable_fused_gdn_spec_decode.setter
         def enable_fused_gdn_spec_decode(self, enabled):
@@ -377,10 +390,60 @@ def _prepare_decode_attention_oot(qwen, importer):
             return super()._forward_core(mixed_qkv, b, a, core_attn_out)
 
         def _can_use_fused_gdn_mtp_decode(self, attn_metadata):
-            return (gdn_core_fused_mtp_allowed()
-                    and super()._can_use_fused_gdn_mtp_decode(attn_metadata))
+            return (
+                (gdn_core_fused_mtp_allowed() or self._hcu_aiter_fused_mtp_active())
+                and super()._can_use_fused_gdn_mtp_decode(attn_metadata)
+            )
+
+        def _forward_core_decode_spec_fused_norm(
+            self,
+            mixed_qkv,
+            b,
+            a,
+            output_gate,
+            core_attn_out,
+            attn_metadata,
+        ):
+            if self._hcu_aiter_fused_mtp_active() and gdn_mtp_fused.try_forward(
+                _fused_mtp_kernel,
+                self,
+                mixed_qkv,
+                b,
+                a,
+                output_gate,
+                core_attn_out,
+                attn_metadata,
+            ):
+                return
+            if gdn_core_fused_mtp_allowed():
+                return super()._forward_core_decode_spec_fused_norm(
+                    mixed_qkv=mixed_qkv,
+                    b=b,
+                    a=a,
+                    output_gate=output_gate,
+                    core_attn_out=core_attn_out,
+                    attn_metadata=attn_metadata,
+                )
+            self._forward_core(
+                mixed_qkv=mixed_qkv,
+                b=b,
+                a=a,
+                core_attn_out=core_attn_out,
+            )
+            num_actual_tokens = attn_metadata.num_actual_tokens
+            self._rms_norm_gated_cuda(
+                core_attn_out[:num_actual_tokens],
+                output_gate[:num_actual_tokens],
+                core_attn_out[:num_actual_tokens],
+            )
 
     return custom_op, HcuQwenGatedDeltaNetAttention, target
+
+
+def _with_fused_mtp_identity(identity: str, requested: str, fused_mtp: object) -> str:
+    if requested == AITER and fused_mtp is not None:
+        return f"{identity}|fused-mtp=aiter"
+    return identity
 
 
 def compile_identity() -> str:
@@ -391,8 +454,10 @@ def compile_identity() -> str:
         cached = frozen.get(requested)
         if cached is not None:
             return cached
-        identity = resolve_stage_compile_identity(
-            "decode", _DECODE_OPS, resolvers_by_op
+        identity = _with_fused_mtp_identity(
+            resolve_stage_compile_identity("decode", _DECODE_OPS, resolvers_by_op),
+            requested,
+            _fused_mtp_kernel,
         )
         frozen[requested] = identity
         return identity
@@ -427,16 +492,26 @@ def install(
 
         originals = _validate_core_targets(qwen, importer)
         custom_op, oot_cls, register_target = _prepare_decode_attention_oot(qwen, importer)
+        effective_aiter_importer = importer if aiter_importer is None else aiter_importer
         resolvers = preflight_vendor_abis(
             _DECODE_OPS, backend=backend,
-            aiter_importer=importer if aiter_importer is None else aiter_importer,
+            aiter_importer=effective_aiter_importer,
             boltops_importer=importer if boltops_importer is None else boltops_importer,
+        )
+        fused_mtp = (
+            gdn_mtp_fused.resolve_kernel(effective_aiter_importer)
+            if backend == AITER
+            else None
         )
         wrappers, selectors = _build_wrappers(originals, resolvers)
         for selector in selectors:
             selector()
         requested = requested_backend("decode")
-        identity = resolve_stage_compile_identity("decode", _DECODE_OPS, resolvers)
+        identity = _with_fused_mtp_identity(
+            resolve_stage_compile_identity("decode", _DECODE_OPS, resolvers),
+            requested,
+            fused_mtp,
+        )
         if register_target is not None:
             plan.register(custom_op.op_registry_oot, register_target, oot_cls)
         if hasattr(qwen, "GDN_AITER_TRITON_AVAILABLE"):
@@ -444,6 +519,7 @@ def install(
         for name, wrapper in wrappers.items():
             plan.bind(qwen, name, wrapper)
         oot_state = (custom_op, oot_cls, getattr(qwen, _ATTENTION_CLASS))
+        plan.bind(stage, "_fused_mtp_kernel", fused_mtp)
         plan.bind(stage, "_plan_state", (resolvers, {requested: identity}))
         plan.bind(stage, "_installed", (qwen, originals, wrappers, oot_state))
         return True

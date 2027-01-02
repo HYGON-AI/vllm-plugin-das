@@ -90,6 +90,24 @@ def _native_w4a8_scales(mega, gate_up, down):
     return gate_up, down
 
 
+def _prepack_mls(repack, p1, s1, p2, s2):
+    # DeepGEMM's 3D HIPC fallback has a four-entry cache. Retain the exact
+    # 5D launch format in checkpoint storage instead of repacking every step.
+    w13, scale13, w2, scale2 = repack(p1, s1, p2, s2)
+    # Validate both layouts before overwriting either checkpoint buffer.
+    for storage, packed in ((p1, w13), (p2, w2)):
+        if (
+            packed.ndim != 5
+            or packed.device != storage.device
+            or not packed.is_contiguous()
+            or packed.nbytes != storage.nbytes
+        ):
+            raise RuntimeError("Unexpected W4A8 MLS packed weight layout")
+    gate_up = p1.view(w13.dtype).view_as(w13)
+    down = p2.view(w2.dtype).view_as(w2)
+    return gate_up.copy_(w13), scale13, down.copy_(w2), scale2
+
+
 def pack_ct_hipc(words):
     from deepgemm import pack_w4a8_moe_hipc_weight
 
@@ -363,6 +381,16 @@ class HcuDSV41W4A8MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW4A8In
         quant = self.get_fused_moe_quant_config(layer)
         self.moe_quant_config = quant
         with _layer_buffer(ep, self.mega, w1.device, self.moe, self.buffer_capacity, "w4a8") as buf:
+            # A separate short buffer can use a different DeepGEMM layout.
+            repack = getattr(getattr(self.mega, "_C", None), "w4a8_mls_repack_weights", None)
+            if (
+                not self.short_capacity
+                and self.moe.pcp_size == 8
+                and getattr(buf, "_w4a8_mls", None) is not None
+                and callable(repack)
+            ):
+                p1, s1, p2, s2 = _prepack_mls(repack, p1, s1, p2, s2)
+                w1.data, w2.data = p1, p2
             experts = self.experts_cls(
                 self.moe, quant, buf, (p1, s1), (p2, s2), self.mega, hang_fix=self.hang_fix,
             )
