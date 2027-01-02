@@ -75,7 +75,9 @@ def _sigmoid_mul_dynamic_quant_kernel(
     amax = tl.max(tl.where(mask, tl.abs(out_cast), 0.0), axis=0)
     scale = tl.maximum(amax / max_q, min_scale)
     tl.store(scale_ptr + row, scale)
-    q = tl.clamp(out / scale, -max_q, max_q)
+    # Quantize the same BF16/FP16-rounded activation used for amax so fused
+    # quantization matches step-by-step gate -> dynamic_quant bit-for-bit.
+    q = tl.clamp(out_cast / scale, -max_q, max_q)
     if IS_FP8:
         tl.store(out_ptr + row * W + offs, q.to(tl.float8e4nv), mask=mask)
     else:

@@ -95,6 +95,7 @@ def test_lightop_ep_scatter_and_gather_parity_and_graph_replay(hcu_gfx938, dtype
         ep_gather_fast(
             input_tensor=dq, recv_topk_ids=topk_ids, recv_topk_weight=topk_w,
             input_index=idx_lo, expert_map=expert_map, output_tensor=out_lo,
+            num_local_experts=E_local,
         )
 
     def run_core():
@@ -140,6 +141,75 @@ def test_lightop_ep_scatter_and_gather_parity_and_graph_replay(hcu_gfx938, dtype
     assert torch.equal(starts_lo, starts_ref)
     assert torch.equal(m_lo, m_ref)
     assert _cos(out_lo, out_ref) > 0.99999
+
+
+@pytest.mark.parametrize("case", ["no_map_oob", "empty_map", "all_padding"])
+def test_lightop_ep_scatter_gather_edge_masks_with_nonzero_weights(hcu_gfx938, case):
+    """Edge cases: expert_map=None+OOB IDs, empty expert_map, all-padding rows with nonzero weights."""
+    from hcu_vllm_das.moe.lightop_ep_permute import ep_gather_fast, ep_scatter_fast
+
+    M, K, topk, E_local = 4, 128, 3, 2
+    aligned = 256 * E_local
+    x = torch.randn((M, K), dtype=torch.bfloat16, device="cuda").to(torch.float8_e4m3fn)
+    xs = torch.full((M, 1), 0.1, dtype=torch.float32, device="cuda")
+    # Deliberately place non-zero weights on EVERY slot (including invalid/OOB/padding slots).
+    topk_w = torch.tensor(
+        [[0.6, 0.3, 0.1], [0.5, 0.4, 0.1], [0.7, 0.2, 0.1], [0.4, 0.4, 0.2]],
+        dtype=torch.float32, device="cuda",
+    )
+    if case == "no_map_oob":
+        expert_map = None
+        topk_ids = torch.tensor(
+            [[0, 2, -1], [1, 5, 0], [-1, 3, 4], [0, 1, 2]],
+            dtype=torch.int32, device="cuda",
+        )
+        counts = torch.tensor([3, 2], dtype=torch.int32, device="cuda")
+    elif case == "empty_map":
+        expert_map = torch.empty((0,), dtype=torch.int32, device="cuda")
+        topk_ids = torch.tensor(
+            [[0, 1, 2], [0, 1, -1], [1, 0, 2], [0, 0, 0]],
+            dtype=torch.int32, device="cuda",
+        )
+        counts = torch.tensor([0, 0], dtype=torch.int32, device="cuda")
+    else:
+        expert_map = None
+        topk_ids = torch.full((M, topk), -1, dtype=torch.int32, device="cuda")
+        counts = torch.tensor([0, 0], dtype=torch.int32, device="cuda")
+
+    q = torch.zeros((aligned, K), dtype=torch.float8_e4m3fn, device="cuda")
+    s = torch.zeros((aligned, 1), dtype=torch.float32, device="cuda")
+    m_idx = torch.full((aligned,), -1, dtype=torch.int32, device="cuda")
+    inv = torch.full((M, topk), 99, dtype=torch.int32, device="cuda")
+    starts = torch.empty((E_local,), dtype=torch.int32, device="cuda")
+    out = torch.full((M, K), 77.0, dtype=torch.bfloat16, device="cuda")
+
+    ep_scatter_fast(
+        recv_x=x, recv_x_scale=xs, recv_topk=topk_ids,
+        num_recv_tokens_per_expert=counts, expert_start_loc=starts,
+        expert_map=expert_map, output_tensor=q, output_tensor_scale=s,
+        m_indices=m_idx, output_index=inv, align_m=256, block_size=128,
+    )
+    dq = (q.float() * s).to(torch.bfloat16)
+    ep_gather_fast(
+        input_tensor=dq, recv_topk_ids=topk_ids, recv_topk_weight=topk_w,
+        input_index=inv, expert_map=expert_map, output_tensor=out,
+        num_local_experts=E_local,
+    )
+    torch.cuda.synchronize()
+
+    # Exact reference: only valid local slots (0 <= id < E_local after map) contribute.
+    x_deq = (x.float() * xs)
+    ref = torch.zeros((M, K), dtype=torch.float32, device="cuda")
+    for r in range(M):
+        for k_idx in range(topk):
+            eid = int(topk_ids[r, k_idx].item())
+            if expert_map is not None:
+                local_e = int(expert_map[eid].item()) if 0 <= eid < expert_map.numel() else -1
+            else:
+                local_e = eid if 0 <= eid < E_local else -1
+            if 0 <= local_e < E_local:
+                ref[r] += x_deq[r] * float(topk_w[r, k_idx].item())
+    torch.testing.assert_close(out.float(), ref, atol=1e-2, rtol=1e-2)
 
 
 def test_deepgemm_masked_fp8_act_quant_fused_parity_and_graph_replay(hcu_gfx938):
@@ -307,3 +377,51 @@ def test_fused_gate_and_gated_norm_quant_parity_and_graph_replay(hcu_gfx938, in_
     else:
         rq2, rs2, _ = ops.scaled_int8_quant(y_ref)
     assert _cos(qn.float() * sn, rq2.float() * rs2) > 0.9995
+
+
+@pytest.mark.parametrize("in_dtype", [torch.bfloat16, torch.float16])
+def test_fused_gate_and_gated_norm_fp8_boundary_exact_rounding(hcu_gfx938, in_dtype):
+    """Verify bit-exact FP8 codes & scales against step-by-step BF16/FP16 -> FP8 quant at rounding boundaries."""
+    from hcu_vllm_das.attention import fused_gate_quant as gate_mod
+    from hcu_vllm_das.attention import fused_gated_norm_quant as norm_mod
+
+    gate_mod._ensure_op_registered()
+    norm_mod._ensure_op_registered()
+
+    # 1. Exact review boundary vector for fused_gate_quant (BF16: [2, 0.609375] / [0, 5.625] -> [448, 256], NOT 288).
+    W = 64
+    y = torch.zeros((1, W), dtype=in_dtype, device="cuda")
+    g = torch.zeros((1, W), dtype=in_dtype, device="cuda")
+    y[0, 0], y[0, 1] = 2.0, 0.609375
+    g[0, 0], g[0, 1] = 0.0, 5.625
+    qf, sf = torch.ops.vllm.hcu_sigmoid_mul_dynamic_quant(y, g, True)
+    torch.cuda.synchronize()
+
+    # Step-by-step reference: cast gated output to in_dtype FIRST, then FP8 dynamic quant.
+    step_out = (y.float() * torch.sigmoid(g.float())).to(in_dtype).float()
+    step_scale = (step_out.abs().amax(dim=-1, keepdim=True) / 448.0).clamp(min=1e-12)
+    step_q = (step_out / step_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    assert torch.equal(sf, step_scale)
+    assert torch.equal(qf.view(torch.uint8), step_q.view(torch.uint8))
+    if in_dtype == torch.bfloat16:
+        assert qf.float()[0, :2].tolist() == [448.0, 256.0]
+
+    # 2. Boundary check for fused_gated_norm_quant (H=2, D=32 -> width 64).
+    H, D = 2, 32
+    x = torch.zeros((1, H, D), dtype=in_dtype, device="cuda")
+    z = torch.zeros((1, H, D), dtype=in_dtype, device="cuda")
+    w = torch.ones((D,), dtype=in_dtype, device="cuda")
+    x[0, 0, :] = 1.0
+    z[0, 0, 0], z[0, 0, 1] = 2.0, 0.609375
+    x[0, 1, :] = 0.5
+    z[0, 1, 0], z[0, 1, 1] = 1.25, 0.75
+    qn, sn = torch.ops.vllm.hcu_gated_rmsnorm_dynamic_quant(x, z, w, 1e-6, True)
+    torch.cuda.synchronize()
+
+    xf, zf, wf = x.float(), z.float(), w.float()
+    var = (xf * xf).mean(dim=-1, keepdim=True)
+    y_step = ((xf * torch.rsqrt(var + 1e-6) * wf) * (zf * torch.sigmoid(zf))).to(in_dtype).float().reshape(1, H * D)
+    s_step = (y_step.abs().amax(dim=-1, keepdim=True) / 448.0).clamp(min=1e-12)
+    q_step = (y_step / s_step).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    assert torch.allclose(sn, s_step, atol=1e-7, rtol=1e-6)
+    assert torch.equal(qn.view(torch.uint8), q_step.view(torch.uint8))

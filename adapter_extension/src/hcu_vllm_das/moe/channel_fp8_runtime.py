@@ -331,7 +331,7 @@ class ChannelFP8ContiguousExperts(mk.FusedMoEExpertsModular):
         down = _resize_cache(workspace2, (aligned, k))
         deepgemm_contiguous((q2, s2), (w2, self.w2_scale), down, ids)
         reduction_weights = torch.ones_like(topk_weights) if apply_router_weight_on_input else topk_weights
-        ep_gather(input_tensor=down, recv_topk_ids=topk_ids, recv_topk_weight=reduction_weights, input_index=inverse, expert_map=expert_map, output_tensor=output)
+        ep_gather(input_tensor=down, recv_topk_ids=topk_ids, recv_topk_weight=reduction_weights, input_index=inverse, expert_map=expert_map, output_tensor=output, num_local_experts=e)
 
 
 class ChannelFP8MaskedExperts(ChannelFP8ContiguousExperts):

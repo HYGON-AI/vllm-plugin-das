@@ -22,7 +22,7 @@ from .lightop_ep_permute import (
 )
 
 
-def _ep_gather_unpermute(*, a, topk_ids, topk_weights, inv_perm, expert_map, output):
+def _ep_gather_unpermute(*, a, topk_ids, topk_weights, inv_perm, expert_map, output, num_local_experts=None):
     _lightop_ep_gather(
         input_tensor=a,
         recv_topk_ids=topk_ids,
@@ -30,6 +30,7 @@ def _ep_gather_unpermute(*, a, topk_ids, topk_weights, inv_perm, expert_map, out
         input_index=inv_perm,
         expert_map=expert_map,
         output_tensor=output,
+        num_local_experts=num_local_experts,
         fallback_unpermute=True,
     )
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import TopKWeightAndReduceDelegate, TopKWeightAndReduceNoOP
@@ -411,7 +412,7 @@ class HcuCTContiguousExperts(_Experts):
         self.ops.gemm_contiguous((mid,ms),(self.weights[1],self.w2_scale),down,indices)
         weights=torch.ones_like(topk_weights) if apply_router_weight_on_input else topk_weights
         self._gather(a=down,topk_ids=topk_ids,topk_weights=weights,
-            inv_perm=inverse,expert_map=expert_map,output=output)
+            inv_perm=inverse,expert_map=expert_map,output=output,num_local_experts=e)
 
 
 class HcuCTMaskedExperts(_Experts):

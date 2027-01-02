@@ -310,9 +310,15 @@ def ep_gather_fast(
     input_index: torch.Tensor,
     expert_map: torch.Tensor | None,
     output_tensor: torch.Tensor,
+    num_local_experts: int | None = None,
     fallback_unpermute: bool = False,
 ) -> None:
-    """Dispatch contiguous EP gather+reduce to LightOp when eligible, else Core."""
+    """Dispatch contiguous EP gather+reduce to LightOp when eligible, else Core.
+
+    Masks out-of-range local expert IDs consistently with ``ep_scatter_fast``
+    (via ``num_local_experts``) and masks any slot with ``input_index < 0`` to
+    ``-1`` so slots rejected during scatter can never be resurrected in gather.
+    """
     _, gather_fn = _resolve_providers()
     if gather_fn is not None and _can_use_lightop_gather(
         input_tensor,
@@ -321,7 +327,14 @@ def ep_gather_fast(
         input_index,
         output_tensor,
     ):
-        local_topk = _remap_local_topk(recv_topk_ids, expert_map)
+        local_topk = _remap_local_topk(
+            recv_topk_ids,
+            expert_map,
+            num_local_experts=num_local_experts,
+        )
+        local_topk = torch.where(
+            input_index >= 0, local_topk, torch.full_like(local_topk, -1)
+        )
         weights = recv_topk_weight if recv_topk_weight.is_contiguous() else recv_topk_weight.contiguous()
         gather_fn(
             input_tensor,

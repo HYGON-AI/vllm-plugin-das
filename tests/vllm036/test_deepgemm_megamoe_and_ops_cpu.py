@@ -783,3 +783,76 @@ def test_megamoe_dp_extent_chunk_padding_v4_pcp_and_int8_consumer(monkeypatch):
     assert out[0].shape == (2, 8)
     assert mgr.input_buffers[2][:2].tolist() == [101, 103]
     assert mgr.input_buffers[2].dtype == torch.int64
+
+
+def test_lightop_ep_scatter_and_gather_mask_oob_ids_consistently(monkeypatch):
+    """Scatter and gather must pass identical masked local_topk for OOB IDs & inv_idx==-1."""
+    from hcu_vllm_das.moe import lightop_ep_permute as ep_mod
+
+    recorded = {}
+
+    def fake_scatter(rx, rs, local_topk, unused, counts_scratch, out_x, out_s, m_idx, out_idx, n_local, align):
+        recorded["scatter_local_topk"] = local_topk.clone()
+        # Simulate scatter writing valid index ONLY where local_topk >= 0.
+        out_idx.fill_(-1)
+        out_idx[0, 0] = 0
+
+    def fake_gather(inp, local_topk, weights, inv_idx, unused, out):
+        recorded["gather_local_topk"] = local_topk.clone()
+
+    monkeypatch.setattr(ep_mod, "_resolve_providers", lambda: (fake_scatter, fake_gather))
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    monkeypatch.delenv("HCU_DISABLE_OPS", raising=False)
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+
+    # 2 local experts, expert_map=None, topk_ids=[[0, 2, -1]] (ID 2 is OOB >= 2).
+    recv_x = _cuda_like(torch.zeros((1, 16), dtype=torch.int8))
+    recv_s = _cuda_like(torch.ones((1, 1), dtype=torch.float32))
+    topk_ids = _cuda_like(torch.tensor([[0, 2, -1]], dtype=torch.int32))
+    topk_w = _cuda_like(torch.tensor([[0.5, 0.3, 0.2]], dtype=torch.float32))
+    counts = _cuda_like(torch.tensor([1, 0], dtype=torch.int32))
+    starts = _cuda_like(torch.empty((2,), dtype=torch.int32))
+    out_x = _cuda_like(torch.zeros((256, 16), dtype=torch.int8))
+    out_s = _cuda_like(torch.zeros((256, 1), dtype=torch.float32))
+    m_idx = _cuda_like(torch.full((256,), -1, dtype=torch.int32))
+    inv_idx = _cuda_like(torch.empty((1, 3), dtype=torch.int32))
+    gather_in = _cuda_like(torch.zeros((256, 16), dtype=torch.bfloat16))
+    gather_out = _cuda_like(torch.zeros((1, 16), dtype=torch.bfloat16))
+
+    ep_mod.ep_scatter_fast(
+        recv_x=recv_x,
+        recv_x_scale=recv_s,
+        recv_topk=topk_ids,
+        num_recv_tokens_per_expert=counts,
+        expert_start_loc=starts,
+        expert_map=None,
+        output_tensor=out_x,
+        output_tensor_scale=out_s,
+        m_indices=m_idx,
+        output_index=inv_idx,
+    )
+    assert recorded["scatter_local_topk"].tolist() == [[0, -1, -1]]
+    assert inv_idx.tolist() == [[0, -1, -1]]
+
+    # 1. Explicit num_local_experts=2 matches scatter mask even if inv_idx were non-negative.
+    ep_mod.ep_gather_fast(
+        input_tensor=gather_in,
+        recv_topk_ids=topk_ids,
+        recv_topk_weight=topk_w,
+        input_index=_cuda_like(torch.tensor([[0, 5, -1]], dtype=torch.int32)),
+        expert_map=None,
+        output_tensor=gather_out,
+        num_local_experts=2,
+    )
+    assert recorded["gather_local_topk"].tolist() == [[0, -1, -1]]
+
+    # 2. Even if caller omits num_local_experts, inv_idx == -1 from scatter STILL masks slot to -1.
+    ep_mod.ep_gather_fast(
+        input_tensor=gather_in,
+        recv_topk_ids=topk_ids,
+        recv_topk_weight=topk_w,
+        input_index=inv_idx,
+        expert_map=None,
+        output_tensor=gather_out,
+    )
+    assert recorded["gather_local_topk"].tolist() == [[0, -1, -1]]
