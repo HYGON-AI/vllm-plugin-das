@@ -15,6 +15,12 @@ reviewed metadata and test inventory together.
 
 ## Verify shared paths before reporting model coverage
 
+Apply [修复范围必查](../vllm-hcu-mr-review/SKILL.md#修复范围必查) to every
+port and regression. Trace the failing example to the Core contract, inventory
+other callers and alternate implementations before editing, and put shared
+policy at their common entry point. In the PR, record each affected path,
+the evidence for any exclusion and the remaining untested cases.
+
 Gate optional transforms at the shared execution point. With
 `VLLM_HCU_USE_CUSTOM_OPS=0`, check the actual fallback inputs and outputs for
 both prefill and decode, including a previously selected graph scope. A G12

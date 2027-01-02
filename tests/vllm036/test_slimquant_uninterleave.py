@@ -95,6 +95,34 @@ def test_split_activation_requires_explicit_alpha_abi(moe, monkeypatch):
         packed.SlimQuantPackedAiterExperts(moe).prepare()
 
 
+@pytest.mark.parametrize("limit", [None, 6.5, 10.0])
+def test_step_preserves_post_silu_clamp(moe, monkeypatch, limit):
+    moe.activation = MoEActivation.SWIGLUSTEP
+    moe.swiglu_alpha = moe.swiglu_beta = None
+    moe.swiglu_limit = limit
+    method = packed.SlimQuantPackedAiterExperts(moe)
+    assert ("asm", "raw") not in method._layouts
+    called = []
+
+    def provider(*args, activation, gemm1_limit=None, **kwargs):
+        called.append((activation, gemm1_limit))
+        return args[0]
+
+    _vendor(monkeypatch, provider)
+    method.prepare()
+    method._prepared = (object(), object(), NS(layout="raw"))
+    method._rejected_prefill_rows = set()
+    monkeypatch.setattr(packed, "prepare_packed_provider_inputs", lambda *args: args)
+    x = NS(is_cuda=True, dtype=moe.in_dtype, ndim=2, shape=(2, 8), is_contiguous=lambda: True)
+    layer = NS(_slimquant_geometry=(4, 8, 4), _slimquant_ready=True)
+    method.apply(layer, x, torch.ones(2, 2), torch.zeros(2, 2, dtype=torch.int32))
+    assert called == [("swiglustep", limit)]
+    layer.activation = MoEActivation.SILU
+    layer.swiglu_limit = limit
+    with pytest.raises(ValueError, match="differs"):
+        method.create_weights(layer, 4, 8, 4, torch.bfloat16)
+
+
 @pytest.mark.parametrize("silu", [False, True])
 def test_clamped_activation_rejects_asm_before_binding_weights(moe, monkeypatch, silu):
     if silu:

@@ -780,7 +780,7 @@ def test_packed_swiglu_saturation_and_changed_input_graph(native_parallel):
 
     e, k, n, topk = 72, 4096, 2048, 8
     layer = NS(_slimquant_geometry=(e, k, n), _slimquant_ready=True)
-    method = NS(_use_ep=False, _legacy_moec=None, _rejected_prefill_rows=set())
+    method = NS(_use_ep=False, _legacy_moec=None, _aiter_activation="silu", _rejected_prefill_rows=set())
     for alpha, limit in ((None, None), (None, 6.5), (None, 10.0), (1.702, 7.0)):
         method._gemm1_alpha = alpha
         method._gemm1_limit = limit
@@ -841,7 +841,7 @@ def test_prepared_ep_prefill_and_changed_input_graph(native_parallel):
         w2_scale=torch.full((e, k, 1), 0.002, device=dev),
         topk=topk, backend="auto", **params,
     )
-    method = NS(_use_ep=True, _provider=fused_moe, _quant_type=params["quant_type"], _gemm1_limit=None,
+    method = NS(_use_ep=True, _aiter_activation="silu", _provider=fused_moe, _quant_type=params["quant_type"], _gemm1_limit=None,
                 _legacy_moec=None, _prepared=(w1, w2, prepared), _rejected_prefill_rows=set())
     # A non-identity expert map catches accidental double remapping on retries.
     layer = NS(_slimquant_geometry=(e, k, n), _slimquant_ready=True,

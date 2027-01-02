@@ -11,7 +11,7 @@ import os
 import torch
 from vllm.logger import init_logger
 
-from ...moe.aiter_plans import require_local_aiter, resolve_gemm1_limit, shared_plan
+from ...moe.aiter_plans import packed_activation, require_local_aiter, resolve_gemm1_limit, shared_plan
 from ...moe.aiter_w4a8 import (
     MissingShape as _MissingShape,
     ct_to_aiter_packed,
@@ -150,6 +150,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
     def __init__(self, moe):
         require_local_aiter()
         super().__init__(moe)
+        self._aiter_activation = packed_activation(moe).name
 
     @staticmethod
     def _supports_device(value):
@@ -242,7 +243,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
             ok, _ = api.config(
                 1, experts, 2 * self.intermediate, self.hidden, self.hidden,
                 self.moe.experts_per_token, 0, torch.bfloat16, api.w4a8,
-                activation='silu', gated=True,
+                activation=self._aiter_activation, gated=True,
             )
             if not ok:
                 self._triton_fallback = True
@@ -279,7 +280,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
                 w1, w2, quant_type=api.quant_type,
                 w1_scale=layer.w13_weight_scale, w2_scale=layer.w2_weight_scale,
                 dtype=torch.bfloat16, topk=self.moe.experts_per_token,
-                activation='silu', quant_dtype_a=torch.int8, backend='auto',
+                activation=self._aiter_activation, quant_dtype_a=torch.int8, backend='auto',
                 max_num_tokens=self.moe.max_num_tokens,
             )
         elif self._allow_raw_triton and vendor_config.solution_type == 'triton':
@@ -406,7 +407,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         try:
             plan = shared_plan(
                 self._api.config, _w4a8_config, tokens * 4, 512, 384, 1536, 16,
-                self._api.w4a8, self._api.moe_c, family="w4a8",
+                self._api.w4a8, self._api.moe_c, False, self._aiter_activation, family="w4a8",
             )
         except _MissingShape:
             # The optional E=512 fusion uses the prepared E=128 tiles.
@@ -415,7 +416,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         routes = _tile_routes(ids, self.moe.ep_rank, b.offsets, b.remote)
         out = self._api.execute(
             values.repeat(4, 1), b.w1, b.w2, weights.repeat(4, 1), routes,
-            moe_config=plan, activation='silu', w1_scale=b.scales, w2_scale=b.down_scales,
+            moe_config=plan, activation=self._aiter_activation, w1_scale=b.scales, w2_scale=b.down_scales,
             use_weight_shuffle=True, output_dtype=torch.bfloat16, gemm1_limit=self._limit,
             global_num_experts=528, expert_map=b.expert_map,
         )
@@ -513,7 +514,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
             result = self._api.execute(
                 values, *native_weights, weights, ids,
                 quant_type=self._api.quant_type, quant_dtype_a=torch.int8,
-                gemm1_limit=self._limit, prepared=None, **scales,
+                activation=self._aiter_activation, gemm1_limit=self._limit, prepared=None, **scales,
             )
         elif self._expert_parallel:
             config = self._config_for_tokens(x.shape[0])
@@ -524,7 +525,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
             for i in range(self._partitions):
                 partial = self._api.execute(
                     values, native_weights[0][i], native_weights[1][i], weights, ids,
-                    moe_config=config, activation='silu',
+                    moe_config=config, activation=self._aiter_activation,
                     w1_scale=scales[i], w2_scale=layer.w2_weight_scale,
                     use_weight_shuffle=True, output_dtype=torch.bfloat16,
                     gemm1_limit=self._limit, global_num_experts=experts,
