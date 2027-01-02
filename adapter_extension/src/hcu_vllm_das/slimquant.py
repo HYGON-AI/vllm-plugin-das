@@ -597,6 +597,20 @@ class SlimQuantConfig(CompressedTensorsConfig):
                 method = SlimQuantPackedAiterExperts(layer.moe_config)
                 method.prepare()
                 return method
+            if getattr(layer.moe_config, "moe_backend", None) == "humming":
+                from .moe.humming_w4a8 import (
+                    HcuHummingChannelW4A8MoEMethod,
+                    supports_humming_w4a8_moe,
+                )
+                if supports_humming_w4a8_moe(None, layer.moe_config):
+                    return HcuHummingChannelW4A8MoEMethod(
+                        self.weight_quant,
+                        self.input_quant,
+                        layer.moe_config,
+                        prefix,
+                        slimquant_format=True,
+                        quant_config=self,
+                    )
             activation = getattr(layer.moe_config, "activation", None)
             if getattr(activation, "value", activation) == "situ":
                 from .moe.slimquant_situ import select_packed_situ

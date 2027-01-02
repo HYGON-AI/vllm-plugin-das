@@ -84,7 +84,8 @@ INT8_DEVICE_TESTS = ('tests/vllm036/test_aiter_int8_public_hcu.py',
                     'tests/vllm036/test_slimquant_situ_hcu.py',
                     'tests/vllm036/test_aiter_int8_ct_graph_hcu.py',
                     'tests/vllm036/test_dsv41_megamoe_staging_hcu.py',
-                    'tests/vllm036/test_v41_int8_projections_hcu.py')
+                    'tests/vllm036/test_v41_int8_projections_hcu.py',
+                    'tests/vllm036/test_humming_hcu.py')
 E4M3_ATTENTION_TEST = 'tests/vllm036/test_e4m3_attention_hcu.py'
 ATTENTION_DEVICE_TESTS = ('tests/vllm036/test_flash_attention_hcu.py',
                           'tests/vllm036/test_flash_batch_invariance_hcu.py',
@@ -128,6 +129,7 @@ EXTERNAL_INPUTS = {
     'tests/vllm036/test_v41_int8_projections_hcu.py': 'DSV41_W4A8_CHECKPOINT',
     'tests/vllm036/gfx938/test_hy4_ihc_launch_gpu.py': 'RUN_HCU_HY4_IHC_GPU',
     'tests/vllm036/test_hy4_standard_pd_proxy.py': 'HY4_PD_PROXY_PATH',
+    'tests/vllm036/test_humming_hcu.py': 'RUN_HCU_HUMMING_GPU',
 }
 
 

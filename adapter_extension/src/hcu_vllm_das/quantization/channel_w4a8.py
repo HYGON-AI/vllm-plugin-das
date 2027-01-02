@@ -371,4 +371,14 @@ def channel_moe_method(scheme, moe, prefix):
 
         if supports_packed_tp(scheme, moe):
             return CTTPAiterW4A8Method(moe)
+    if getattr(moe, "moe_backend", None) == "humming" and _channel_int4(scheme):
+        from ..moe.humming_w4a8 import (
+            HcuHummingChannelW4A8MoEMethod,
+            supports_humming_w4a8_moe,
+        )
+
+        if supports_humming_w4a8_moe(scheme, moe):
+            return HcuHummingChannelW4A8MoEMethod(
+                scheme["weights"], scheme["input_activations"], moe, prefix
+            )
     return ChannelW4A8Method(scheme["weights"], scheme["input_activations"], moe, prefix)

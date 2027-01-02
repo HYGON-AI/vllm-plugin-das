@@ -134,6 +134,16 @@ class SlimQuantW4A8Int8Config(QuantizationConfig):
             )
             return SlimQuantW4A8Int8LinearMethod(self)
         if isinstance(layer, RoutedExperts):
+            if getattr(layer.moe_config, "moe_backend", None) == "humming":
+                from ..moe.humming_w4a8 import (
+                    HcuHummingChannelW4A8MoEMethod,
+                    supports_humming_w4a8_moe,
+                )
+
+                if supports_humming_w4a8_moe(None, layer.moe_config):
+                    return HcuHummingChannelW4A8MoEMethod.from_slimquant(
+                        layer.moe_config, prefix, quant_config=self
+                    )
             return SlimQuantW4A8Int8AiterMoEMethod(self, layer.moe_config)
         return None
 

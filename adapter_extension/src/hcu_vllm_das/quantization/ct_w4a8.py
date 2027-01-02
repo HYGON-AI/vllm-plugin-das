@@ -184,6 +184,16 @@ class HcuDSV41CTW4A8Config(CompressedTensorsConfig):
             if _field(s["weights"], "actorder") or s.get("output_activations"):
                 raise ValueError("DSV4.1 MegaMoE requires plain channel INT4/token INT8")
             return self._make_megamoe_method(s, layer, prefix)
+        if getattr(layer.moe_config, "moe_backend", None) == "humming":
+            from ..moe.humming_w4a8 import (
+                HcuHummingChannelW4A8MoEMethod,
+                supports_humming_w4a8_moe,
+            )
+
+            if supports_humming_w4a8_moe(s, layer.moe_config):
+                return HcuHummingChannelW4A8MoEMethod(
+                    s["weights"], s["input_activations"], layer.moe_config, prefix
+                )
         return make_packed_method(s, layer.moe_config)
 
 
