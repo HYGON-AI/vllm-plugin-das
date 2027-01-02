@@ -132,12 +132,30 @@ def create_channel_fp8_moe_method(weight_quant, input_quant, moe, layer_name=Non
     )
     backend = getattr(moe, "moe_backend", None)
     if backend == "deep_gemm_mega_moe":
-        if not (ht_target and pcp_size in (4, 8) and ep_size == pcp_size):
-            raise ValueError("Channel-FP8 MegaMoE requires TP1/DP1, PCP4/EP4 or PCP8/EP8, and DeepEP HT")
-        from ..moe.dsv41_megamoe import HcuDSV41MegaMoEMethod, HcuDSV41PCP4MegaMoEMethod
+        explicit_non_v41 = (
+            getattr(moe, "num_logical_experts", None) not in (None, 384)
+            or getattr(moe, "experts_per_token", None) not in (None, 6)
+            or getattr(moe, "hidden_dim", None) not in (None, 5120)
+            or getattr(moe, "intermediate_size_per_partition", None) not in (None, 2304)
+        )
+        if ht_target and pcp_size in (4, 8) and ep_size == pcp_size and not explicit_non_v41:
+            from ..moe.dsv41_megamoe import HcuDSV41MegaMoEMethod, HcuDSV41PCP4MegaMoEMethod
 
-        method = HcuDSV41PCP4MegaMoEMethod if pcp_size == 4 else HcuDSV41MegaMoEMethod
-        return method(weight_quant, input_quant, moe, layer_name)
+            method = HcuDSV41PCP4MegaMoEMethod if pcp_size == 4 else HcuDSV41MegaMoEMethod
+            return method(weight_quant, input_quant, moe, layer_name)
+        from ..moe.deepgemm_megamoe import (
+            HcuDeepGemmMegaMoEMethod,
+            supports_deepgemm_megamoe,
+        )
+
+        if supports_deepgemm_megamoe(moe, quant_mode="fp8"):
+            return HcuDeepGemmMegaMoEMethod(
+                weight_quant, input_quant, moe, layer_name or "", quant_mode="fp8",
+            )
+        raise ValueError(
+            "Channel-FP8 MegaMoE requires TP1/DP1, PCP4/EP4 or PCP8/EP8 with DeepEP HT, "
+            "or an eligible gfx938 EP topology for unified DeepGEMM MegaMoE"
+        )
     if backend == "deep_gemm" and ht_target and pcp_size in (4, 8) and ep_size == pcp_size:
         from vllm.config import get_current_vllm_config_or_none
         from ..pcp_dspark_draft import moe_pcp_size

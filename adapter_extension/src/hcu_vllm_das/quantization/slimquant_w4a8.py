@@ -134,7 +134,36 @@ class SlimQuantW4A8Int8Config(QuantizationConfig):
             )
             return SlimQuantW4A8Int8LinearMethod(self)
         if isinstance(layer, RoutedExperts):
-            return SlimQuantW4A8Int8AiterMoEMethod(self, layer.moe_config)
+            moe = layer.moe_config
+            if getattr(moe, "moe_backend", None) == "deep_gemm_mega_moe":
+                from ..moe.deepgemm_megamoe import (
+                    HcuDeepGemmMegaMoEMethod,
+                    supports_deepgemm_megamoe,
+                )
+
+                # Reject incompatible MiniMax31 PCP/EP custom runner cleanly.
+                from ..parallel import minimax31_ep_runner
+
+                if getattr(minimax31_ep_runner, "_installed_factory", None) is not None:
+                    raise ValueError(
+                        "SlimQuant --moe-backend deep_gemm_mega_moe is incompatible "
+                        "with minimax31_pcp_ep custom runner"
+                    )
+                if supports_deepgemm_megamoe(moe, quant_mode="w4a8", layer=layer):
+                    return HcuDeepGemmMegaMoEMethod(
+                        None,
+                        None,
+                        moe,
+                        prefix,
+                        quant_mode="w4a8",
+                        slimquant_format=True,
+                        quant_config=self,
+                    )
+                raise ValueError(
+                    "SlimQuant W4A8 --moe-backend deep_gemm_mega_moe requires an "
+                    "eligible HCU EP topology"
+                )
+            return SlimQuantW4A8Int8AiterMoEMethod(self, moe)
         return None
 
     def get_scaled_act_names(self) -> list[str]:

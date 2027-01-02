@@ -252,6 +252,10 @@ def activate_extension(context: ExtensionContext) -> None:
                         _import_module("hcu_vllm_das.models.minimax_m3_kv").install()
                         _import_module("hcu_vllm_das.quantization.mixed_projection").install()
                         _import_module("hcu_vllm_das.quantization.channel_qkv").install()
+                        _import_module("hcu_vllm_das.quantization.triton_quant_activation").install()
+                        _import_module("hcu_vllm_das.router_topk_softmax").install()
+                        _import_module("hcu_vllm_das.attention.fused_gate_quant").install()
+                        _import_module("hcu_vllm_das.attention.fused_gated_norm_quant").install()
                         from .reasoning_registration import install as install_reasoning
 
                         install_reasoning("deepseek_r1")

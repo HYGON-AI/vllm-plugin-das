@@ -362,6 +362,25 @@ def single_decoder_config(config):
 
 def channel_moe_method(scheme, moe, prefix):
     """Honor an explicit packed backend without silently widening INT4."""
+    if moe.moe_backend == "deep_gemm_mega_moe" and _channel_int4(scheme):
+        from ..moe.deepgemm_megamoe import (
+            HcuDeepGemmMegaMoEMethod,
+            supports_deepgemm_megamoe,
+        )
+
+        if supports_deepgemm_megamoe(moe, quant_mode="w4a8"):
+            return HcuDeepGemmMegaMoEMethod(
+                scheme["weights"],
+                scheme["input_activations"],
+                moe,
+                prefix,
+                quant_mode="w4a8",
+            )
+        raise ValueError(
+            "Channel W4A8 --moe-backend deep_gemm_mega_moe requires an eligible "
+            "HCU EP topology (H%256==0, IH%256==0 for gfx938 W4A8 MLS or eager "
+            "H%512==0/IH%256==0 for legacy/HangFix)"
+        )
     if moe.moe_backend == "deep_gemm":
         from .ct_w4a8 import make_packed_method
 

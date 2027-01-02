@@ -231,6 +231,38 @@ def channel_method(config, layer, prefix):
     return CTChannelFp8Method(scheme, moe, context.compilation_config.cudagraph_capture_sizes)
 
 
+def channel_megamoe_method(config, layer, prefix):
+    """Select unified DeepGEMM MegaMoE for eligible CT Channel-FP8 EP layers."""
+    moe = layer.moe_config
+    if (
+        moe.moe_backend != "deep_gemm_mega_moe"
+        or config.online_quantization_config is not None
+        or config.transform_config is not None
+        or config.kv_cache_scheme is not None
+    ):
+        return None
+    from ..moe.deepgemm_megamoe import (
+        HcuDeepGemmMegaMoEMethod,
+        supports_deepgemm_megamoe,
+    )
+
+    if not supports_deepgemm_megamoe(moe, quant_mode="fp8", layer=layer):
+        return None
+    resolved = resolved_expert_config(config, layer, prefix)
+    if resolved is None:
+        return None
+    _, scheme = resolved
+    if not is_channel_fp8(scheme):
+        return None
+    return HcuDeepGemmMegaMoEMethod(
+        scheme["weights"],
+        scheme["input_activations"],
+        moe,
+        prefix,
+        quant_mode="fp8",
+    )
+
+
 def _plan(problem, tokens):
     return aiter_fp8.shared_config(replace(problem, tokens=tokens), solution_type=None)
 

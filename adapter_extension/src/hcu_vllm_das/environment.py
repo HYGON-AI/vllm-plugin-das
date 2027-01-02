@@ -28,6 +28,7 @@ _GDN_MODEL_ROUTING_COMPILE_FACTOR = "VLLM_HCU_DAS_GDN_MODEL_ROUTING"
 _GDN_BACKENDS = frozenset({"triton", "hcu-boltops", "hcu-aiter"})
 _FP8_FUSIONS_COMPILE_FACTOR = "VLLM_HCU_DAS_FP8_FUSIONS_ENABLED"
 _SHARED_OVERLAP_SWITCH = "HCU_DSV41_LL_SHARED_OVERLAP"
+_SHARED_FUSED_OPS_COMPILE_FACTOR = "VLLM_HCU_DAS_SHARED_FUSED_OPS"
 _PREFILL_GATHER_SWITCH = "VLLM_HCU_FLASH_PREFILL_GATHER"
 _DSV41_PROFILE_WORKER_SWITCH = "VLLM_HCU_DSV41_PCP_PROFILE_WORKER"
 DSV41_SLO_SWITCH = "VLLM_HCU_DSV41_SLO_SCHEDULING"
@@ -345,6 +346,29 @@ _DSV41_PREFILL_OVERRIDES = {
 }
 
 
+def shared_fused_ops_compile_identity() -> str:
+    """Include effective shared AITER topk + fused gate/norm quant policy in compile keys."""
+    if not optional_custom_ops_allowed():
+        return "disabled"
+    from .adapter_api import adapter_module
+
+    try:
+        ks = adapter_module("kill_switch")
+        disabled = tuple(
+            name
+            for name in (
+                "vllm_aiter_topk_softmax",
+                "vllm_fused_gate_quant",
+                "vllm_fused_gated_norm_quant",
+                "vllm_triton_quant_activation",
+            )
+            if ks.op_disabled(name)
+        )
+    except Exception:
+        disabled = ()
+    return "enabled:" + ",".join(disabled)
+
+
 def register_compile_factors(vllm_envs: object) -> None:
     """Include effective RMS and FP8 policy in normal and AOT cache keys.
 
@@ -381,6 +405,7 @@ def register_compile_factors(vllm_envs: object) -> None:
         _GDN_DECODE_BACKEND_SWITCH: gdn_decode_backend,
         _SHARED_OVERLAP_SWITCH: shared_expert_overlap_mode,
         "VLLM_HCU_DAS_SHARED_EXPERT_OVERLAP_MODE": shared_expert_overlap_mode,
+        _SHARED_FUSED_OPS_COMPILE_FACTOR: shared_fused_ops_compile_identity,
         **_DSV41_PREFILL_OVERRIDES,
     }
     # Validate every owner before publishing anything, including on re-entry.

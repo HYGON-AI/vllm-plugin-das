@@ -44,6 +44,14 @@ def _bind_channel_fp8():
             method = channel_method(self, layer, prefix)
             if method is not None:
                 return method
+        if (isinstance(layer, RoutedExperts)
+                and layer.moe_config.moe_backend == "deep_gemm_mega_moe"
+                and hcu_env.vllm_custom_ops_allowed()):
+            from .ct_aiter_fp8 import channel_megamoe_method
+
+            method = channel_megamoe_method(self, layer, prefix)
+            if method is not None:
+                return method
         return original(self, layer, prefix)
 
     registry.replace(CT, "get_quant_method", select, namespace="hcu_ct_fp8_moe", expected=original)
@@ -72,6 +80,7 @@ def prepare():
             root / "moe/int8_asm.py", root / "moe/int8_routes.py",
             root / "slimquant_routes.py", root / "slimquant_packed_triton.py",
             root / "quantization/ct_aiter_fp8.py", root / "quantization/channel_fp8_linear.py",
+            root / "moe/deepgemm_megamoe.py",
         ):
             digest.update(path.read_bytes())
         try:
