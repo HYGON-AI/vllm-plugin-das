@@ -102,6 +102,7 @@ QWEN_DEVICE_TESTS = ('tests/vllm036/test_gdn_prefill_hcu.py',
                      'tests/vllm036/test_gemma_rms_norm_hcu.py',
                      'tests/vllm036/test_rms_norm_gated_hcu.py')
 DENSE_DEVICE_TESTS = ('tests/vllm036/test_distill_qwen_dense_hcu.py',
+                      'tests/vllm036/test_lightop_shared_ops_hcu.py',
                       'tests/vllm036/test_nn_sharded_export.py')
 
 
