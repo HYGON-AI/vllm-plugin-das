@@ -264,12 +264,20 @@ def test_deepgemm_megamoe_two_phase_sync_destroy_padding_and_empty_rank(monkeypa
     assert m_ok.moe_kernel.fused_experts.l1[0].data_ptr() == layer.w13_weight.data_ptr()
     assert m_ok.moe_kernel.fused_experts.l2[0].data_ptr() == layer.w2_weight.data_ptr()
 
-    # Test M=2 with padded slot (-1)
+    # Test M=2 with padded slot (-1) AND vLLM 0.36 SharedExperts (runner-scheduled, never invoked by sync MK)
+    class _RunnerOwnedSharedExperts(torch.nn.Module):
+        def forward(self, x_in, order):
+            raise AssertionError("Sync MegaMoE kernel must not invoke runner-owned SharedExperts")
+
     x = torch.randn((2, 512), dtype=torch.bfloat16)
     ids = torch.tensor([[1, -1], [3, 5]], dtype=torch.int32)
     weights = torch.tensor([[0.6, 0.4], [0.5, 0.5]], dtype=torch.float32)
-    out = m_ok.apply(layer, x, weights, ids)
-    assert out.shape == (2, 512)
+    out = m_ok.apply(
+        layer, x, weights, ids,
+        shared_experts=_RunnerOwnedSharedExperts(),
+        shared_experts_input=x,
+    )
+    assert isinstance(out, torch.Tensor) and out.shape == (2, 512)
     prep_call = next(c for c in calls if c[0] == "preprocess")
     assert prep_call[1] == 2
     assert prep_call[3][0, 1].item() == 0

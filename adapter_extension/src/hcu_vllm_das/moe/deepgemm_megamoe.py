@@ -661,17 +661,23 @@ class _UnifiedMegaKernel(mk.FusedMoEKernel):
         apply_router_weight_on_input: bool = False,
         shared_experts: torch.nn.Module | None = None,
         shared_experts_input: torch.Tensor | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
+        del (
+            w1,
+            w2,
+            activation,
+            global_num_experts,
+            expert_map,
+            shared_experts,
+            shared_experts_input,
+        )
         if apply_router_weight_on_input:
             raise ValueError("DeepGEMM MegaMoE applies router weights after GEMM2")
-        shared_out = None
-        if shared_experts is not None:
-            se_in = hidden_states if shared_experts_input is None else shared_experts_input
-            shared_out = shared_experts(se_in)
+        # _UnifiedMegaPrepare inherits PassThroughPrepareAndFinalize (supports_async=False),
+        # so vLLM 0.36's MoERunner schedules shared_experts externally and expects only
+        # the routed output tensor here.
         output = torch.empty_like(hidden_states)
         self.fused_experts.run(output, hidden_states, topk_ids, topk_weights)
-        if shared_out is not None:
-            return shared_out, output
         return output
 
 
