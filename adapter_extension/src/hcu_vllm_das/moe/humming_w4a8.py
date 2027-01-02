@@ -226,6 +226,33 @@ def supports_humming_w4a8_moe(scheme, moe: FusedMoEConfig) -> bool:
         or moe.is_lora_enabled
     ):
         return False
+    if scheme is not None:
+        if not isinstance(scheme, dict):
+            return False
+        from ..quantization.ct_w4a8_schema import schema_matches
+
+        def _field(obj, key, default=None):
+            if obj is None:
+                return default
+            return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
+
+        fmt = scheme.get("format")
+        if fmt is not None and fmt != "pack-quantized":
+            return False
+        if scheme.get("output_activations"):
+            return False
+        weights = scheme.get("weights")
+        inputs = scheme.get("input_activations")
+        if not schema_matches(weights, inputs):
+            return False
+        if _field(inputs, "group_size") not in (None, -1):
+            return False
+        if any(
+            _field(q, key) is not None
+            for q in (weights, inputs)
+            for key in ("actorder", "scale_dtype")
+        ):
+            return False
     return True
 
 
@@ -492,23 +519,35 @@ class HcuHummingChannelW4A8MoEMethod(FusedMoEMethodBase):
         )
 
     @staticmethod
-    def close_megamoe(*, group=None) -> None:
-        """Collectively release cached Humming MegaMoE IPC workspaces (all or for one EP group)."""
+    def close_megamoe(
+        *, group=None, role: str | None = None, collective: bool = True
+    ) -> None:
+        """Release cached Humming MegaMoE IPC workspaces (all, or filtered by group/role)."""
         import inspect
 
         provider = _adapter_module("kernels.humming_dtk")
         fn = provider.close_megamoe_runners
-        if group is not None:
-            params = inspect.signature(fn).parameters
-            accepts_group = "group" in params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        params = inspect.signature(fn).parameters
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        if not collective and not (has_var_kw or "collective" in params):
+            logger.warning(
+                "Skipping non-collective Humming MegaMoE rollback for role=%s: "
+                "installed adapter close_megamoe_runners lacks collective=False support",
+                role,
             )
-            if accepts_group:
-                # Propagate internal cleanup errors directly; never fall back to
-                # closing unrelated EP groups when group-scoped cleanup fails.
-                fn(group=group)
-                return
-        fn()
+            return
+        call_kwargs: dict[str, object] = {}
+        if group is not None and (has_var_kw or "group" in params):
+            call_kwargs["group"] = group
+        if role is not None and (has_var_kw or "role" in params):
+            call_kwargs["role"] = role
+        if has_var_kw or "collective" in params:
+            call_kwargs["collective"] = bool(collective)
+        # Propagate internal cleanup errors directly; never fall back to closing
+        # unrelated EP groups when scoped cleanup fails.
+        fn(**call_kwargs)
 
     def __init__(
         self,
@@ -526,6 +565,7 @@ class HcuHummingChannelW4A8MoEMethod(FusedMoEMethodBase):
         self.input_quant = input_quant
         self.prefix = prefix
         self.slimquant_format = slimquant_format
+        self.packed: RawCTParameters | None = None
         self.experts_cls = None
         self.moe_kernel = None
         self._megamoe_active = False
@@ -654,7 +694,7 @@ class HcuHummingChannelW4A8MoEMethod(FusedMoEMethodBase):
         )
         # Helper to synchronize success/error across the EP group so no single
         # rank ever enters collective workspace creation or cleanup unilaterally.
-        def _sync_ep_error(local_err: BaseException | None, stage: str) -> list[str | None]:
+        def _sync_ep_error(local_err: BaseException | None) -> list[str | None]:
             import torch.distributed as dist
 
             sync_group = cpu_group if cpu_group is not None else device_group
@@ -719,7 +759,7 @@ class HcuHummingChannelW4A8MoEMethod(FusedMoEMethodBase):
         except BaseException as exc:
             pack_err = exc
 
-        pack_statuses = _sync_ep_error(pack_err, "pack")
+        pack_statuses = _sync_ep_error(pack_err)
         if any(status is not None for status in pack_statuses):
             if pack_err is not None:
                 raise pack_err
@@ -729,32 +769,61 @@ class HcuHummingChannelW4A8MoEMethod(FusedMoEMethodBase):
                 + "; ".join(failed)
             )
 
-        # Phase 2: create collective decode/prefill runners and synchronize
-        # across EP ranks so rollback (if any rank fails) is always collective.
+        # Phase 2a: create collective decode runner and synchronize BEFORE
+        # entering prefill creation so a single-rank decode failure never leaves
+        # peers waiting on prefill IPC or executing mismatched collective closes.
         decode_runner = None
-        prefill_runner = None
-        runner_err: BaseException | None = None
+        decode_err: BaseException | None = None
         try:
             decode_runner = provider.build_megamoe_runner(
                 role="decode", capacity=decode_cap, **common
             )
+        except BaseException as exc:
+            decode_err = exc
+
+        decode_statuses = _sync_ep_error(decode_err)
+        if any(status is not None for status in decode_statuses):
+            if not has_committed_layers and decode_runner is not None:
+                HcuHummingChannelW4A8MoEMethod.close_megamoe(
+                    group=device_group, role="decode", collective=False
+                )
+            if decode_err is not None:
+                raise decode_err
+            failed = [f"rank {i}: {msg}" for i, msg in enumerate(decode_statuses) if msg is not None]
+            raise RuntimeError(
+                "Humming MegaMoE decode runner creation failed on peer EP rank(s): "
+                + "; ".join(failed)
+            )
+
+        # Phase 2b: create collective prefill runner after every rank committed
+        # decode. On failure, release any local prefill runner non-collectively
+        # first, then symmetrically close the mutually-created decode runner.
+        prefill_runner = None
+        prefill_err: BaseException | None = None
+        try:
             prefill_runner = provider.build_megamoe_runner(
                 role="prefill", capacity=prefill_cap, **common
             )
         except BaseException as exc:
-            runner_err = exc
+            prefill_err = exc
 
-        runner_statuses = _sync_ep_error(runner_err, "runner")
-        if any(status is not None for status in runner_statuses):
-            # All ranks agree on rollback -> collective close matches symmetrically
-            # across the EP group (skipped if an earlier layer already committed).
+        prefill_statuses = _sync_ep_error(prefill_err)
+        if any(status is not None for status in prefill_statuses):
             if not has_committed_layers:
-                HcuHummingChannelW4A8MoEMethod.close_megamoe(group=device_group)
-            if runner_err is not None:
-                raise runner_err
-            failed = [f"rank {i}: {msg}" for i, msg in enumerate(runner_statuses) if msg is not None]
+                try:
+                    if prefill_runner is not None:
+                        HcuHummingChannelW4A8MoEMethod.close_megamoe(
+                            group=device_group, role="prefill", collective=False
+                        )
+                finally:
+                    HcuHummingChannelW4A8MoEMethod.close_megamoe(
+                        group=device_group, role="decode", collective=True
+                    )
+            if prefill_err is not None:
+                raise prefill_err
+            failed = [f"rank {i}: {msg}" for i, msg in enumerate(prefill_statuses) if msg is not None]
             raise RuntimeError(
-                "Humming MegaMoE runner creation failed on peer EP rank(s): "
+                "Humming MegaMoE prefill runner creation failed on peer EP rank(s): "
                 + "; ".join(failed)
             )
         ep_group._hcu_humming_megamoe_committed = True
@@ -802,7 +871,12 @@ class HcuHummingChannelW4A8MoEMethod(FusedMoEMethodBase):
             self.packed.state = "converting"
 
         if supports_humming_megamoe(self.moe, layer):
-            self._setup_megamoe(layer)
+            try:
+                self._setup_megamoe(layer)
+            except BaseException:
+                if self.packed is not None and not self._megamoe_active:
+                    self.packed.state = "loaded"
+                raise
             if self.packed is not None:
                 self.packed.state = "ready"
             return
@@ -909,6 +983,16 @@ class HcuHummingChannelW4A8MoEMethod(FusedMoEMethodBase):
                 raise ValueError(
                     "Humming MegaMoE does not support apply_router_weight_on_input=True"
                 )
+            if shared_experts is not None:
+                if not (
+                    isinstance(shared_experts, SharedExperts)
+                    and not getattr(
+                        shared_experts, "_mk_can_overlap_shared_experts", lambda: True
+                    )()
+                ):
+                    raise ValueError(
+                        "Humming MegaMoE apply() does not execute or overlap shared_experts"
+                    )
             assert self._megamoe_experts is not None
             # Dispatch through the native MegaMoE runner directly rather than
             # `FusedMoEKernelModularImpl._fused_experts`, because Core skips

@@ -92,7 +92,7 @@ class HcuDSV4SlimQuantConfig(SlimQuantConfig):
 
                 if supports_humming_w4a8_moe(None, layer.moe_config):
                     return HcuHummingChannelW4A8MoEMethod.from_slimquant(
-                        layer.moe_config, prefix
+                        layer.moe_config, prefix, quant_config=self
                     )
             return HcuDSV4SlimQuantMoEMethod(layer.moe_config, config)
         if isinstance(layer, LinearBase):
