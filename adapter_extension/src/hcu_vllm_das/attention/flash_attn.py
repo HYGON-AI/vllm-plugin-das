@@ -23,14 +23,19 @@ if TYPE_CHECKING:
 _FA4_ONLY_ARGUMENTS = ("dynamic_causal", "mask_mod", "aux_tensors")
 _E5M2_KV_CACHE_DTYPE = "fp8_e5m2"
 _E4M3_KV_CACHE_DTYPE = "fp8_e4m3"
-_ENCODER_KV_ERROR = "encoder-only attention does not support quantized KV"
+_ENCODER_KV_ERROR = "encoder attention does not support quantized KV"
 _KERNEL_BLOCK_SIZE = 64
+_VARLEN_KV_TILE = 256
 # DTK FlashAttention fixes the total gathered KV workspace at this size in a graph.
 _CAPTURE_GATHER_KV_TOKENS = 16384
 
 
-def _unsupported_encoder_kv(attn_type: str, kv_cache_dtype: str | None) -> bool:
-    return attn_type == "encoder_only" and kv_cache_dtype in (
+def _attn_type_value(attn_type: Any) -> str:
+    return getattr(attn_type, "value", attn_type)
+
+
+def _unsupported_encoder_kv(attn_type: Any, kv_cache_dtype: str | None) -> bool:
+    return _attn_type_value(attn_type) in ("encoder", "encoder_only") and kv_cache_dtype in (
         _E5M2_KV_CACHE_DTYPE, _E4M3_KV_CACHE_DTYPE
     )
 
@@ -83,12 +88,97 @@ def _layout_name(layout: KVCacheLayout) -> str:
     return getattr(layout, "name", str(layout))
 
 
+def _has_core_tensor_descales(kwargs: dict[str, Any]) -> bool:
+    """Recognize scalar storage without reading scale values or synchronizing."""
+    query, key = kwargs["q"], kwargs["k"]
+    batch = kwargs["cu_seqlens_q"].shape[0] - 1
+    kv_heads = key.shape[1] if kwargs["layout"] == "bhsd" else key.shape[2]
+    if batch < 1 or query.shape[1] % kv_heads or query.stride(-1) != 1:
+        return False
+    for name in ("k_descale", "v_descale"):
+        scale = kwargs.get(name)
+        if (not isinstance(scale, torch.Tensor) or scale.device != query.device
+                or scale.dtype != torch.float32):
+            return False
+        if scale.numel() != 1 and not (
+            scale.shape == (batch, kv_heads)
+            and all(size <= 1 or stride == 0 for size, stride in zip(scale.shape, scale.stride()))
+        ):
+            return False
+    return True
+
+
+def _triton_softcap_attention(**kwargs: Any) -> torch.Tensor:
+    """Use Core's softcap/window implementation over existing paged views."""
+    if kwargs.get("return_softmax_lse") or kwargs.get("return_attn_probs"):
+        raise NotImplementedError("Core softcap path does not return attention statistics")
+    if kwargs.get("q_descale") is not None:
+        raise ValueError("Core softcap path requires unquantized queries")
+    from vllm.v1.attention.ops.triton_unified_attention import unified_attention
+
+    key, value = kwargs["k"], kwargs["v"]
+    if kwargs["layout"] == "bhsd":
+        key, value = key.transpose(1, 2), value.transpose(1, 2)
+    quantization: dict[str, Any] = {}
+    if any(kwargs.get(name) is not None for name in ("k_descale", "v_descale")):
+        if not _has_core_tensor_descales(kwargs):
+            raise ValueError("Core softcap path requires scalar or broadcast layer descales")
+        if (kwargs["q"].dtype not in (torch.bfloat16, torch.float16)
+                or key.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2)
+                or value.dtype != key.dtype):
+            raise ValueError("Core scaled softcap requires BF16/FP16 queries and typed FP8 KV")
+        from vllm.v1.kv_cache_interface import KVQuantMode
+
+        # Core's per-tensor mode rounds dequantized KV to Q's dtype before QK.
+        # Its token/head mode scales scores in FP32 and weights before PV.
+        # Zero-stride views reuse the scalar device storage without extra
+        # allocation or host reads, including during HIP Graph replay.
+        quantization.update(
+            kv_quant_mode=KVQuantMode.FP8_PER_TOKEN_HEAD,
+            k_scale_cache=kwargs["k_descale"].as_strided(key.shape[:3], (0, 0, 0)),
+            v_scale_cache=kwargs["v_descale"].as_strided(value.shape[:3], (0, 0, 0)),
+        )
+    output = kwargs.get("out")
+    if output is None:
+        output = torch.empty_like(kwargs["q"])
+    scale = kwargs.get("softmax_scale")
+    unified_attention(
+        q=kwargs["q"],
+        k=key,
+        v=value,
+        out=output,
+        cu_seqlens_q=kwargs["cu_seqlens_q"],
+        max_seqlen_q=kwargs["max_seqlen_q"],
+        seqused_k=kwargs["seqused_k"],
+        max_seqlen_k=kwargs["max_seqlen_k"],
+        softmax_scale=kwargs["q"].shape[-1] ** -0.5 if scale is None else scale,
+        causal=kwargs.get("causal", False),
+        window_size=kwargs.get("window_size") or (-1, -1),
+        block_table=kwargs["block_table"],
+        softcap=kwargs.get("softcap") or 0.0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        alibi_slopes=kwargs.get("alibi_slopes"),
+        **quantization,
+    )
+    return output
+
+
 def _e5m2_byte_view(tensor: torch.Tensor) -> torch.Tensor:
     if tensor.element_size() != 1:
         raise ValueError("HCU E5M2 FlashAttention requires one-byte K/V storage")
     if tensor.dtype == torch.float8_e5m2:
         return tensor
     return tensor.view(torch.float8_e5m2)
+
+
+def _e4m3_cache_view(tensor: torch.Tensor) -> torch.Tensor:
+    if tensor.element_size() != 1:
+        raise ValueError("HCU E4M3 requires one-byte K/V storage")
+    if tensor.dtype == torch.float8_e4m3fn:
+        return tensor
+    return tensor.view(torch.float8_e4m3fn)
 
 
 def _capturing_on_device(key: torch.Tensor) -> bool:
@@ -145,7 +235,7 @@ def _run_paged_graph(kwargs: dict[str, Any]) -> torch.Tensor:
         causal=kwargs["causal"],
         window_size=kwargs.get("window_size", (-1, -1)),
         block_table=kwargs["block_table"],
-        softcap=kwargs.get("softcap", 0.0),
+        softcap=kwargs.get("softcap") or 0.0,
         alibi_slopes=kwargs.get("alibi_slopes"),
         q_descale=kwargs.get("q_descale"),
         k_descale=kwargs.get("k_descale"),
@@ -240,6 +330,7 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
     """Own the vendor call and cache ABI without replacing Core internals."""
 
     supports_dcp = False
+    sliding_window: tuple[int, int] = (-1, -1)
 
     def __init__(
         self,
@@ -255,10 +346,17 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
         kv_sharing_target_layer_name: str | None = None,
         sinks: torch.Tensor | None = None,
     ) -> None:
-        if (not HcuFlashAttentionBackend.supports_attn_type(attn_type)
-                or sliding_window is not None or sinks is not None):
-            raise NotImplementedError("HCU Flash requires full decoder or encoder-only attention")
-        if _unsupported_encoder_kv(attn_type, kv_cache_dtype):
+        attn_type_value = _attn_type_value(attn_type)
+        if attn_type_value not in ("decoder", "encoder", "encoder_only"):
+            raise NotImplementedError("HCU Flash supports decoder and encoder-only attention")
+        if sinks is not None:
+            raise NotImplementedError("HCU Flash does not support attention sinks")
+        if sliding_window is not None:
+            if attn_type_value != "decoder":
+                raise NotImplementedError("HCU Flash sliding window supports decoder attention only")
+            if type(sliding_window) is not int or sliding_window <= 0:
+                raise ValueError("HCU Flash requires a positive integer sliding window")
+        if _unsupported_encoder_kv(attn_type_value, kv_cache_dtype):
             raise NotImplementedError(_ENCODER_KV_ERROR)
         if self.dcp_world_size != 1 or self.pcp_world_size != 1:
             raise NotImplementedError("HCU Flash does not support context parallelism")
@@ -273,7 +371,7 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
         self.head_size = head_size
         self.scale = scale
         self.kv_cache_dtype = kv_cache_dtype
-        self.attn_type = attn_type
+        self.attn_type = attn_type_value
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
         self.alibi_slopes = (
             torch.tensor(alibi_slopes, dtype=torch.float32, device="cuda")
@@ -281,6 +379,11 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
             else None
         )
         self.logits_soft_cap = 0.0 if logits_soft_cap is None else logits_soft_cap
+        # Match Core's causal convention: the current token counts in the
+        # requested window, so a window of one sees no preceding tokens.
+        self.sliding_window = (
+            (-1, -1) if sliding_window is None else (sliding_window - 1, 0)
+        )
         # Both vendor paths consume unquantized BF16/FP16 Q. Keep the public
         # base's fusion support disabled: native fused writers use another ABI.
         self.supports_quant_query_input = False
@@ -313,27 +416,17 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
         if attn_metadata is None:
             return output.fill_(0)
         if (
-            (self.attn_type == "decoder" and attn_metadata.causal is not True)
-            or attn_metadata.mm_prefix_query_range_tensor is not None
+            attn_metadata.mm_prefix_query_range_tensor is not None
             or attn_metadata.rswa_prefix_lens is not None
             or attn_metadata.dcp_context_kv_lens is not None
         ):
             raise NotImplementedError("unsupported HCU Flash attention metadata")
+        if self.attn_type in ("encoder", "encoder_only"):
+            return self._forward_encoder(query, key, value, attn_metadata, output)
+        if attn_metadata.causal is not True:
+            raise NotImplementedError("unsupported HCU Flash attention metadata")
         tokens = attn_metadata.num_actual_tokens
         if tokens == 0:
-            return output
-        if self.attn_type == "encoder_only":
-            # Core encoder-only attention uses packed Q/K/V and identical
-            # sequence boundaries for both sides, without paging or KV writes.
-            starts = attn_metadata.query_start_loc
-            length = attn_metadata.max_query_len
-            _run_vendor_varlen(
-                q=query[:tokens], k=key[:tokens], v=value[:tokens], out=output[:tokens],
-                cu_seqlens_q=starts, cu_seqlens_k=starts,
-                max_seqlen_q=length, max_seqlen_k=length,
-                softmax_scale=self.scale, causal=False,
-                alibi_slopes=self.alibi_slopes, softcap=self.logits_soft_cap,
-            )
             return output
         key_cache, value_cache = self._get_kv_cache_views(kv_cache)
         descale_shape = (attn_metadata.query_start_loc.shape[0] - 1, self.num_kv_heads)
@@ -349,6 +442,7 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
             and query.dtype in (torch.bfloat16, torch.float16)
             and self.alibi_slopes is None
             and self.logits_soft_cap == 0
+            and self.sliding_window == (-1, -1)
         ):
             # Use the same cache views for both segments, including shared KV.
             # The existing dispatcher owns PA remapping and short-prefill guards.
@@ -387,7 +481,7 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
             softmax_scale=self.scale,
             causal=True,
             alibi_slopes=self.alibi_slopes,
-            window_size=(-1, -1),
+            window_size=self.sliding_window,
             softcap=self.logits_soft_cap,
             q_descale=None,
             k_descale=layer._k_scale.expand(descale_shape) if uses_fp8 else None,
@@ -426,6 +520,64 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
             return key_cache.transpose(1, 2), value_cache.transpose(1, 2)
         return key_cache, value_cache
 
+    def _forward_encoder(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: FlashAttentionMetadata,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        tokens = attn_metadata.num_actual_tokens
+        if tokens == 0:
+            return output
+        if not 0 < tokens <= min(x.shape[0] for x in (query, key, value, output)):
+            raise ValueError("Invalid encoder token count for Q/K/V or output buffer")
+        query_start_loc = attn_metadata.query_start_loc
+        max_seqlen = attn_metadata.max_query_len
+        # The final tile starts relative to the last sequence, not the batch.
+        # Its masked V lanes must be initialized even for a one-token tail.
+        # Keep logical lengths on device for changed-length graph replay.
+        unused = torch.arange(tokens, device=key.device) >= query_start_loc[-1]
+
+        def padded_kv(source: torch.Tensor) -> torch.Tensor:
+            scratch = source.new_empty(
+                (tokens + _VARLEN_KV_TILE - 1, *source.shape[1:])
+            )
+            scratch[:tokens].copy_(source[:tokens])
+            scratch[:tokens].masked_fill_(unused[:, None, None], 0)
+            scratch[tokens:].zero_()
+            return scratch
+
+        out = output[:tokens]
+        native_out = out if out.is_contiguous() else torch.empty_like(
+            out, memory_format=torch.contiguous_format
+        )
+        result = _run_vendor_varlen(
+            q=query[:tokens].contiguous(),
+            k=padded_kv(key),
+            v=padded_kv(value),
+            out=native_out,
+            cu_seqlens_q=query_start_loc,
+            cu_seqlens_k=query_start_loc,
+            max_seqlen_q=max_seqlen,
+            max_seqlen_k=max_seqlen,
+            softmax_scale=self.scale,
+            causal=False,
+            alibi_slopes=self.alibi_slopes,
+            window_size=(-1, -1),
+            softcap=self.logits_soft_cap,
+            fa_version=self.vllm_flash_attn_version,
+            layout="bshd",
+            num_splits=1,
+        )
+        produced = result[0] if isinstance(result, tuple) else result
+        if produced is None:
+            produced = native_out
+        if produced is not out:
+            out.copy_(produced)
+        return output
+
     def do_kv_cache_update(
         self,
         layer: torch.nn.Module,
@@ -434,12 +586,17 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
         kv_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
     ) -> None:
-        if self.attn_type == "encoder_only":
+        if self.attn_type in ("encoder", "encoder_only"):
             return
         key_cache, value_cache = self._get_kv_cache_write_views(kv_cache)
         if self.kv_cache_dtype != _E5M2_KV_CACHE_DTYPE:
             from vllm._custom_ops import reshape_and_cache_flash
 
+            if self.kv_cache_dtype == _E4M3_KV_CACHE_DTYPE and key.dtype == torch.float16:
+                # The native half specialization rounds x/scale back to half
+                # before converting to FP8. Use its FP32 input specialization
+                # to avoid that extra rounding while keeping native scatter.
+                key, value = key.float(), value.float()
             reshape_and_cache_flash(
                 key,
                 value,
@@ -475,6 +632,27 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
                 raise NotImplementedError(
                     f"HCU FlashAttention FA2 does not support {name}"
                 )
+        if ((kwargs.get("softcap") or 0.0) > 0
+                or kwargs.get("window_size", (-1, -1)) != (-1, -1)):
+            # Preserve both softcap and the exact causal window via official
+            # Core Triton attention over the same paged cache views.
+            kwargs["layout"] = (
+                "bhsd" if self.kv_cache_layout == KVCacheLayout.LBHNC else "bshd"
+            )
+            if self.kv_cache_dtype in (_E5M2_KV_CACHE_DTYPE, _E4M3_KV_CACHE_DTYPE):
+                cache_view = (
+                    _e4m3_cache_view
+                    if self.kv_cache_dtype == _E4M3_KV_CACHE_DTYPE
+                    else _e5m2_byte_view
+                )
+                kwargs["k"] = cache_view(kwargs["k"])
+                kwargs["v"] = cache_view(kwargs["v"])
+                if _has_core_tensor_descales(kwargs):
+                    return _triton_softcap_attention(**kwargs)
+                from hcu_vllm_das.attention.e5m2_scales import run_e5m2_attention
+
+                return run_e5m2_attention(_triton_softcap_attention, kwargs)
+            return _triton_softcap_attention(**kwargs)
         if (allow_gather and getattr(self, "_prefill_gather_enabled", False)
                 and self.kv_cache_dtype != _E5M2_KV_CACHE_DTYPE):
             from hcu_vllm_das.attention import prefill_gather
@@ -550,9 +728,7 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
             from hcu_vllm_das.attention.e4m3_attention import run_e4m3_attention
 
             for name in ("k", "v"):
-                if kwargs[name].element_size() != 1:
-                    raise ValueError("HCU E4M3 requires one-byte K/V storage")
-                kwargs[name] = kwargs[name].view(torch.float8_e4m3fn)
+                kwargs[name] = _e4m3_cache_view(kwargs[name])
             return run_e4m3_attention(_run_vendor_varlen, kwargs)
         if (
             self.kv_cache_dtype == _E5M2_KV_CACHE_DTYPE
@@ -614,7 +790,7 @@ class HcuFlashAttentionBackend(FlashAttentionBackend):
         device_capability: Any,
     ) -> str | None:
         if use_mla or has_sink or use_sparse or use_mm_prefix:
-            return "HCU Flash supports ordinary full decoder attention only"
+            return "HCU Flash supports ordinary decoder or encoder attention only"
         return None
 
     @classmethod
@@ -639,11 +815,11 @@ class HcuFlashAttentionBackend(FlashAttentionBackend):
 
     @classmethod
     def supports_attn_type(cls, attn_type: str) -> bool:
-        return attn_type in ("decoder", "encoder_only")
+        return _attn_type_value(attn_type) in ("decoder", "encoder", "encoder_only")
 
     @classmethod
     def supports_sliding_window(cls) -> bool:
-        return False
+        return True
 
     @classmethod
     def supports_non_causal(cls) -> bool:

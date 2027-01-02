@@ -24,9 +24,13 @@ def _scale_rows(
     dest_token_stride: tl.constexpr, dest_head_stride: tl.constexpr,
     scale_batch_stride: tl.constexpr, scale_head_stride: tl.constexpr,
     BATCH: tl.constexpr, HEADS: tl.constexpr, GROUPS: tl.constexpr,
-    DIM: tl.constexpr, TILE: tl.constexpr,
+    DIM: tl.constexpr, TILE: tl.constexpr, MASK_PADDING: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
+    if MASK_PADDING:
+        # Every lane in this program belongs to the same output row.
+        if token >= tl.load(cu_lens + BATCH):
+            return
     offsets = tl.program_id(1) * TILE + tl.arange(0, TILE)
     head, component = offsets // DIM, offsets % DIM
     # Find the rightmost sequence start, including empty ragged sequences.
@@ -81,14 +85,15 @@ def run_e5m2_attention(vendor: Callable[..., Any], kwargs: dict[str, Any]) -> An
             _scale_strides(scale, batch, kv_heads)
         scales.append(scale)
 
-    def multiply(source: torch.Tensor, destination: torch.Tensor, scale: torch.Tensor):
+    def multiply(source: torch.Tensor, destination: torch.Tensor, scale: torch.Tensor,
+                 *, mask_padding: bool = False):
         _scale_rows[(tokens, triton.cdiv(heads * dimension, 1024))](
-            source, destination, scale, kwargs["cu_seqlens_q"],
+            source, destination, scale, kwargs["cu_seqlens_q"].contiguous(),
             source.stride(0), source.stride(1),
             destination.stride(0), destination.stride(1),
             *_scale_strides(scale, batch, kv_heads),
             BATCH=batch, HEADS=heads, GROUPS=heads // kv_heads,
-            DIM=dimension, TILE=1024,
+            DIM=dimension, TILE=1024, MASK_PADDING=mask_padding,
         )
 
     arguments = dict(kwargs)
@@ -102,5 +107,11 @@ def run_e5m2_attention(vendor: Callable[..., Any], kwargs: dict[str, Any]) -> An
     if scales[1] is not None:
         if output.shape != query.shape or output.stride(-1) != 1:
             raise ValueError("HCU E5M2 attention received an incompatible output")
-        multiply(output, output, scales[1])
+        # E4M3 and E5M2 replay can shrink the valid prefix at any captured capacity.
+        multiply(
+            output,
+            output,
+            scales[1],
+            mask_padding=key.dtype in (torch.float8_e4m3fn, torch.float8_e5m2),
+        )
     return result

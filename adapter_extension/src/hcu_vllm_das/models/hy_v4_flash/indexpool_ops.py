@@ -171,42 +171,50 @@ def select_groups(logits, upper, budget):
 
 
 @triton.jit
-def _scatter_rows(
-    Dst,
-    Src,
-    Offsets,
-    SRC_STRIDE: tl.constexpr,
-    WIDTH: tl.constexpr,
-    BLOCK: tl.constexpr,
+def _write_pool_rows(
+    Cache, Pages, Owner, Group, Live, Keys, Scales,
+    n_pages, n_requests, n_columns,
+    cache_stride, request_stride, column_stride,
+    owner_stride, group_stride, live_stride, key_stride, key_col_stride, scale_stride,
+    PAGE: tl.constexpr, WIDTH: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    offset = tl.load(Offsets + row)
-    if offset >= 0:
-        columns = tl.arange(0, BLOCK)
-        value = tl.load(Src + row * SRC_STRIDE + columns, columns < WIDTH, 0)
-        tl.store(Dst + offset + columns, value, columns < WIDTH)
+    i = tl.program_id(0)
+    request = tl.load(Owner + i * owner_stride).to(tl.int64)
+    logical = tl.load(Group + i * group_stride).to(tl.int64)
+    live = tl.load(Live + i * live_stride)
+    valid = live & (request >= 0) & (request < n_requests) & (logical >= 0)
+    column = logical // PAGE
+    valid = valid & (column < n_columns)
+    page = tl.load(
+        Pages + request * request_stride + column * column_stride,
+        mask=valid, other=-1,
+    ).to(tl.int64)
+    if valid & (page >= 0) & (page < n_pages):
+        # A page is laid out as all packed keys followed by all four-byte
+        # scales. Cache views may have gaps between physical pages.
+        start = page * cache_stride
+        slot = logical % PAGE
+        lanes = tl.arange(0, WIDTH)
+        data = tl.load(Keys + i * key_stride + lanes * key_col_stride)
+        tl.store(Cache + start + slot * WIDTH + lanes, data)
+        bytes_ = tl.arange(0, 4)
+        bits = tl.load(Scales + i * scale_stride).to(tl.uint32)
+        byte_values = (bits >> (bytes_ * 8)).to(tl.uint8)
+        tl.store(Cache + start + PAGE * WIDTH + slot * 4 + bytes_, byte_values)
 
 
 def write_pool(cache, table, owners, groups, active, quant, scales):
-    page_size = cache.shape[1]
-    columns = (groups // page_size).clamp(0, table.shape[1] - 1)
-    base = table[owners, columns].long() * cache.stride(0)
-    row = groups % page_size
+    """Resolve one page per live group and copy both payloads without conversion."""
     if groups.numel() == 0:
         return
-    _scatter_rows[(groups.numel(),)](
-        cache,
-        quant.view(torch.uint8),
-        torch.where(active, base + row * INDEX_DIM, -1),
-        quant.stride(0),
-        INDEX_DIM,
-        INDEX_DIM,
-    )
-    _scatter_rows[(groups.numel(),)](
-        cache,
-        scales.contiguous().view(torch.uint8),
-        torch.where(active, base + page_size * INDEX_DIM + row * 4, -1),
-        4,
-        4,
-        4,
+    # Preserve the FP32 or MX scale bit pattern, including strided views.
+    scale_bits = scales.view(torch.int32).reshape(-1)
+    _write_pool_rows[(groups.numel(),)](
+        cache, table, owners, groups, active, quant.view(torch.uint8),
+        scale_bits,
+        cache.shape[0], table.shape[0], table.shape[1],
+        cache.stride(0), table.stride(0), table.stride(1),
+        owners.stride(0), groups.stride(0), active.stride(0),
+        quant.stride(0), quant.stride(1), scale_bits.stride(0),
+        PAGE=cache.shape[1], WIDTH=INDEX_DIM, num_warps=1,
     )

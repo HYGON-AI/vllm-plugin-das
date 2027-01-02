@@ -61,11 +61,14 @@ def test_window_layers_preserve_core_flash_cache_policy():
     from hcu_vllm_das.models.hy_v4_flash import attention
     from hcu_vllm_das.models.hy_v4_flash.direct32 import DirectSWA
 
-    assert attention._mla_class(False, 16) is HYV4FlashMLAAttention
+    non_window_cls = attention._mla_class(False, 16)
+    assert issubclass(non_window_cls, HYV4FlashMLAAttention)
+    assert issubclass(non_window_cls, attention._EncodedPcpMlaMixin)
     for heads, expected in ((32, HYV4FlashMLAAttention), (16, DirectSWA)):
         cls = attention._mla_class(True, heads)
-        assert cls is expected
+        assert issubclass(cls, expected)
         assert issubclass(cls, HYV4FlashMLAAttention)
+        assert issubclass(cls, attention._EncodedPcpMlaMixin)
         layer = cls.__new__(cls)
         layer.sliding_window = 128
         layer._check_sliding_window_kv_cache_dtype("fp8_ds_mla", "fp8_ds_mla")

@@ -264,8 +264,10 @@ def test_forward_rejects_fused_output_quantization(monkeypatch, argument):
 @pytest.mark.parametrize(
     "kwargs",
     (
-        {"attn_type": "encoder"},
-        {"sliding_window": 128},
+        {"attn_type": "encoder_decoder"},
+        {"sliding_window": 0},
+        {"sliding_window": True},
+        {"attn_type": "encoder_only", "sliding_window": 64},
         {"sinks": torch.empty(4)},
         {"kv_cache_dtype": "fp8_e4m3fnuz"},
         {"head_size": 96},
@@ -300,7 +302,7 @@ def test_encoder_only_runs_bidirectional_varlen_without_kv_cache(monkeypatch):
 
     def varlen(**args):
         calls.append(args)
-        args["out"].copy_(args["v"])
+        args["out"].copy_(args["v"][: args["out"].shape[0]])
         return args["out"]
 
     monkeypatch.setattr(flash, "_vendor_varlen_func", lambda: varlen)
@@ -316,8 +318,11 @@ def test_encoder_only_runs_bidirectional_varlen_without_kv_cache(monkeypatch):
     assert call["cu_seqlens_q"] is call["cu_seqlens_k"] is meta.query_start_loc
     assert call["max_seqlen_q"] == call["max_seqlen_k"] == 3
     assert call["softmax_scale"] == impl.scale
-    for name, tensor in zip(("q", "k", "v"), (q, k, v)):
-        assert torch.equal(call[name], tensor[:5])
+    assert torch.equal(call["q"], q[:5])
+    for name, tensor in zip(("k", "v"), (k, v)):
+        assert call[name].shape[0] == 5 + flash._VARLEN_KV_TILE - 1
+        assert torch.equal(call[name][:5], tensor[:5])
+        assert (call[name][5:] == 0).all()
     assert torch.equal(out[:5], v[:5]) and (out[5] == -99).all()
 
 
@@ -526,8 +531,9 @@ def test_backend_selects_fa2_dual_layout_and_64_token_pages(monkeypatch):
     assert flash.HcuFlashAttentionBackend.supports_sink() is False
     assert flash.HcuFlashAttentionBackend.supports_rswa() is False
     assert flash.HcuFlashAttentionBackend.supports_attn_type("decoder") is True
-    assert flash.HcuFlashAttentionBackend.supports_attn_type("encoder") is False
-    assert flash.HcuFlashAttentionBackend.supports_sliding_window() is False
+    assert flash.HcuFlashAttentionBackend.supports_attn_type("encoder") is True
+    assert flash.HcuFlashAttentionBackend.supports_attn_type("encoder_decoder") is False
+    assert flash.HcuFlashAttentionBackend.supports_sliding_window() is True
     assert flash.HcuFlashAttentionBackend.supports_non_causal() is False
     assert flash.HcuFlashAttentionBackend.supports_batch_invariance() is False
 
@@ -1353,6 +1359,12 @@ def test_gather_reuses_only_this_batch_and_row_range(monkeypatch, split, pure):
 @pytest.mark.parametrize("case", ["softcap", "alibi", "large_page", "mixed_layers", "oversized"])
 def test_gather_only_builds_offsets_for_ranges_used_by_layers(monkeypatch, case):
     flash, builder, gathered = _gather_builder_and_calls(monkeypatch, split=True)
+    triton_calls = []
+    monkeypatch.setattr(
+        flash,
+        "_triton_softcap_attention",
+        lambda **kw: (triton_calls.append(kw), kw["out"])[1],
+    )
     common = _mixed_batch([0, 1, 4, 7])
     if case == "oversized":
         # A suffix would fit, but no layer can split or gather the full batch.
@@ -1363,15 +1375,18 @@ def test_gather_only_builds_offsets_for_ranges_used_by_layers(monkeypatch, case)
     cache = torch.zeros(6, 2, page, 512, dtype=torch.bfloat16)
     q = torch.zeros(7, 4, 256, dtype=cache.dtype)
     first, second = [make_impl(flash, head_size=256, num_kv_heads=2) for _ in range(2)]
-    if case == "alibi":
+    if case in ("alibi", "oversized"):
         first.alibi_slopes = torch.ones(4)
-    elif case != "large_page":
+    elif case in ("softcap", "mixed_layers"):
         first.logits_soft_cap = 1.0
     layers = [first]
-    expected = [] if case == "oversized" else [[0, 65, 131, 198]]
-    if case == "mixed_layers":
+    if case in ("oversized", "softcap"):
+        expected = []
+    elif case == "mixed_layers":
         layers.append(second)
-        expected.append([0, 66, 133])
+        expected = [[0, 66, 133]]
+    else:
+        expected = [[0, 65, 131, 198]]
     repeats = 10 // len(layers)
     with patch.object(torch, "cumsum", wraps=torch.cumsum) as cumsum:
         meta = builder.build(0, common)
@@ -1380,6 +1395,9 @@ def test_gather_only_builds_offsets_for_ranges_used_by_layers(monkeypatch, case)
             layer.forward(None, q, None, None, cache, meta, torch.empty_like(q))
         assert cumsum.call_count == len(expected)
     assert [cu.tolist() for cu in gathered] == expected * repeats
+    if case in ("softcap", "mixed_layers"):
+        assert len(triton_calls) == repeats
+        assert all(call["softcap"] == 1.0 for call in triton_calls)
 
 
 @pytest.mark.parametrize("case", ["capture", "fast", "prefix", "spec", "fp8", "decode", "capacity"])
@@ -1582,6 +1600,6 @@ def test_validate_encoder_kv_matches_constructor(monkeypatch, dtype, kind, posit
             use_per_head_quant_scales=False, device_capability=None, attn_type=kind)
     assert reasons[0] == "native reason"
     if kind == "encoder_only" and dtype.startswith("fp8"):
-        assert any("encoder-only" in reason for reason in reasons)
+        assert any("encoder" in reason for reason in reasons)
     else:
         assert reasons == ["native reason"]

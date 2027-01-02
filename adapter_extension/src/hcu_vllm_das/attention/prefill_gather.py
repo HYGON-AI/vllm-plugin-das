@@ -12,6 +12,24 @@ import torch
 from hcu_vllm_das.attention.dense_varlen import run_dense_varlen
 
 _MAX_CAPACITY = 262144
+_PACKED_WIDTH_512 = 512
+_PADDED_STRIDE_544 = 544
+
+
+def _alloc_gather_buffer(
+    capacity: int, kv_heads: int, head_dim: int, *, device: torch.device, dtype: torch.dtype
+) -> torch.Tensor:
+    """Pad 512-element BF16/FP16 rows (e.g. 2x256) to stride 544 to avoid bank conflicts."""
+    from hcu_vllm_das.environment import optional_custom_ops_allowed
+
+    if (
+        optional_custom_ops_allowed()
+        and kv_heads * head_dim == _PACKED_WIDTH_512
+        and dtype in (torch.bfloat16, torch.float16)
+    ):
+        raw = torch.zeros((capacity, _PADDED_STRIDE_544), device=device, dtype=dtype)
+        return raw[:, :_PACKED_WIDTH_512].view(capacity, kv_heads, head_dim)
+    return torch.zeros((capacity, kv_heads, head_dim), device=device, dtype=dtype)
 
 
 def prepare() -> None:
@@ -90,8 +108,8 @@ def run(
         # Tiles start at each row's packed offset, not a multiple of 256.
         # Any row's final tile ends at most 255 tokens past the total.
         capacity = min(capacity, total_k_bound + 255)
-    gathered_k = torch.zeros((capacity, k.shape[2], k.shape[3]), device=k.device, dtype=k.dtype)
-    gathered_v = torch.zeros_like(gathered_k)
+    gathered_k = _alloc_gather_buffer(capacity, k.shape[2], k.shape[3], device=k.device, dtype=k.dtype)
+    gathered_v = _alloc_gather_buffer(capacity, k.shape[2], k.shape[3], device=k.device, dtype=k.dtype)
     cuk = _kv_offsets(cuq, kwargs["seqused_k"], offsets)
     # Each head slice has a contiguous page/content plane. The official C++
     # helper retains actual page and destination token strides.

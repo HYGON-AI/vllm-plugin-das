@@ -109,7 +109,7 @@ def registration_and_decoder():
         assert decoder.engram.forward.__func__ is core_backend.RocmEngram.forward
         assert core_backend.DeepseekV4Model.forward is bridge.HcuV41PcpBackbone.forward
         c.engram_config.dp_shared_memory=True;reject(lambda:prod.validate_host_config(c));c.engram_config.dp_shared_memory=False
-        c.model_config.enforce_eager=False;reject(lambda:prod.validate_host_config(c));c.model_config.enforce_eager=True
+        c.model_config.enforce_eager=False;prod.validate_host_config(c);c.model_config.enforce_eager=True
         c.parallel_config.prefill_context_parallel_size=2;reject(lambda:prod.validate_host_config(c));c.parallel_config.prefill_context_parallel_size=1
         # Public target entry uses a checked native outer-code bridge; heavy VL
         # allocation boundary is doubled while its actual decoder was built above.

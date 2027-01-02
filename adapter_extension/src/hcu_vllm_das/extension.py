@@ -252,6 +252,10 @@ def activate_extension(context: ExtensionContext) -> None:
                         _import_module("hcu_vllm_das.models.minimax_m3_kv").install()
                         _import_module("hcu_vllm_das.quantization.mixed_projection").install()
                         _import_module("hcu_vllm_das.quantization.channel_qkv").install()
+                        _import_module("hcu_vllm_das.mla_value_bmm").install()
+                        _import_module("hcu_vllm_das.shared_experts_stream").install()
+                        _import_module("hcu_vllm_das.qwen3_next_qk_rope").install()
+                        _import_module("hcu_vllm_das.skinny_lm_head").install()
                         from .reasoning_registration import install as install_reasoning
 
                         install_reasoning("deepseek_r1")

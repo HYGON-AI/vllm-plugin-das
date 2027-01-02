@@ -458,6 +458,72 @@ def _prepare_prefill_resolver(
     return qwen_mod, hcu_resolve_gdn_prefill_backend
 
 
+
+_CHUNK_PARAM_NAMES = (
+    "q",
+    "k",
+    "v",
+    "g",
+    "beta",
+    "initial_state",
+    "output_final_state",
+    "cu_seqlens",
+    "chunk_indices",
+    "chunk_offsets",
+    "use_qk_l2norm_in_kernel",
+    "core_attn_out",
+    "aiter_prefill_metadata",
+)
+
+
+def _maybe_run_ck_prefill(args, kwargs):
+    """Dispatch real Core 0.36 ChunkGatedDeltaRule prefill tensors to CK GDN."""
+    if len(args) > len(_CHUNK_PARAM_NAMES):
+        return None
+    bound = dict(zip(_CHUNK_PARAM_NAMES, args))
+    for key, value in kwargs.items():
+        if key not in _CHUNK_PARAM_NAMES or key in bound:
+            return None
+        bound[key] = value
+    if any(req not in bound for req in ("q", "k", "v", "g", "beta", "initial_state", "output_final_state")):
+        return None
+    q = bound["q"]
+    if not isinstance(q, torch.Tensor) or not q.is_cuda:
+        return None
+    from .gdn_ck_prefill import try_ck_prefill
+
+    return try_ck_prefill(
+        q,
+        bound["k"],
+        bound["v"],
+        bound["g"],
+        bound["beta"],
+        bound["initial_state"],
+        bool(bound["output_final_state"]),
+        cu_seqlens=bound.get("cu_seqlens"),
+        use_qk_l2norm_in_kernel=bool(bound.get("use_qk_l2norm_in_kernel", True)),
+        core_attn_out=bound.get("core_attn_out"),
+    )
+
+
+def _install_ck_cpu_metadata(importer, plan) -> None:
+    try:
+        gdn_attn_mod = importer("vllm.v1.attention.backends.gdn_attn")
+    except Exception:
+        return
+    builder = getattr(gdn_attn_mod, "GDNAttentionMetadataBuilder", None)
+    if not isinstance(builder, type):
+        return
+    from .gdn_ck_prefill import build_cpu_metadata_wrapper
+
+    wrapper = build_cpu_metadata_wrapper(
+        builder,
+        lambda: gdn_master_enabled() and requested_backend("prefill") == AITER,
+    )
+    if wrapper is not None and getattr(builder, "_build_chunk_metadata", None) is not wrapper:
+        plan.bind(builder, "_build_chunk_metadata", wrapper)
+
+
 def _prepare_chunk_op_oot(
     qwen_mod: ModuleType,
     importer: Callable[[str], object],
@@ -506,6 +572,15 @@ def _prepare_chunk_op_oot(
 
         def forward_native(self, *args, **kwargs):
             with prefill_triton_override(self._hcu_force_triton):
+                if (
+                    not self._hcu_force_triton
+                    and gdn_master_enabled()
+                    and requested_backend("prefill") == AITER
+                    and not torch.compiler.is_compiling()
+                ):
+                    result = _maybe_run_ck_prefill(args, kwargs)
+                    if result is not None:
+                        return result
                 return super().forward_native(*args, **kwargs)
 
     return custom_op_mod, HcuChunkGatedDeltaRule, chunk_op_cls
@@ -571,6 +646,7 @@ def install(
                 )
                 for selector in selectors:
                     selector()
+        _install_ck_cpu_metadata(importer, plan)
         if register_target is not None:
             plan.register(custom_op.op_registry_oot, register_target, oot_cls)
         for name, wrapper in wrappers.items():

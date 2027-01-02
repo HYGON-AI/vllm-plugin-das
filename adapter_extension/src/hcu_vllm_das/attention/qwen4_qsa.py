@@ -22,6 +22,9 @@ from hcu_vllm_das.attention.qwen4_mixed_prefill import (
     MIN_QUERY_LENGTH,
     raw_state_backend,
 )
+from hcu_vllm_das.attention.qwen4_mtp_prefill import (
+    in_first_prefill as _in_mtp_first_prefill,
+)
 
 # Core's QSA imports its model module. Start with the model, as Core's
 # registry does, so both modules finish defining their classes.
@@ -154,11 +157,16 @@ def read_fp8(impl, layer, query, key_cache, value_cache, indices, read_table,
         indices = indices[:, :width]
     attention_query, attention_output = query, output
     kv_heads = key_cache.shape[-2]
-    target_mmac = (
-        getattr(layer, "is_draft_layer", None) is False
-        and kv_heads in (1, 2)
+    mmac_layout = (
+        kv_heads in (1, 2)
         and key_cache.shape[-1] == 256
         and query.shape[1:] == (8 * kv_heads, 256)
+    )
+    target_mmac = getattr(layer, "is_draft_layer", None) is False and mmac_layout
+    prefill_mmac = target_mmac or (
+        getattr(layer, "is_draft_layer", None) is True
+        and _in_mtp_first_prefill()
+        and mmac_layout
     )
     start = 0
     use_mmac = False
@@ -167,7 +175,7 @@ def read_fp8(impl, layer, query, key_cache, value_cache, indices, read_table,
         and n >= MIN_QUERY_LENGTH
         and row_offset + n == total
         and getattr(attn_metadata, "max_query_len", 0) >= MIN_QUERY_LENGTH
-        and target_mmac
+        and prefill_mmac
     ):
         if raw is None:
             raw = _prefill_metadata(layer, attn_metadata)

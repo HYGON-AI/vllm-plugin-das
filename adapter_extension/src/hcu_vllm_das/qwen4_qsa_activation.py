@@ -14,17 +14,23 @@ def activate(context):
 
     # v0.36 owns GDN ReplaySSM admission, state layout and speculative
     # decoding. The 0.33 fallback would clear use_replayssm and reject DP.
+    from .attention.qwen4_mtp_prefill import install as install_mtp_prefill
     from .attention.qwen4_qsa import install
     from .attention.qwen4_qsa_bf16 import install as install_bf16_reader
+    from .moe.qwen4_shared_activation import install_qwen4_shared_activation
     from .moe.qwen4_softmax import install_qwen4_packed_dp_router
+    from .qwen4.hc_combine_norm import install as install_hc_combine_norm
     from .qwen4.mtp_checkpoint import install as install_mtp_checkpoint
     from .qwen4_mtp_local_argmax import install as install_mtp_local_argmax
 
     install()
     install_bf16_reader()
     install_qwen4_packed_dp_router()
+    install_qwen4_shared_activation()
     install_mtp_local_argmax()
+    install_mtp_prefill()
     install_mtp_checkpoint()
+    install_hc_combine_norm()
 
 
 def extension_spec():

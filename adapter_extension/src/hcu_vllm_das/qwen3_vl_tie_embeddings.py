@@ -24,7 +24,7 @@ from importlib.abc import MetaPathFinder
 from threading import RLock
 from types import ModuleType
 
-from .environment import vision_pos_embed_reuse_enabled
+from .environment import optional_custom_ops_allowed, vision_pos_embed_reuse_enabled
 
 DENSE_MODULE = "vllm.model_executor.models.qwen3_vl"
 MOE_MODULE = "vllm.model_executor.models.qwen3_vl_moe"
@@ -145,6 +145,10 @@ def _publish(module: ModuleType) -> None:
         from .qwen3_vl_pos_embed import install
 
         install(module)
+    if module.__name__ == DENSE_MODULE and optional_custom_ops_allowed():
+        from .qwen_vision_rotary import install as install_vision_rotary
+
+        install_vision_rotary(module)
     _publication[module.__name__] = constructors
 
 
