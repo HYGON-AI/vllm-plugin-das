@@ -182,8 +182,8 @@ def _make_fake_megamoe_provider():
             return _run
 
         @staticmethod
-        def close_megamoe_runners():
-            closed.append(True)
+        def close_megamoe_runners(*, group=None, role=None, collective=True):
+            closed.append((group, role, collective))
 
     return FakeProvider, packed_calls, runner_calls, forward_calls, closed
 
@@ -432,7 +432,7 @@ def test_humming_megamoe_ct_and_slimquant_unified_and_internal_kernel(monkeypatc
     assert list(layer_sq.parameters()) == []
 
     mod.HcuHummingChannelW4A8MoEMethod.close_megamoe()
-    assert closed == [True]
+    assert closed == [(None, None, True)]
 
 
 def test_humming_megamoe_keeps_raw_weights_on_setup_failure(monkeypatch):
@@ -1081,3 +1081,17 @@ def test_humming_megamoe_two_phase_pack_sync_and_group_close_isolation(monkeypat
     with pytest.raises(TypeError, match="internal handle close failure in A"):
         mod.HcuHummingChannelW4A8MoEMethod.close_megamoe(group="group_A")
     assert closed == [("group_A", None, True)]
+
+    # 4. Incompatible provider lacking `role` parameter MUST be rejected both by
+    #    supports_humming_megamoe() and by role-scoped close_megamoe() without
+    #    silently widening the cleanup scope.
+    partial_calls = []
+    FakeProvider.close_megamoe_runners = staticmethod(
+        lambda *, group=None, collective=True: partial_calls.append((group, collective))
+    )
+    assert mod.supports_humming_megamoe(moe, layer) is False
+    with pytest.raises(RuntimeError, match="requested cleanup scope"):
+        mod.HcuHummingChannelW4A8MoEMethod.close_megamoe(
+            group="ep_dev_sync2", role="prefill", collective=False
+        )
+    assert partial_calls == []

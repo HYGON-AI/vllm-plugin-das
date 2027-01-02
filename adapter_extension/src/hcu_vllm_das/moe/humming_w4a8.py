@@ -256,6 +256,27 @@ def supports_humming_w4a8_moe(scheme, moe: FusedMoEConfig) -> bool:
     return True
 
 
+def _close_megamoe_supports_scope(
+    fn,
+    *,
+    require_group: bool = False,
+    require_role: bool = False,
+    require_collective: bool = False,
+) -> bool:
+    import inspect
+
+    params = inspect.signature(fn).parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    if require_group and "group" not in params:
+        return False
+    if require_role and "role" not in params:
+        return False
+    if require_collective and "collective" not in params:
+        return False
+    return True
+
+
 def supports_humming_megamoe(
     moe: FusedMoEConfig, layer: torch.nn.Module | None = None
 ) -> bool:
@@ -281,7 +302,14 @@ def supports_humming_megamoe(
         return False
     arch = _device_architecture()
     provider = _adapter_module("kernels.humming_dtk")
-    return bool(provider.megamoe_available(arch))
+    if not bool(provider.megamoe_available(arch)):
+        return False
+    close_fn = getattr(provider, "close_megamoe_runners", None)
+    if callable(close_fn) and not _close_megamoe_supports_scope(
+        close_fn, require_group=True, require_role=True, require_collective=True
+    ):
+        return False
+    return True
 
 
 def slimquant_bytes_to_humming_int32(packed: torch.Tensor) -> torch.Tensor:
@@ -527,26 +555,30 @@ class HcuHummingChannelW4A8MoEMethod(FusedMoEMethodBase):
 
         provider = _adapter_module("kernels.humming_dtk")
         fn = provider.close_megamoe_runners
+        if not _close_megamoe_supports_scope(
+            fn,
+            require_group=group is not None,
+            require_role=role is not None,
+            require_collective=not collective,
+        ):
+            raise RuntimeError(
+                "Installed Humming adapter close_megamoe_runners cannot honor "
+                f"requested cleanup scope (group={group is not None}, "
+                f"role={role!r}, collective={collective})"
+            )
         params = inspect.signature(fn).parameters
         has_var_kw = any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
         )
-        if not collective and not (has_var_kw or "collective" in params):
-            logger.warning(
-                "Skipping non-collective Humming MegaMoE rollback for role=%s: "
-                "installed adapter close_megamoe_runners lacks collective=False support",
-                role,
-            )
-            return
         call_kwargs: dict[str, object] = {}
-        if group is not None and (has_var_kw or "group" in params):
+        if group is not None:
             call_kwargs["group"] = group
-        if role is not None and (has_var_kw or "role" in params):
+        if role is not None:
             call_kwargs["role"] = role
         if has_var_kw or "collective" in params:
             call_kwargs["collective"] = bool(collective)
         # Propagate internal cleanup errors directly; never fall back to closing
-        # unrelated EP groups when scoped cleanup fails.
+        # unrelated EP groups or widening role-scoped cleanup.
         fn(**call_kwargs)
 
     def __init__(
