@@ -162,13 +162,17 @@ def test_layer_norm_oot_parity_and_graph_replay(shape: tuple[int, ...]) -> None:
 
 @pytest.mark.hcu
 @pytest.mark.gfx938
-def test_fp8_group_quant_parity_and_graph_replay() -> None:
+def test_fp8_group_quant_parity_and_graph_replay(monkeypatch: pytest.MonkeyPatch) -> None:
     _bootstrap()
     from vllm.model_executor.layers.quantization.utils import fp8_utils
+    from hcu_vllm_das import fp8_group_quant_lightop as fp8_mod
 
     assert getattr(fp8_utils.per_token_group_quant_fp8, "_hcu_lightop_fp8_group_quant", False)
     if _arch() != "gfx938":
         pytest.skip("FP8 E4M3 group-128 LightOp kernel targets gfx938")
+
+    provider = fp8_mod._get_lightop_group_quant()
+    assert provider is not None, "LightOp quant.per_token_group_quant_fp8 must be available on gfx938"
 
     orig = fp8_utils.per_token_group_quant_fp8._hcu_original
     device = "cuda:0"
@@ -176,8 +180,25 @@ def test_fp8_group_quant_parity_and_graph_replay() -> None:
     xa = torch.randn(64, 5120, device=device, dtype=torch.bfloat16)
     xb = torch.randn(64, 5120, device=device, dtype=torch.bfloat16) * 1.5
 
+    assert fp8_mod._can_use_lightop_group_quant(
+        xa, 128, torch.float8_e4m3fn, False, False, None, None
+    ) is True
+
+    # Spy on the real LightOp provider to prove the LightOp kernel actually executes
+    # (never passing vacuously by comparing Core against itself).
+    lightop_calls = [0]
+
+    def _spy_provider(*args, **kwargs):
+        lightop_calls[0] += 1
+        return provider(*args, **kwargs)
+
     q_ref, s_ref = orig(xa, group_size=128, dtype=torch.float8_e4m3fn)
-    q_got, s_got = fp8_utils.per_token_group_quant_fp8(xa, group_size=128, dtype=torch.float8_e4m3fn)
+    with monkeypatch.context() as mp:
+        mp.setattr(fp8_mod, "_PROVIDER", _spy_provider)
+        q_got, s_got = fp8_utils.per_token_group_quant_fp8(
+            xa, group_size=128, dtype=torch.float8_e4m3fn
+        )
+    assert lightop_calls[0] == 1, "Expected LightOp per_token_group_quant_fp8 to execute"
     assert torch.equal(q_got.view(torch.uint8), q_ref.view(torch.uint8))
     torch.testing.assert_close(s_got, s_ref, atol=0, rtol=0)
 
