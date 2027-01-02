@@ -973,16 +973,23 @@ def _is_half_dim_expr(val_expr: Any, x_node: fx.Node, x_val: torch.Tensor) -> bo
         and val_expr.args[1] == 2
     ):
         num = val_expr.args[0]
-        if (
-            isinstance(num, fx.Node)
-            and num.op == "call_function"
-            and num.target == torch.ops.aten.sym_size.int
-            and len(num.args) == 2
-            and num.args[0] is x_node
-            and not isinstance(num.args[1], bool)
-            and num.args[1] in (-1, x_val.ndim - 1)
-        ):
-            return True
+        if isinstance(num, fx.Node):
+            if (
+                num.op == "call_function"
+                and num.target == torch.ops.aten.sym_size.int
+                and len(num.args) == 2
+                and num.args[0] is x_node
+                and not isinstance(num.args[1], bool)
+                and num.args[1] in (-1, x_val.ndim - 1)
+            ):
+                return True
+            num_val = num.meta.get("val")
+            if num_val is not None and not isinstance(num_val, (bool, torch.Tensor)):
+                try:
+                    if str(num_val) == str(last_dim) and bool(num_val == last_dim):
+                        return True
+                except Exception:
+                    pass
     return False
 
 

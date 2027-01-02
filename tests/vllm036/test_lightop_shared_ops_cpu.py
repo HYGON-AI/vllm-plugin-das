@@ -1095,3 +1095,24 @@ def test_decomposed_silu_alpha_and_symbolic_half_width_guards(
     # Valid sym_size(x, -1) // 2 with matching half-widths is accepted
     assert mod._match_silu_and_mul(make_symbolic_silu_mul(-1, sym_half, sym_half, sym_half), ()) is not None
     assert mod._match_silu_and_mul(make_symbolic_silu_mul(1, sym_half, sym_half, sym_half), ()) is not None
+
+    # Inductor post-grad symbolic placeholder (arg1_1 with val=s27 == x.shape[-1])
+    def make_placeholder_silu_mul(ph_val):
+        g = fx.Graph()
+        s_node = g.placeholder("s_dim")
+        s_node.meta["val"] = ph_val
+        x = g.placeholder("x")
+        x.meta["val"] = _fake_meta((2, sym_full), torch.bfloat16)
+        half = g.call_function(operator.floordiv, (s_node, 2))
+        s1 = g.call_function(torch.ops.aten.slice.Tensor, (x, -1, 0, half))
+        s1.meta["val"] = _fake_meta((2, sym_half), torch.bfloat16)
+        s2 = g.call_function(torch.ops.aten.slice.Tensor, (x, -1, half, 9223372036854775807))
+        s2.meta["val"] = _fake_meta((2, sym_half), torch.bfloat16)
+        si = g.call_function(torch.ops.aten.silu.default, (s1,))
+        si.meta["val"] = _fake_meta((2, sym_half), torch.bfloat16)
+        mul = g.call_function(torch.ops.aten.mul.Tensor, (si, s2))
+        mul.meta["val"] = _fake_meta((2, sym_half), torch.bfloat16)
+        return mul
+
+    assert mod._match_silu_and_mul(make_placeholder_silu_mul(sym_full), ()) is not None
+    assert mod._match_silu_and_mul(make_placeholder_silu_mul(_SymHalf("B", 2)), ()) is None
