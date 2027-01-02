@@ -297,6 +297,14 @@ def supports_deepgemm_megamoe(
         return False
 
     cfg = config if config is not None else get_current_vllm_config_or_none()
+    offload = getattr(cfg, "offload_config", None)
+    if offload is not None and (
+        getattr(getattr(offload, "uva", None), "cpu_offload_gb", 0)
+        or getattr(getattr(offload, "prefetch", None), "offload_group_size", 0)
+    ):
+        return False
+    if getattr(getattr(cfg, "model_config", None), "enable_sleep_mode", False):
+        return False
     capacity = _resolve_capacity(moe, cfg)
     enforce_eager = bool(
         getattr(getattr(cfg, "model_config", None), "enforce_eager", False)
@@ -404,6 +412,10 @@ def _get_or_create_ep_buffer(
     return buf, True
 
 
+def _is_capturing() -> bool:
+    return bool(torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+
+
 def _synchronized_extent(
     moe: FusedMoEConfig,
     ep_group: Any,
@@ -450,10 +462,10 @@ def _synchronized_extent(
     if not uneven or local_rows <= capacity:
         # Inside HIP Graph capture or balanced TP+EP, single-round launch needs
         # no host collective.
-        if torch.cuda.is_current_stream_capturing() or not uneven:
+        if not uneven or _is_capturing():
             return int(local_rows)
 
-    if torch.cuda.is_current_stream_capturing():
+    if _is_capturing():
         raise RuntimeError(
             f"DeepGEMM MegaMoE captured batch ({local_rows}) exceeds buffer "
             f"capacity ({capacity}) without a synchronized batch descriptor"
@@ -594,7 +606,7 @@ class _UnifiedMegaExperts(mk.FusedMoEExpertsModular):
         if (
             self.quant_mode == "w4a8"
             and not self.use_mls
-            and torch.cuda.is_current_stream_capturing()
+            and _is_capturing()
         ):
             raise RuntimeError(
                 "Non-MLS W4A8 DeepGEMM MegaMoE cannot run under HIP Graph capture"

@@ -164,11 +164,37 @@ def test_deepgemm_megamoe_eligibility_guards(monkeypatch):
     assert mod.supports_deepgemm_megamoe(moe, quant_mode="fp8", config=cfg_graph) is False
     monkeypatch.delenv("HCU_DISABLE_OPS")
 
-    # ep_size=1, EPLB, bias, wrong backend rejected.
+    # ep_size=1, EPLB, bias, wrong backend, offloading, sleep_mode rejected.
     assert mod.supports_deepgemm_megamoe(_make_moe_config(ep_size=1), quant_mode="fp8", config=cfg_graph) is False
     assert mod.supports_deepgemm_megamoe(_make_moe_config(enable_eplb=True), quant_mode="fp8", config=cfg_graph) is False
     assert mod.supports_deepgemm_megamoe(_make_moe_config(has_bias=True), quant_mode="w4a8", config=cfg_graph) is False
     assert mod.supports_deepgemm_megamoe(_make_moe_config(moe_backend="deep_gemm"), quant_mode="fp8", config=cfg_graph) is False
+    cfg_uva = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=False),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=2048),
+        compilation_config=SimpleNamespace(cudagraph_capture_sizes=[1, 8]),
+        offload_config=SimpleNamespace(
+            uva=SimpleNamespace(cpu_offload_gb=8.0),
+            prefetch=SimpleNamespace(offload_group_size=0),
+        ),
+    )
+    cfg_prefetch = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=False),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=2048),
+        compilation_config=SimpleNamespace(cudagraph_capture_sizes=[1, 8]),
+        offload_config=SimpleNamespace(
+            uva=SimpleNamespace(cpu_offload_gb=0.0),
+            prefetch=SimpleNamespace(offload_group_size=2),
+        ),
+    )
+    cfg_sleep = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=False, enable_sleep_mode=True),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=2048),
+        compilation_config=SimpleNamespace(cudagraph_capture_sizes=[1, 8]),
+    )
+    assert mod.supports_deepgemm_megamoe(moe, quant_mode="fp8", config=cfg_uva) is False
+    assert mod.supports_deepgemm_megamoe(moe, quant_mode="w4a8", config=cfg_prefetch) is False
+    assert mod.supports_deepgemm_megamoe(moe, quant_mode="fp8", config=cfg_sleep) is False
 
     # gfx936 rejects FP8; non-MLS W4A8 requires eager mode and H%512==0.
     mega_no_mls, _, _ = _make_fake_mega(mls_enabled=False, hang_fix=True)
