@@ -121,7 +121,7 @@ def _plan_method(case, change):
 
     def query(tokens, *args, **kwargs):
         assert args == (256, 512, 6144, 6144, 8, 0, torch.bfloat16, "w4a8")
-        assert kwargs == dict(activation="silu", gated=True)
+        assert kwargs == dict(activation=case.moe.activation.value, gated=True)
         calls.append(tokens)
         plan = NS(quant_type="w4a8", solution_type="moe_c", dtype=torch.bfloat16,
                   need_shuffle=True, need_shuffle_scale=False, config={"MODE": 1, "BLOCK_SIZE_M": 32})
@@ -221,14 +221,14 @@ def test_checkpoint_scales_preserve_fp32_and_missing_shards_fail(case, monkeypat
 
 
 @pytest.mark.parametrize("ep", [2, 4, 8])
-@pytest.mark.parametrize("activation", ["silu", "swiglustep"])
-def test_tp_ep_uses_full_width_local_experts(case, ep, activation):
+@pytest.mark.parametrize("activation,limit", [("silu", None), ("swiglustep", None), ("swiglustep", 10.0)])
+def test_tp_ep_uses_full_width_local_experts(case, ep, activation, limit):
     p, moe = case.parallel, case.moe
     p.use_ep, p.ep_size, p.ep_rank, p.tp_size, p.tp_rank = True, ep, 1, 1, 0
     moe.tp_size, moe.ep_size = 1, ep
     moe.num_local_experts = moe.num_logical_experts // ep
     moe.activation.value = activation
-    moe.swiglu_limit = 10.0 if activation == "swiglustep" else None
+    moe.swiglu_limit = limit
     method = case.owner.channel_moe_method(case.scheme, moe, "model.mlp.experts")
     assert type(method) is case.tp.CTTPAiterW4A8Method
     assert method._partitions == 1
@@ -243,6 +243,40 @@ def test_tp_ep_uses_full_width_local_experts(case, ep, activation):
     p.dp_size = 1
     moe.num_local_experts -= 1
     assert not case.tp.supports_packed_tp(case.scheme, moe)
+
+
+@pytest.mark.parametrize("limit", [None, 10.0])
+def test_step_activation_preserved_in_plan_and_execution(case, monkeypatch, limit):
+    import torch
+
+    case.moe.activation.value = "swiglustep"
+    case.moe.swiglu_limit = limit
+    assert case.tp.supports_packed_tp(case.scheme, case.moe)
+    method, calls = _plan_method(case, None)
+    method._validate_capture_plans()
+    assert calls == [1, 4, 16, 64]
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(method, "_supports_device", lambda x: True)
+    from hcu_vllm_das.models.hy_v4_flash import aiter_w4a8_moe
+
+    monkeypatch.setattr(aiter_w4a8_moe, "_identity", lambda layer: ())
+    method._lifecycle, method._weights_processed = (), True
+    method._prepared = NS(layout="marlin")
+    method._native_weights = (object(), object())
+    method._limit, method._prefill, method._batched_tiles = limit, None, None
+    method._use_packed_routes, method._rejected_prefill_modes = False, set()
+    layer = NS(w13_weight_packed=NS(shape=(256,)), swiglu_limit=limit,
+               w13_weight_scale=None, w2_weight_scale=None)
+    seen = []
+
+    def execute(x, *args, **kwargs):
+        seen.append((kwargs["activation"], kwargs["gemm1_limit"]))
+        return x
+
+    method._api.execute = execute
+    x = torch.ones((1, 6144), dtype=torch.bfloat16)
+    method.apply(layer, x, torch.ones(1, 8), torch.arange(8)[None], None, None)
+    assert seen == [("swiglustep", limit)]
 
 
 def test_moe_c_requery_only_rejected_prefill_modes(monkeypatch):

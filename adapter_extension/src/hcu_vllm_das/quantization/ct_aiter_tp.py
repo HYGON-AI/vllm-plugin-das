@@ -20,9 +20,9 @@ logger = init_logger(f"vllm.{__name__}")
 def _activation_supported(moe):
     if moe.activation.value == "silu":
         return True
-    return (moe.activation.value == "swiglustep"
-            and getattr(moe, "swiglu_limit", None) is not None
-            and moe.swiglu_limit > 0)
+    # Core and AITER both own the SWIGLUSTEP default when no limit is set.
+    limit = getattr(moe, "swiglu_limit", None)
+    return moe.activation.value == "swiglustep" and (limit is None or limit > 0)
 
 
 def supports_packed_tp(scheme, moe):
@@ -70,6 +70,11 @@ class CTTPAiterW4A8Method(CheckpointInputs, HYV4FlashAiterW4A8Method):
     _scale_dtypes = (torch.bfloat16, torch.float32)
     _allow_raw_triton = True
     _tiled_ep = False
+
+    def __init__(self, moe):
+        super().__init__(moe)
+        # SWIGLUSTEP clips after SiLU. A clipped SiLU clips its input instead.
+        self._aiter_activation = moe.activation.value
 
     def _validate_ep(self, layer, num_experts, hidden_size, intermediate):
         if (layer.expert_placement_strategy != "linear" or self.moe.tp_size != 1

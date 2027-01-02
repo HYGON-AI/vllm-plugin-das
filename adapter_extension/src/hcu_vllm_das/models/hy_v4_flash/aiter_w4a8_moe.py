@@ -145,6 +145,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
     _expert_parallel = False
     _tiled_ep = True
     _allow_raw_triton = False
+    _aiter_activation = 'silu'
 
     def __init__(self, moe):
         require_local_aiter()
@@ -176,7 +177,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
             self._api.config, _w4a8_config, tokens, self._experts,
             self.intermediate // self._partitions,
             self.hidden, self.moe.experts_per_token, self._api.w4a8, self._api.moe_c,
-            self._allow_raw_triton, family="w4a8",
+            self._allow_raw_triton, self._aiter_activation, family="w4a8",
         )
 
     def create_weights(self, layer, *args, **kwargs):
@@ -337,6 +338,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         self._batched_tiles = None
         self._prefill = None
         if (not raw_offload and self._use_packed_routes and limit == 10.0
+                and self._aiter_activation == 'silu'
                 and w1.is_cuda and w1.dtype == w2.dtype == torch.int8
                 and _prefill_geometry(self, experts)):
             props = torch.cuda.get_device_properties(w1.device)
@@ -539,7 +541,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
                 routes = dict(global_num_experts=experts, expert_map=layer.expert_map)
             result = execute_w4a8(
                 self._api.execute, self._config_for_tokens, self._rejected_prefill_modes,
-                values, *native_weights, weights, ids, **routes, activation='silu',
+                values, *native_weights, weights, ids, **routes, activation=self._aiter_activation,
                 w1_scale=layer.w13_weight_scale, w2_scale=layer.w2_weight_scale,
                 use_weight_shuffle=self._prepared.layout != 'triton_w4a8',
                 output_dtype=torch.bfloat16, gemm1_limit=self._limit,
