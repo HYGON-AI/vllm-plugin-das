@@ -65,6 +65,35 @@ def test_compact_prefill_respects_the_explicit_batch_and_absolute_row_limit():
     assert _LEAF.compact_prefill_offsets([24577], 24576, max_batched_tokens=32768) is None
 
 
+@pytest.mark.parametrize("heads", [8, 16, 32])
+def test_mixed_batch_without_prefill_workspace_uses_core(heads):
+    source = _SOURCE.with_name("sparse_backend.py")
+    impl = next(n for n in ast.parse(source.read_text()).body
+                if isinstance(n, ast.ClassDef) and n.name == "FlashSparseImpl")
+    impl.body = [n for n in impl.body if isinstance(n, ast.FunctionDef)
+                 and n.name == "_forward_fp8_kv_mixed_batch"]
+
+    class Core:
+        def _forward_fp8_kv_mixed_batch(self, *args):
+            return args
+
+    query = SimpleNamespace(shape=(3, heads, 576), unsqueeze=lambda dim: object())
+    cache = SimpleNamespace(is_contiguous=lambda: True)
+    manager = SimpleNamespace(get_simultaneous=lambda *specs: [object() for _ in specs])
+    ns = {"CoreSinkImpl": Core, "_fp8_kv_pages": lambda cache, block: (cache, None),
+          "_get_compact_prefill_gather": object, "current_workspace_manager": lambda: manager}
+    exec(compile(ast.Module(body=[impl], type_ignores=[]), str(source), "exec"), ns)
+    layer = ns[impl.name]()
+    layer.workspace_specs = [((64, heads, 576), "bf16")]
+    layer.kv_cache_dtype = "fp8_ds_mla"
+    layer._hcu_fp8_ds_mla_writer = True
+    layer.need_to_return_lse_for_decode = False
+    meta = SimpleNamespace(compact_prefill=object(), num_actual_tokens=3, block_size=64)
+    layer._use_fp8_small_heads = lambda *args: True
+    args = (query, cache, SimpleNamespace(unsqueeze=lambda dim: object()), meta)
+    assert layer._forward_fp8_kv_mixed_batch(*args) == (*args, None)
+
+
 def test_hisparse_window_admission_precedes_mixed_batch_override(monkeypatch):
     import sys
 
