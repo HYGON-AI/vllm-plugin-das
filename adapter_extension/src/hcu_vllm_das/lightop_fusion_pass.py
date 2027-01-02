@@ -848,12 +848,20 @@ def _match_aten_dyn_fp8_quant(
     if (
         amax_node.op != "call_function"
         or amax_node.target != torch.ops.aten.amax.default
-        or len(amax_node.args) < 2
+        or len(amax_node.args) < 1
         or not isinstance(amax_node.args[0], fx.Node)
     ):
         return None
-    dims = amax_node.args[1]
-    keepdim = amax_node.args[2] if len(amax_node.args) > 2 else False
+    dims = (
+        amax_node.args[1]
+        if len(amax_node.args) > 1
+        else amax_node.kwargs.get("dim")
+    )
+    keepdim = (
+        amax_node.args[2]
+        if len(amax_node.args) > 2
+        else amax_node.kwargs.get("keepdim", False)
+    )
     if dims not in ([-1], (-1,), [y_val.ndim - 1], (y_val.ndim - 1,)):
         return None
     if bool(keepdim) != expect_keepdim:
@@ -873,8 +881,16 @@ def _match_aten_dyn_fp8_quant(
         return None
 
     # Restrict ATen FP8 quant fusion to verified 2D [M, D] tensors so scale [M, 1]
-    # shapes never diverge from 3D/N-D graphs.
+    # and quantized output [M, D] shapes never diverge from broadcasted graphs.
     if y_val.ndim != 2:
+        return None
+    q_val = _node_val(q_node)
+    if q_val is not None and not _exact_same_shape(q_val, y_val):
+        return None
+    scale_val = _node_val(scale_node)
+    if scale_val is not None and not _quant_buf_shapes_match(
+        y_val, scale_val, y_val.shape[0], y_val.shape[1]
+    ):
         return None
 
     # Unwrap an optional exact-identity view/contiguous between producer and quant.

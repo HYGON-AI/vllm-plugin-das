@@ -1166,3 +1166,36 @@ def test_quant_buf_shapes_match_avoids_symint_hint_specialization() -> None:
     assert mod._quant_buf_shapes_match(res_sym_pad, scale_sym_pad, s0, 64) is False
     assert len(shape_env.guards) == 0
     del DimDynamic
+
+
+def test_aten_fp8_quant_rejects_kwarg_keepdim_true_with_unsqueeze(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch = pytest.importorskip("torch")
+    from torch import fx
+    from hcu_vllm_das import lightop_fusion_pass as mod
+
+    monkeypatch.setattr(mod, "_node_val", lambda n: n.meta.get("val") if isinstance(n, fx.Node) else None)
+
+    def _build(keepdim_kwarg: bool):
+        g = fx.Graph()
+        y = g.placeholder("y")
+        y.meta["val"] = _fake_meta((2, 16), torch.bfloat16)
+        ab = g.call_function(torch.ops.aten.abs.default, (y,))
+        am = g.call_function(torch.ops.aten.amax.default, (ab, [-1]), {"keepdim": keepdim_kwarg})
+        uq = g.call_function(torch.ops.aten.unsqueeze.default, (am, -1))
+        tf = g.call_function(torch.ops.prims.convert_element_type.default, (uq, torch.float32))
+        dv = g.call_function(torch.ops.aten.div.Tensor, (tf, 448.0))
+        sc = g.call_function(torch.ops.aten.clamp_min.default, (dv, 4.359654e-6))
+        sc.meta["val"] = _fake_meta((2, 1, 1) if keepdim_kwarg else (2, 1), torch.float32)
+        xf = g.call_function(torch.ops.prims.convert_element_type.default, (y, torch.float32))
+        rc = g.call_function(torch.ops.aten.reciprocal.default, (sc,))
+        ml = g.call_function(torch.ops.aten.mul.Tensor, (xf, rc))
+        cl = g.call_function(torch.ops.aten.clamp_min.default, (ml, -448.0))
+        ch = g.call_function(torch.ops.aten.clamp_max.default, (cl, 448.0))
+        qf = g.call_function(torch.ops.prims.convert_element_type.default, (ch, torch.float8_e4m3fn))
+        qf.meta["val"] = _fake_meta((2, 2, 16) if keepdim_kwarg else (2, 16), torch.float8_e4m3fn)
+        return qf
+
+    assert mod._match_aten_dyn_fp8_quant(_build(keepdim_kwarg=True)) is None
+    assert mod._match_aten_dyn_fp8_quant(_build(keepdim_kwarg=False)) is not None
