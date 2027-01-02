@@ -34,3 +34,13 @@ The alternatives increased TPOT by about 0.36--0.38 ms. The service was restored
 ## 2027-01-03 combine-cache safety check
 
 `DG_W4A8_MLS_CACHED_COMBINE=1` was tested at service startup. The installed D8 path's real-checkpoint parity gate failed before serving requests (`real checkpoint MegaMoE versus DeepEP error exceeds the numerical gate`), so no performance number was recorded. The option was removed and the service was restored to the default uncached combine path. This candidate is rejected for the current build.
+
+## 2027-01-03 hardware queue count 3
+
+A paired C16 replay tested `GPU_MAX_HW_QUEUES=3` against the production value 4. Both 200-request rounds completed successfully with the same PC hit and draft acceptance checks.
+
+| queue count | round 1 mean TPOT | round 2 mean TPOT | average output |
+| ---: | ---: | ---: | ---: |
+| 3 | 6.552 ms | 6.580 ms | 2,075 tok/s |
+
+This did not improve over the established grid-128/queue-4 baseline and was reverted to queue 4.
