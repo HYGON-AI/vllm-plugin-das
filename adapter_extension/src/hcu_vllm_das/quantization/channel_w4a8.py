@@ -363,8 +363,9 @@ def channel_moe_method(scheme, moe, prefix):
 
         return make_packed_method(scheme, moe)
     if moe.moe_backend == "aiter" and _channel_int4(scheme):
-        from .ct_aiter_tp import CTTPAiterW4A8Method, supports_packed_tp
+        from .ct_aiter_tp import maybe_packed_tp
 
-        if supports_packed_tp(scheme, moe):
-            return CTTPAiterW4A8Method(moe)
+        method = maybe_packed_tp(scheme, moe)
+        if method is not None:
+            return method
     return ChannelW4A8Method(scheme["weights"], scheme["input_activations"], moe, prefix)

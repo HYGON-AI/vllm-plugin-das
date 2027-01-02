@@ -188,7 +188,14 @@ class HcuDSV41CTW4A8Config(CompressedTensorsConfig):
 
 
 def make_packed_method(scheme, moe):
-    """Share the packed DeepGEMM contract across channel INT4 checkpoints."""
+    """Resolve local experts before validating distributed transport groups."""
+    if moe.moe_backend == "aiter":
+        from .ct_aiter_tp import maybe_packed_tp
+
+        method = maybe_packed_tp(scheme, moe)
+        if method is not None:
+            return method
+
     from .ct_w4a8_method import HcuCTW4A8MoEMethod
 
     config = get_current_vllm_config()

@@ -220,6 +220,44 @@ def test_checkpoint_scales_preserve_fp32_and_missing_shards_fail(case, monkeypat
         method.process_weights_after_loading(layer)
 
 
+@pytest.mark.parametrize("ep", [1, 2, 4, 8])
+def test_packed_config_resolves_local_experts_before_transport(case, monkeypatch, ep):
+    from hcu_vllm_das.quantization import ct_w4a8
+
+    p, moe = case.parallel, case.moe
+    if ep > 1:
+        p.use_ep, p.ep_size, p.ep_rank, p.tp_size, p.tp_rank = True, ep, 1, 1, 0
+        moe.tp_size, moe.ep_size = 1, ep
+        moe.num_local_experts = moe.num_logical_experts // ep
+    monkeypatch.setattr(ct_w4a8, "get_current_vllm_config", lambda: case.config)
+    monkeypatch.setattr(ct_w4a8, "validate_topology",
+                        lambda *_: pytest.fail("local experts entered DP transport"))
+    method = ct_w4a8.make_packed_method(case.scheme, moe)
+    assert type(method) is case.tp.CTTPAiterW4A8Method
+    assert method.moe is moe
+
+
+@pytest.mark.parametrize("reason", ["dp", "pcp", "disabled", "auto", "deep_gemm"])
+def test_packed_config_preserves_transport_checks(case, monkeypatch, reason):
+    from hcu_vllm_das.quantization import ct_w4a8
+
+    if reason in ("dp", "pcp"):
+        setattr(case.parallel, reason + "_size", 2)
+    elif reason == "disabled":
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    else:
+        case.moe.moe_backend = reason
+    monkeypatch.setattr(ct_w4a8, "get_current_vllm_config", lambda: case.config)
+
+    def validate(config, moe):
+        assert config is case.config and moe is case.moe
+        raise ValueError("transport checked")
+
+    monkeypatch.setattr(ct_w4a8, "validate_topology", validate)
+    with pytest.raises(ValueError, match="transport checked"):
+        ct_w4a8.make_packed_method(case.scheme, case.moe)
+
+
 @pytest.mark.parametrize("ep", [2, 4, 8])
 @pytest.mark.parametrize("activation,limit", [("silu", None), ("swiglustep", None), ("swiglustep", 10.0)])
 def test_tp_ep_uses_full_width_local_experts(case, ep, activation, limit):

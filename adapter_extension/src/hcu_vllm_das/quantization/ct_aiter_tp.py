@@ -26,6 +26,13 @@ def _activation_supported(moe):
     return True
 
 
+def maybe_packed_tp(scheme, moe):
+    """Share the same TP and TP+EP contract across CT configuration classes."""
+    if supports_packed_tp(scheme, moe):
+        return CTTPAiterW4A8Method(moe)
+    return None
+
+
 def supports_packed_tp(scheme, moe):
     """Leave auto, DP transports, other input types and offload to their owners."""
     p = getattr(moe, "moe_parallel_config", None)
