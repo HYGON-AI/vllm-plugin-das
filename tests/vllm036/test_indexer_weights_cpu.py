@@ -145,6 +145,12 @@ def test_slimquant_w4a8_bf16_indexer(monkeypatch, layer, scale_first, source):
     assert model.load_weights(pair)[key + "_scale"] is scale
     del wk.weight_scale
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    decoded = model.load_weights(pair)
+    assert set(decoded) == {key}
+    torch.testing.assert_close(decoded[key], loaded[key], atol=0, rtol=0)
+    with pytest.raises(ValueError, match="unpaired"):
+        model.load_weights([pair[0]])
+    quant.ignore = [prefix + "wk"]
     assert model.load_weights(pair)[key + "_scale"] is scale
 
 
@@ -444,10 +450,11 @@ def test_float_indexer_is_streamed_and_cannot_claim_another_scale():
         list(bridge.bf16_indexer_weights([orphan, orphan]))
 
 
-@pytest.mark.parametrize("case", ["disabled", "has_scale", "int8", "not_packed", "other_bits",
+@pytest.mark.parametrize("enabled", ["0", "1"])
+@pytest.mark.parametrize("case", ["has_scale", "int8", "not_packed", "other_bits",
                                    "output_activations", "bad_groups", "other_method"])
-def test_grouped_indexer_preserves_native_ownership(monkeypatch, case):
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if case == "disabled" else "1")
+def test_grouped_indexer_preserves_native_ownership(monkeypatch, case, enabled):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", enabled)
     owner = _owner()
     bridge._bind_core_loader(owner)
     model = owner()
@@ -500,16 +507,13 @@ def test_core_reader_registration(monkeypatch, enabled):
     scale = torch.tensor([[0.25], [0.5]])
     pair = [(key + "_scale", scale), (key, matrix)]
     result = model.load_weights(iter(pair))
-    if enabled:
-        assert set(result) == {key}
-        torch.testing.assert_close(result[key], (matrix.float() * scale).bfloat16(), rtol=0, atol=0)
-        model._hcu_ple_weight_update("start")
-        assert model.load_weights(pair[:1]) == {}
-        assert set(model.load_weights(pair[1:])) == {key}
-        model._hcu_ple_weight_update("validate")
-        model._hcu_ple_weight_update("end")
-    else:
-        assert result[key] is matrix and result[key + "_scale"] is scale
+    assert set(result) == {key}
+    torch.testing.assert_close(result[key], (matrix.float() * scale).bfloat16(), rtol=0, atol=0)
+    model._hcu_ple_weight_update("start")
+    assert model.load_weights(pair[:1]) == {}
+    assert set(model.load_weights(pair[1:])) == {key}
+    model._hcu_ple_weight_update("validate")
+    model._hcu_ple_weight_update("end")
 
     class Native(_owner()):
         def __init__(self):
@@ -548,9 +552,10 @@ def test_packed_dsa_core_load_and_reload(monkeypatch, layer, scale_first):
         model.load_weights(iter(pair[:1]))
 
 
-@pytest.mark.parametrize("case", ["disabled", "foreign", "unpacked", "has_scale", "int8", "no_indexer"])
-def test_native_reader_owns_other_formats(monkeypatch, case):
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if case == "disabled" else "1")
+@pytest.mark.parametrize("enabled", ["0", "1"])
+@pytest.mark.parametrize("case", ["foreign", "unpacked", "has_scale", "int8", "no_indexer"])
+def test_native_reader_owns_other_formats(monkeypatch, case, enabled):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", enabled)
     owner = _owner()
     bridge._bind_core_loader(owner)
     model = owner()
@@ -754,12 +759,12 @@ def test_updates_are_per_reader_and_chain_existing_hook(monkeypatch):
             reader.load_weights([weight])
 
 
-@pytest.mark.parametrize("case", ["disabled", "native_scale", "unused"])
-def test_split_update_preserves_native_reader(monkeypatch, case):
+@pytest.mark.parametrize("enabled", ["0", "1"])
+@pytest.mark.parametrize("case", ["native_scale", "unused"])
+def test_split_update_preserves_native_reader(monkeypatch, case, enabled):
     model, key = _transfer_reader(monkeypatch)
-    if case == "disabled":
-        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
-    elif case == "native_scale":
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", enabled)
+    if case == "native_scale":
         model.wk.weight_scale = torch.ones(2, 1)
     else:
         model.is_unused_checkpoint_weight = lambda name: name == key

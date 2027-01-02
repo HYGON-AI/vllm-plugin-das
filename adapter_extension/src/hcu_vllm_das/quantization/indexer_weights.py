@@ -174,8 +174,8 @@ def _indexer_selector(model, cfg):
 
 
 def _selection(model):
-    from ..environment import optional_custom_ops_allowed
-
+    # A BF16-only WK parameter cannot consume a separate INT8 row scale.
+    # This is checkpoint decoding via torch, independent of kernel selection.
     # Match Core's get_quant_config. An explicit empty declaration also wins.
     hf = getattr(model, "config", None)
     cfg = getattr(hf, "quantization_config", None)
@@ -183,8 +183,7 @@ def _selection(model):
         cfg = getattr(getattr(hf, "text_config", None), "quantization_config", None)
     if cfg is None:
         cfg = getattr(hf, "compression_config", None)
-    if (isinstance(cfg, dict) and cfg.get("quant_method") in ("compressed-tensors", "slimquant_w4a8")
-            and optional_custom_ops_allowed()):
+    if isinstance(cfg, dict) and cfg.get("quant_method") in ("compressed-tensors", "slimquant_w4a8"):
         return _indexer_selector(model, cfg)
     return None
 
@@ -198,8 +197,6 @@ class _IndexerUpdate:
 
 def with_indexer_updates(owner):
     """Join the Adapter Worker's existing model-local weight update lifecycle."""
-    from ..environment import optional_custom_ops_allowed
-
     previous = getattr(owner, "_hcu_ple_weight_update", None)
     if getattr(previous, "_hcu_indexer_int8", False):
         return owner
@@ -209,7 +206,7 @@ def with_indexer_updates(owner):
             vars(self).pop("_hcu_indexer_update", None)
         if previous is not None:
             previous(self, action)
-        if action == "start" and optional_custom_ops_allowed():
+        if action == "start":
             if "_hcu_indexer_update" in vars(self):
                 raise RuntimeError("INT8 indexer weight update already active")
             self._hcu_indexer_update = _IndexerUpdate(self)
@@ -272,7 +269,4 @@ def _bind_model_factory(module):
 def install():
     from hcu_adapter.infra import post_import
 
-    from ..environment import optional_custom_ops_allowed
-
-    if optional_custom_ops_allowed():
-        post_import.on_module_loaded("vllm.model_executor.model_loader.base_loader", _bind_model_factory)
+    post_import.on_module_loaded("vllm.model_executor.model_loader.base_loader", _bind_model_factory)
