@@ -339,10 +339,10 @@ def single_decoder_config(config):
     """Keep CT alias resolution local to the draft. No changes to the target."""
     from copy import copy, deepcopy
 
-    from ..environment import optional_custom_ops_allowed
-
+    # The decoder alias describes the checkpoint, including for Core Triton.
+    # Optional kernel selection remains in the backend dispatch.
     quant = getattr(config, "quant_config", None)
-    if not isinstance(quant, ChannelW4A8Config) or not optional_custom_ops_allowed():
+    if not isinstance(quant, ChannelW4A8Config):
         return config
     hf = config.model_config.hf_config
     index = getattr(hf, "num_hidden_layers", None)

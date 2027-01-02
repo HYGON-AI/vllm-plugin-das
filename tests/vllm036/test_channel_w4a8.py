@@ -301,15 +301,16 @@ def test_ct_head_explicit_wrapped_scheme_has_priority():
     assert config.target_scheme_map["language_model.lm_head"] == "bf16"
 
 
+@pytest.mark.parametrize("custom_ops", [True, False])
 @pytest.mark.parametrize("has_linear", [True, False])
 @pytest.mark.parametrize("variant", [
     "decoder", "exact", "inherited", "plain", "partial", "mixed", "ignored", "ignored-alias", "native",
-    "shared-exact", "shared-regex", "shared-class", "disabled", "multi",
+    "shared-exact", "shared-regex", "shared-class", "multi",
 ])
-def test_single_mtp_decoder_uses_core_ct_rules(monkeypatch, variant, has_linear):
+def test_single_mtp_decoder_uses_core_ct_rules(monkeypatch, variant, has_linear, custom_ops):
     from hcu_vllm_das import environment
 
-    monkeypatch.setattr(environment, "optional_custom_ops_allowed", lambda: variant != "disabled")
+    monkeypatch.setattr(environment, "optional_custom_ops_allowed", lambda: custom_ops)
     quant = object.__new__(provider.ChannelW4A8Config)
     packed = {
         "format": "pack-quantized",
@@ -351,7 +352,7 @@ def test_single_mtp_decoder_uses_core_ct_rules(monkeypatch, variant, has_linear)
     hf = SimpleNamespace(num_hidden_layers=78, num_nextn_predict_layers=2 if variant == "multi" else 1)
     cfg = SimpleNamespace(model_config=SimpleNamespace(hf_config=hf), quant_config=quant)
     draft = provider.single_decoder_config(cfg)
-    if variant in ("disabled", "multi"):
+    if variant == "multi":
         assert draft is cfg
         return
     assert draft is not cfg
