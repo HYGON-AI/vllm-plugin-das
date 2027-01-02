@@ -18,3 +18,15 @@ The conversion used for the customer single-card TPM percentage is `output_tok_s
 ## Trace hotspots
 
 The complete rank0 trace aggregates roughly 3.79 s in W4A8 DeepGEMM decode, 2.39 s in sparse FlashMLA H32/H64, 606 ms in DP metadata RCCL, 593 ms in RMSNorm, 508 ms in indexer+attention, and 337 ms in DtoD copies. `hipEventSynchronize` is an aggregate profiler event and must not be removed without identifying the producer dependency.
+
+## 2027-01-03 DeepGEMM decode grid follow-up
+
+Using the node127 DP8+EP8 service, DFly5, active=2, and the same 256K customer client, the existing decode grid 128 was compared with two single-variable alternatives. Each alternative used a complete fill, touch, and C16 formal round with 200 successful requests. `HIP_GRAPH_ACCUMULATE_DISPATCH=0` remained enabled.
+
+| `DG_W4A8_MLS_DECODE_GRID` | mean TPOT | output throughput | result |
+| ---: | ---: | ---: | --- |
+| 64 | 6.924 ms | 1,985 tok/s | rejected |
+| 128 | ~6.54 ms prior baseline | ~2,082 tok/s | retained |
+| 256 | 6.900 ms | 1,995 tok/s | rejected |
+
+The alternatives increased TPOT by about 0.36--0.38 ms. The service was restored to grid 128 after the tests. An attempted `DG_HY41_EP8_TAIL=5` startup was rejected by the installed D8 specialization assertion, so the production setting remains tail 8 and no tail result is counted.
