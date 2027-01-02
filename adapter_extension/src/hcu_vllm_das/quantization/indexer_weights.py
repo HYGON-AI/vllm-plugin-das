@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Adapt channel INT8 checkpoint rows to Core's replicated BF16 indexer."""
+"""Adapt channel INT8 checkpoint rows to Core's replicated BF16 projections."""
 from collections.abc import Callable, Iterable, Iterator
 
 import torch
@@ -56,17 +56,20 @@ def indexer_plan_input(model, name, tensor, mapper=None):
 
 
 def _join(weights, selected, update, model=None):
-    """Join only INT8 wk pairs. Core filters other stages later in the stream."""
+    """Only the root reader can claim gates. Model-specific WK readers cannot."""
     state = update if update is not None else _Pairs()
     pending, native_scales = state.pending, state.native_scales
     for name, tensor in weights:
-        scale = name.endswith(".indexer.wk.weight_scale")
-        if not (scale or name.endswith(".indexer.wk.weight")):
+        gate = model is not None and name.endswith(
+            (".shared_expert_gate.weight", ".shared_expert_gate.weight_scale")
+        )
+        if not gate and not name.endswith((".indexer.wk.weight_scale", ".indexer.wk.weight")):
             if model is not None and tensor.is_meta:
                 mapper = getattr(model, "hf_to_vllm_mapper", None)
                 tensor = indexer_plan_input(model, name, tensor, mapper)
             yield name, tensor
             continue
+        scale = name.endswith("_scale")
         key = name.removesuffix("_scale")
         if selected is not None and not selected(key.removesuffix(".weight")):
             yield name, tensor
@@ -95,6 +98,8 @@ def _join(weights, selected, update, model=None):
         partner = pending.pop(other)
         matrix, factors = (partner, tensor) if scale else (tensor, partner)
         if (matrix.ndim != 2 or not factors.is_floating_point()
+                or (gate and (matrix.shape[0] != 1 or factors.dtype not in
+                              (torch.bfloat16, torch.float16, torch.float32)))
                 or factors.shape != (matrix.shape[0], 1)):
             raise ValueError(f"expected a per-output-channel scale for {key}")
         # The upstream post-load hook fuses wk with its BF16 weights_proj.
@@ -173,6 +178,40 @@ def _indexer_selector(model, cfg):
     return selected
 
 
+def _dense_gate_names(model, cfg):
+    """A CT ignore selects dense execution, but the file can still store INT8.
+
+    Use the linear's checkpoint prefix (including the draft namespace), not
+    its module-tree name. Never take scales away from a native quantized gate.
+    """
+    groups = cfg.get("config_groups")
+    if (cfg.get("quant_method") != "compressed-tensors" or not isinstance(groups, dict)
+            or not any(_channel_w8a8(g, cfg.get("format")) for g in groups.values())):
+        return set()
+    from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
+    from vllm.model_executor.layers.quantization.compressed_tensors.utils import find_matched_target
+
+    unused = getattr(model, "is_unused_checkpoint_weight", None)
+    rules = {target: group for group in groups.values() for target in group.get("targets", ())}
+    names = set()
+    for name, layer in model.named_modules():
+        if not name.endswith(".shared_expert_gate") or not isinstance(layer, ReplicatedLinear):
+            continue
+        prefix = layer.prefix
+        if (not prefix.endswith(".shared_expert_gate")
+                or not isinstance(layer.quant_method, UnquantizedLinearMethod)
+                or getattr(layer, "weight_scale", None) is not None
+                or getattr(layer, "weight_scale_inv", None) is not None
+                or layer.weight.dtype != torch.bfloat16 or layer.weight.ndim != 2
+                or layer.weight.shape[0] != 1
+                or (callable(unused) and unused(prefix + ".weight"))):
+            continue
+        target = find_matched_target(prefix, layer, rules)
+        if _channel_w8a8(rules.get(target), cfg.get("format")):
+            names.add(prefix)
+    return names
+
+
 def _selection(model):
     # A BF16-only WK parameter cannot consume a separate INT8 row scale.
     # This is checkpoint decoding via torch, independent of kernel selection.
@@ -183,8 +222,21 @@ def _selection(model):
         cfg = getattr(getattr(hf, "text_config", None), "quantization_config", None)
     if cfg is None:
         cfg = getattr(hf, "compression_config", None)
+    if cfg is None:
+        # A multimodal draft can expose only the text config on model.config.
+        host = getattr(getattr(model, "vllm_config", None), "model_config", None)
+        root = getattr(host, "hf_config", None)
+        cfg = getattr(root, "quantization_config", None)
+        if cfg is None:
+            cfg = getattr(root, "compression_config", None)
     if isinstance(cfg, dict) and cfg.get("quant_method") in ("compressed-tensors", "slimquant_w4a8"):
-        return _indexer_selector(model, cfg)
+        wk = _indexer_selector(model, cfg)
+        gates = _dense_gate_names(model, cfg)
+        if not gates and wk is None:
+            return None
+        return lambda name: name in gates or (
+            name.endswith(".indexer.wk") and wk is not None and wk(name)
+        )
     return None
 
 
