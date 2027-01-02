@@ -25,6 +25,7 @@ _GDN_PREFILL_BACKEND_COMPILE_FACTOR = "VLLM_HCU_DAS_GDN_PREFILL_BACKEND"
 _GDN_DECODE_BACKEND_SWITCH = "VLLM_HCU_GDN_DECODE_BACKEND"
 _GDN_DECODE_BACKEND_COMPILE_FACTOR = "VLLM_HCU_DAS_GDN_DECODE_BACKEND"
 _GDN_MODEL_ROUTING_COMPILE_FACTOR = "VLLM_HCU_DAS_GDN_MODEL_ROUTING"
+_LIGHTOP_FUSION_COMPILE_FACTOR = "VLLM_HCU_DAS_LIGHTOP_FUSION_PASS"
 _GDN_BACKENDS = frozenset({"triton", "hcu-boltops", "hcu-aiter"})
 _FP8_FUSIONS_COMPILE_FACTOR = "VLLM_HCU_DAS_FP8_FUSIONS_ENABLED"
 _SHARED_OVERLAP_SWITCH = "HCU_DSV41_LL_SHARED_OVERLAP"
@@ -200,6 +201,13 @@ def gdn_model_routing_compile_identity() -> str:
     return f"qwen-gdn-model-v5|core-fused-mtp={int(gdn_core_fused_mtp_allowed())}"
 
 
+def lightop_fusion_compile_identity() -> str:
+    """Compile-cache identity for the LightOp post-grad fusion pass."""
+    from . import lightop_fusion_pass
+
+    return lightop_fusion_pass.compile_identity()
+
+
 def gdn_core_fused_mtp_allowed() -> bool:
     """Retain Core fusion only for explicit Triton or effective master OFF."""
     return gdn_decode_backend() == "triton"
@@ -366,6 +374,7 @@ def register_compile_factors(vllm_envs: object) -> None:
         _GDN_PREFILL_BACKEND_COMPILE_FACTOR: gdn_prefill_compile_identity,
         _GDN_DECODE_BACKEND_COMPILE_FACTOR: gdn_decode_compile_identity,
         _GDN_MODEL_ROUTING_COMPILE_FACTOR: gdn_model_routing_compile_identity,
+        _LIGHTOP_FUSION_COMPILE_FACTOR: lightop_fusion_compile_identity,
         _FP8_FUSIONS_COMPILE_FACTOR: fp8_fusions_enabled,
         # Core validates public names and Ray forwards registered variables.
         # Use the same effective getters as the compile factors so a disabled

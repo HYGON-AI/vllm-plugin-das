@@ -59,6 +59,10 @@ _MODEL_INSTALLERS = (
     "hcu_vllm_das.models.minimax_m3_kv",
     "hcu_vllm_das.quantization.mixed_projection",
     "hcu_vllm_das.quantization.channel_qkv",
+    "hcu_vllm_das.grouped_topk_lightop",
+    "hcu_vllm_das.layer_norm",
+    "hcu_vllm_das.fp8_group_quant_lightop",
+    "hcu_vllm_das.lightop_fusion_pass",
 )
 
 
