@@ -9,11 +9,10 @@ from hcu_adapter.infra.native_namespace import bind_native
 
 
 def _needs_ple_loader(config, quant=None, prefix="", *, runtime=None):
-    if not hcu_env.vllm_custom_ops_allowed():
-        return False
     text = getattr(config, "text_config", config)
     dtype = getattr(text, "ple_embedding_dtype", None)
     if dtype is not None or not getattr(text, "split_ngram_parts", None):
+        # Core 0.36 needs these checkpoint formats even for Torch-only lookup.
         return dtype in ("int8", "fp8_e4m3")
 
     # Ask Core about actual checkpoint names. A regex need not contain
@@ -131,8 +130,6 @@ def _bind(module):
 def _wrap_loader(native):
     @wraps(native)
     def load_weights(self, weights):
-        if not hcu_env.vllm_custom_ops_allowed():
-            return native(self, weights)
         from .ple_loader import HcuQwen4NGramEmbedding, ple_checkpoint_loading
 
         # Reload may run outside the constructor's vLLM config context.
@@ -157,6 +154,5 @@ def _bind_loader(module):
 
 
 def install():
-    if hcu_env.vllm_custom_ops_allowed():
-        post_import.on_module_loaded("vllm.models.qwen4_exp.amd.ple_layer", _bind)
-        post_import.on_module_loaded("vllm.models.qwen4_exp.amd.model", _bind_loader)
+    post_import.on_module_loaded("vllm.models.qwen4_exp.amd.ple_layer", _bind)
+    post_import.on_module_loaded("vllm.models.qwen4_exp.amd.model", _bind_loader)
