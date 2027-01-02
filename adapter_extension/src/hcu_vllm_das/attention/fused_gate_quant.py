@@ -60,6 +60,7 @@ def _sigmoid_mul_dynamic_quant_kernel(
     max_q,
     min_scale,
     IS_FP8: tl.constexpr,
+    IS_BF16: tl.constexpr,
 ):
     row = tl.program_id(0)
     offs = tl.arange(0, BLOCK_W)
@@ -67,8 +68,11 @@ def _sigmoid_mul_dynamic_quant_kernel(
     yv = tl.load(y_ptr + row * y_stride_m + offs, mask=mask, other=0.0).to(tl.float32)
     gv = tl.load(g_ptr + row * g_stride_m + offs, mask=mask, other=0.0).to(tl.float32)
     out = yv * tl.sigmoid(gv)
-    out_bf16 = out.to(tl.bfloat16).to(tl.float32)
-    amax = tl.max(tl.where(mask, tl.abs(out_bf16), 0.0), axis=0)
+    if IS_BF16:
+        out_cast = out.to(tl.bfloat16).to(tl.float32)
+    else:
+        out_cast = out.to(tl.float16).to(tl.float32)
+    amax = tl.max(tl.where(mask, tl.abs(out_cast), 0.0), axis=0)
     scale = tl.maximum(amax / max_q, min_scale)
     tl.store(scale_ptr + row, scale)
     q = tl.clamp(out / scale, -max_q, max_q)
@@ -114,6 +118,7 @@ def _hcu_sigmoid_mul_dynamic_quant_impl(
             max_q=max_q,
             min_scale=min_scale,
             IS_FP8=is_fp8,
+            IS_BF16=(attn_output.dtype == torch.bfloat16),
             num_warps=8,
         )
     return out_q.view(attn_output.shape), out_s.view(*attn_output.shape[:-1], 1)
@@ -183,7 +188,7 @@ def _is_eligible(
         and gate.device == attn_output.device
         and attn_output.dtype in (torch.bfloat16, torch.float16)
         and gate.dtype == attn_output.dtype
-        and attn_output.ndim >= 2
+        and attn_output.ndim == 2
         and gate.shape == attn_output.shape
     ):
         return False
@@ -201,6 +206,8 @@ def _is_eligible(
 def install() -> bool:
     """Install fused attention output gating + dynamic quant on Qwen3NextAttention."""
     _ensure_op_registered()
+    if torch.cuda.is_available():
+        _device_arch(torch.cuda.current_device())
     try:
         from vllm.model_executor.layers.fusion.quant_activation import (
             QuantizedActivation,

@@ -61,11 +61,48 @@ def warmup() -> bool:
     return scatter is not None and gather is not None
 
 
+def _remap_local_topk(
+    topk_ids: torch.Tensor,
+    expert_map: torch.Tensor | None,
+    num_local_experts: int | None = None,
+) -> torch.Tensor:
+    """Map global/sentinel expert IDs to local [0, E_local) or -1 without OOB access."""
+    if expert_map is not None:
+        if expert_map.numel() == 0:
+            local_topk = torch.full(
+                topk_ids.shape, -1, dtype=torch.int32, device=topk_ids.device
+            )
+        else:
+            valid = (topk_ids >= 0) & (topk_ids < expert_map.numel())
+            clamped = topk_ids.clamp(0, expert_map.numel() - 1)
+            mapped = expert_map[clamped]
+            if num_local_experts is not None:
+                valid = valid & (mapped >= 0) & (mapped < num_local_experts)
+            local_topk = torch.where(valid, mapped, torch.full_like(mapped, -1))
+    else:
+        local_topk = topk_ids
+        if num_local_experts is not None:
+            valid = (local_topk >= 0) & (local_topk < num_local_experts)
+            local_topk = torch.where(
+                valid, local_topk, torch.full_like(local_topk, -1)
+            )
+        else:
+            local_topk = torch.where(
+                local_topk >= 0, local_topk, torch.full_like(local_topk, -1)
+            )
+    if local_topk.dtype != torch.int32:
+        local_topk = local_topk.to(torch.int32)
+    if not local_topk.is_contiguous():
+        local_topk = local_topk.contiguous()
+    return local_topk
+
+
 def _can_use_lightop_scatter(
     recv_x: torch.Tensor,
     recv_x_scale: torch.Tensor,
     recv_topk: torch.Tensor,
     counts: torch.Tensor,
+    expert_start_loc: torch.Tensor,
     output_tensor: torch.Tensor,
     output_tensor_scale: torch.Tensor,
     m_indices: torch.Tensor,
@@ -90,25 +127,43 @@ def _can_use_lightop_scatter(
         and recv_x.is_contiguous()
     ):
         return False
+    rows, hidden = recv_x.shape
     if not (
         recv_x_scale.is_cuda
+        and recv_x_scale.ndim == 2
+        and recv_x_scale.shape[0] == rows
         and recv_x_scale.dtype == torch.float32
         and recv_x_scale.is_contiguous()
         and recv_topk.is_cuda
+        and recv_topk.ndim == 2
+        and recv_topk.shape[0] == rows
         and recv_topk.is_contiguous()
         and counts.is_cuda
+        and counts.ndim == 1
+        and counts.shape[0] > 0
         and counts.dtype == torch.int32
         and counts.is_contiguous()
+        and expert_start_loc.is_cuda
+        and expert_start_loc.ndim == 1
+        and expert_start_loc.shape[0] >= counts.shape[0]
         and output_tensor.is_cuda
+        and output_tensor.ndim == 2
+        and output_tensor.shape[1] == hidden
         and output_tensor.dtype == recv_x.dtype
         and output_tensor.is_contiguous()
         and output_tensor_scale.is_cuda
+        and output_tensor_scale.ndim == 2
+        and output_tensor_scale.shape[0] == output_tensor.shape[0]
+        and output_tensor_scale.shape[1] == recv_x_scale.shape[1]
         and output_tensor_scale.dtype == torch.float32
         and output_tensor_scale.is_contiguous()
         and m_indices.is_cuda
+        and m_indices.ndim == 1
+        and m_indices.shape[0] == output_tensor.shape[0]
         and m_indices.dtype == torch.int32
         and m_indices.is_contiguous()
         and output_index.is_cuda
+        and output_index.shape == recv_topk.shape
         and output_index.dtype == torch.int32
         and output_index.is_contiguous()
     ):
@@ -139,8 +194,9 @@ def ep_scatter_fast(
 
     NOTE: ``lightop.moe.ep_scatter`` mutates its ``counts`` buffer in-place as a
     running write cursor. We pass a private clone of ``num_recv_tokens_per_expert``
-    so caller-owned counts are never mutated, and initialize ``output_index`` to
-    ``-1`` so unmapped/padding slots remain safely ignored by ``ep_gather``.
+    so caller-owned counts are never mutated, populate ``expert_start_loc`` on
+    device matching Core's contract, and initialize ``output_index`` to ``-1`` so
+    unmapped/padding slots remain safely ignored by ``ep_gather``.
     """
     scatter_fn, _ = _resolve_providers()
     if scatter_fn is not None and _can_use_lightop_scatter(
@@ -148,6 +204,7 @@ def ep_scatter_fast(
         recv_x_scale,
         recv_topk,
         num_recv_tokens_per_expert,
+        expert_start_loc,
         output_tensor,
         output_tensor_scale,
         m_indices,
@@ -157,23 +214,25 @@ def ep_scatter_fast(
         pack_ue8m0,
         use_psum_layout,
     ):
-        # LightOp ep_scatter expects local expert indices in [0, E_local) or -1.
-        # Remap explicitly with upper-bound check so OOB sentinel IDs map to -1.
-        local_topk = recv_topk
-        if expert_map is not None:
-            valid = (local_topk >= 0) & (local_topk < expert_map.numel())
-            clamped = local_topk.clamp(0, max(expert_map.numel() - 1, 0))
-            mapped = expert_map[clamped]
-            local_topk = torch.where(valid, mapped, torch.full_like(mapped, -1))
-        if local_topk.dtype != torch.int32:
-            local_topk = local_topk.to(torch.int32)
-        if not local_topk.is_contiguous():
-            local_topk = local_topk.contiguous()
+        num_local_experts = int(num_recv_tokens_per_expert.shape[0])
+        local_topk = _remap_local_topk(
+            recv_topk, expert_map, num_local_experts=num_local_experts
+        )
+        # Populate expert_start_loc on device (graph-safe, zero host sync) to
+        # match Core ep_scatter's post-scatter contract:
+        #   _fwd_kernel_ep_scatter_1 sets starts[i] = sum_{j < i} align_up(counts[j], align_m)
+        #   _fwd_kernel_ep_scatter_2 atomically increments each entry by counts[i]
+        #   so after ep_scatter returns, expert_start_loc[i] == starts[i] + counts[i] (ends).
+        align_i = int(align_m)
+        counts_i64 = num_recv_tokens_per_expert.to(torch.int64)
+        aligned_counts = ((counts_i64 + align_i - 1) // align_i) * align_i
+        ends = torch.cumsum(aligned_counts, dim=0) - aligned_counts + counts_i64
+        expert_start_loc[:num_local_experts].copy_(ends.to(expert_start_loc.dtype))
+
         output_index.fill_(-1)
         # CRITICAL: LightOp ep_scatter mutates counts in-place into the running
         # offset cursor; pass a fresh raw clone so caller's counts stay intact.
         counts_scratch = num_recv_tokens_per_expert.clone()
-        num_local_experts = int(num_recv_tokens_per_expert.shape[0])
         scatter_fn(
             recv_x,
             recv_x_scale,
@@ -185,7 +244,7 @@ def ep_scatter_fast(
             m_indices,
             output_index,
             num_local_experts,
-            int(align_m),
+            align_i,
         )
         return
 
@@ -262,16 +321,7 @@ def ep_gather_fast(
         input_index,
         output_tensor,
     ):
-        local_topk = recv_topk_ids
-        if expert_map is not None:
-            valid = (local_topk >= 0) & (local_topk < expert_map.numel())
-            clamped = local_topk.clamp(0, max(expert_map.numel() - 1, 0))
-            mapped = expert_map[clamped]
-            local_topk = torch.where(valid, mapped, torch.full_like(mapped, -1))
-        if local_topk.dtype != torch.int32:
-            local_topk = local_topk.to(torch.int32)
-        if not local_topk.is_contiguous():
-            local_topk = local_topk.contiguous()
+        local_topk = _remap_local_topk(recv_topk_ids, expert_map)
         weights = recv_topk_weight if recv_topk_weight.is_contiguous() else recv_topk_weight.contiguous()
         gather_fn(
             input_tensor,

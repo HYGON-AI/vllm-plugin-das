@@ -69,6 +69,7 @@ def _gated_rmsnorm_dynamic_quant_kernel(
     max_q,
     min_scale,
     IS_FP8: tl.constexpr,
+    IS_BF16: tl.constexpr,
 ):
     row = tl.program_id(0)
     offs_h = tl.arange(0, H)[:, None]
@@ -81,7 +82,11 @@ def _gated_rmsnorm_dynamic_quant_kernel(
 
     var = tl.sum(xv * xv, axis=1)[:, None] / D
     y = (xv * tl.rsqrt(var + eps) * w) * (zv * tl.sigmoid(zv))
-    amax = tl.max(tl.abs(y.to(tl.bfloat16).to(tl.float32)))
+    if IS_BF16:
+        y_cast = y.to(tl.bfloat16).to(tl.float32)
+    else:
+        y_cast = y.to(tl.float16).to(tl.float32)
+    amax = tl.max(tl.abs(y_cast))
     scale = tl.maximum(amax / max_q, min_scale)
     tl.store(scale_ptr + row, scale)
 
@@ -127,6 +132,7 @@ def _hcu_gated_rmsnorm_dynamic_quant_impl(
             max_q=max_q,
             min_scale=min_scale,
             IS_FP8=is_fp8,
+            IS_BF16=(x.dtype == torch.bfloat16),
             num_warps=8,
         )
     return out_q, out_s
@@ -238,6 +244,8 @@ def _is_eligible(
 def install() -> bool:
     """Install fused GDN gated RMSNorm + quant on QwenGatedDeltaNetAttention."""
     _ensure_op_registered()
+    if torch.cuda.is_available():
+        _device_arch(torch.cuda.current_device())
     try:
         from vllm.model_executor.layers.fusion.quant_activation import (
             QuantizedActivation,

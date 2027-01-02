@@ -244,6 +244,10 @@ class ChannelFP8ContiguousExperts(mk.FusedMoEExpertsModular):
     def __init__(self, moe_config, quant_config, max_num_tokens=None, num_dispatchers=None):
         super().__init__(moe_config, quant_config, max_num_tokens, num_dispatchers)
         self.packed = None
+        # Pre-resolve LightOp EP scatter/gather providers outside graph capture.
+        from . import lightop_ep_permute
+
+        lightop_ep_permute.warmup()
 
     @staticmethod
     def activation_format():
@@ -376,7 +380,8 @@ class ChannelFP8MaskedExperts(ChannelFP8ContiguousExperts):
         # is 1.15x-1.28x faster than unfused GEMM + LightOp quant (clamped
         # swiglustep stays on the unfused path where it is faster).
         if (
-            deepgemm_masked is _DEFAULT_DEEPGEMM_MASKED
+            activation == MoEActivation.SILU
+            and deepgemm_masked is _DEFAULT_DEEPGEMM_MASKED
             and fuse_silu_mul_fp8_quant_ep is _DEFAULT_FUSE_SILU_EP
             and _can_use_masked_act_quant_fused(self.quant_config.gemm1_clamp_limit)
         ):

@@ -425,11 +425,15 @@ def _synchronized_extent(
     """Determine a rank-consistent row extent so all EP ranks launch identical rounds."""
     parallel = moe.moe_parallel_config
     dp_size = int(getattr(parallel, "dp_size", 1) or 1)
+    uneven = (
+        dp_size > 1
+        or int(getattr(parallel, "pcp_size", 1) or 1) > 1
+        or bool(getattr(parallel, "is_sequence_parallel", False))
+    )
     if is_forward_context_available():
         ctx = get_forward_context()
         # Consult synchronized DP metadata BEFORE any rank-local batch_descriptor,
-        # because batch_descriptor.num_tokens can differ across DP ranks during
-        # uneven DP+EP prefills.
+        # because batch_descriptor.num_tokens can differ across DP/PCP/SP ranks.
         dp_meta = getattr(ctx, "dp_metadata", None)
         if dp_meta is not None:
             max_across = getattr(dp_meta, "max_tokens_across_dp_cpu", None)
@@ -448,17 +452,12 @@ def _synchronized_extent(
                 return max(int(local_rows), max(int(s) for s in local_sizes))
         desc = getattr(ctx, "batch_descriptor", None)
         if (
-            dp_size <= 1
+            not uneven
             and desc is not None
             and getattr(desc, "num_tokens", None) is not None
         ):
             return max(int(local_rows), int(desc.num_tokens))
 
-    uneven = (
-        dp_size > 1
-        or int(getattr(parallel, "pcp_size", 1) or 1) > 1
-        or bool(getattr(parallel, "is_sequence_parallel", False))
-    )
     if not uneven or local_rows <= capacity:
         # Inside HIP Graph capture or balanced TP+EP, single-round launch needs
         # no host collective.
@@ -472,8 +471,19 @@ def _synchronized_extent(
         )
     if not dist.is_initialized():
         return int(local_rows)
-    sync_group = getattr(ep_group, "cpu_group", None) or getattr(ep_group, "device_group", None)
-    t = torch.tensor([int(local_rows)], dtype=torch.int64, device="cpu")
+    cpu_group = getattr(ep_group, "cpu_group", None)
+    device_group = getattr(ep_group, "device_group", None)
+    if cpu_group is not None:
+        sync_group = cpu_group
+        tensor_device: str | torch.device = "cpu"
+    else:
+        sync_group = device_group
+        tensor_device = (
+            torch.device("cuda", torch.cuda.current_device())
+            if torch.cuda.is_available()
+            else "cpu"
+        )
+    t = torch.tensor([int(local_rows)], dtype=torch.int64, device=tensor_device)
     dist.all_reduce(t, op=dist.ReduceOp.MAX, group=sync_group)
     return int(t.item())
 
@@ -757,7 +767,11 @@ class _UnifiedMegaKernel(mk.FusedMoEKernel):
         # _UnifiedMegaPrepare inherits PassThroughPrepareAndFinalize (supports_async=False),
         # so vLLM 0.36's MoERunner schedules shared_experts externally and expects only
         # the routed output tensor here.
-        output = torch.empty_like(hidden_states)
+        output = torch.empty(
+            hidden_states.shape,
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
+        )
         self.fused_experts.run(output, hidden_states, topk_ids, topk_weights)
         return output
 
@@ -923,7 +937,7 @@ class HcuDeepGemmMegaMoEMethod(FusedMoEMethodBase):
         tuple[torch.Tensor, torch.Tensor],
         tuple[str, ...],
     ]:
-        """Phase 1: perform all local weight packing without touching collectives."""
+        """Phase 2: perform all local weight packing after SymmBuffer setup."""
         if self.quant_mode == "fp8":
             w13 = layer.w13_weight.data.contiguous()
             w2 = layer.w2_weight.data.contiguous()

@@ -210,7 +210,14 @@ def test_deepgemm_megamoe_eligibility_guards(monkeypatch):
 
 def test_deepgemm_megamoe_two_phase_sync_destroy_padding_and_empty_rank(monkeypatch):
     import torch.distributed as dist
+    from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
+        DecoderReplayCudaGraphManager,
+    )
     from hcu_vllm_das.moe import deepgemm_megamoe as mod
+
+    monkeypatch.setattr(
+        DecoderReplayCudaGraphManager, "run", DecoderReplayCudaGraphManager.run
+    )
 
     mega, calls, destroyed = _make_fake_mega(mls_enabled=True)
     mega.fp8_enabled_for_config = lambda **kw: True
@@ -371,9 +378,10 @@ def test_lightop_ep_permute_clones_aligned_counts_and_respects_guards(monkeypatc
     monkeypatch.delenv("HCU_DISABLE_OPS", raising=False)
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
 
-    counts = _cuda_like(torch.tensor([3, 257], dtype=torch.int32))
+    counts = _cuda_like(torch.tensor([3, 257, 10], dtype=torch.int32))
     counts_orig = counts.clone()
-    emap = _cuda_like(torch.tensor([0, 1, -1, -1], dtype=torch.int32))
+    emap = _cuda_like(torch.tensor([0, 1, 2, -1], dtype=torch.int32))
+    starts = _cuda_like(torch.full((3,), -99, dtype=torch.int32))
     # Include out-of-bounds sentinel ID 99 to test upper-bound clamping safety!
     topk = _cuda_like(torch.tensor([[0, 99], [1, -1]], dtype=torch.int32))
     mod.ep_scatter_fast(
@@ -381,30 +389,86 @@ def test_lightop_ep_permute_clones_aligned_counts_and_respects_guards(monkeypatc
         recv_x_scale=_cuda_like(torch.ones((2, 1), dtype=torch.float32)),
         recv_topk=topk,
         num_recv_tokens_per_expert=counts,
-        expert_start_loc=_cuda_like(torch.zeros((2,), dtype=torch.int32)),
+        expert_start_loc=starts,
         expert_map=emap,
-        output_tensor=_cuda_like(torch.zeros((768, 128), dtype=torch.float8_e4m3fn)),
-        output_tensor_scale=_cuda_like(torch.zeros((768, 1), dtype=torch.float32)),
-        m_indices=_cuda_like(torch.full((768,), -1, dtype=torch.int32)),
+        output_tensor=_cuda_like(torch.zeros((1024, 128), dtype=torch.float8_e4m3fn)),
+        output_tensor_scale=_cuda_like(torch.zeros((1024, 1), dtype=torch.float32)),
+        m_indices=_cuda_like(torch.full((1024,), -1, dtype=torch.int32)),
         output_index=_cuda_like(torch.zeros((2, 2), dtype=torch.int32)),
         align_m=256,
         block_size=128,
     )
     assert len(seen) == 1 and seen[0][0] == "scatter"
-    assert torch.equal(seen[0][1], torch.tensor([3, 257], dtype=torch.int32))
+    assert torch.equal(seen[0][1], torch.tensor([3, 257, 10], dtype=torch.int32))
     assert seen[0][2][0, 1].item() == -1  # out-of-bounds sentinel 99 mapped to -1
-    assert seen[0][3] is None and seen[0][4] == 2 and seen[0][5] == 256
+    assert seen[0][3] is None and seen[0][4] == 3 and seen[0][5] == 256
     assert torch.equal(counts, counts_orig)  # caller's counts untouched!
+    # expert_start_loc populated matching Core ep_scatter post-scatter ends:
+    # starts = [0, 256, 768], ends = starts + counts = [3, 513, 778]
+    assert starts.tolist() == [3, 513, 778]
+
+    # Empty expert_map (numel == 0) must map all IDs to -1 without OOB indexing!
+    empty_emap = _cuda_like(torch.empty((0,), dtype=torch.int32))
+    mod.ep_scatter_fast(
+        recv_x=_cuda_like(torch.zeros((2, 128), dtype=torch.float8_e4m3fn)),
+        recv_x_scale=_cuda_like(torch.ones((2, 1), dtype=torch.float32)),
+        recv_topk=topk,
+        num_recv_tokens_per_expert=counts,
+        expert_start_loc=starts,
+        expert_map=empty_emap,
+        output_tensor=_cuda_like(torch.zeros((1024, 128), dtype=torch.float8_e4m3fn)),
+        output_tensor_scale=_cuda_like(torch.zeros((1024, 1), dtype=torch.float32)),
+        m_indices=_cuda_like(torch.full((1024,), -1, dtype=torch.int32)),
+        output_index=_cuda_like(torch.zeros((2, 2), dtype=torch.int32)),
+        align_m=256,
+        block_size=128,
+    )
+    assert seen[-1][2].tolist() == [[-1, -1], [-1, -1]]
+
+    # expert_map=None must still mask >= num_local_experts sentinel IDs to -1!
+    mod.ep_scatter_fast(
+        recv_x=_cuda_like(torch.zeros((2, 128), dtype=torch.float8_e4m3fn)),
+        recv_x_scale=_cuda_like(torch.ones((2, 1), dtype=torch.float32)),
+        recv_topk=topk,
+        num_recv_tokens_per_expert=counts,
+        expert_start_loc=starts,
+        expert_map=None,
+        output_tensor=_cuda_like(torch.zeros((1024, 128), dtype=torch.float8_e4m3fn)),
+        output_tensor_scale=_cuda_like(torch.zeros((1024, 1), dtype=torch.float32)),
+        m_indices=_cuda_like(torch.full((1024,), -1, dtype=torch.int32)),
+        output_index=_cuda_like(torch.zeros((2, 2), dtype=torch.int32)),
+        align_m=256,
+        block_size=128,
+    )
+    assert seen[-1][2].tolist() == [[0, -1], [1, -1]]
+
+    # Mismatched output_tensor_scale rows -> safely falls back to Core.
+    mod.ep_scatter_fast(
+        recv_x=_cuda_like(torch.zeros((2, 128), dtype=torch.float8_e4m3fn)),
+        recv_x_scale=_cuda_like(torch.ones((2, 1), dtype=torch.float32)),
+        recv_topk=topk,
+        num_recv_tokens_per_expert=counts,
+        expert_start_loc=starts,
+        expert_map=emap,
+        output_tensor=_cuda_like(torch.zeros((1024, 128), dtype=torch.float8_e4m3fn)),
+        output_tensor_scale=_cuda_like(torch.zeros((512, 1), dtype=torch.float32)),
+        m_indices=_cuda_like(torch.full((1024,), -1, dtype=torch.int32)),
+        output_index=_cuda_like(torch.zeros((2, 2), dtype=torch.int32)),
+        align_m=256,
+        block_size=128,
+    )
+    assert core_calls == ["core_scatter"]
+    core_calls.clear()
 
     mod.ep_gather_fast(
-        input_tensor=_cuda_like(torch.zeros((768, 128), dtype=torch.bfloat16)),
+        input_tensor=_cuda_like(torch.zeros((1024, 128), dtype=torch.bfloat16)),
         recv_topk_ids=topk,
         recv_topk_weight=_cuda_like(torch.ones((2, 2), dtype=torch.float32)),
         input_index=_cuda_like(torch.zeros((2, 2), dtype=torch.int32)),
         expert_map=emap,
         output_tensor=_cuda_like(torch.zeros((2, 128), dtype=torch.bfloat16)),
     )
-    assert len(seen) == 2 and seen[1][0] == "gather"
+    assert seen[-1][0] == "gather"
 
     # Master switch OFF -> falls back to Core
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
@@ -413,11 +477,11 @@ def test_lightop_ep_permute_clones_aligned_counts_and_respects_guards(monkeypatc
         recv_x_scale=_cuda_like(torch.ones((2, 1), dtype=torch.float32)),
         recv_topk=topk,
         num_recv_tokens_per_expert=counts,
-        expert_start_loc=_cuda_like(torch.zeros((2,), dtype=torch.int32)),
+        expert_start_loc=starts,
         expert_map=emap,
-        output_tensor=_cuda_like(torch.zeros((768, 128), dtype=torch.float8_e4m3fn)),
-        output_tensor_scale=_cuda_like(torch.zeros((768, 1), dtype=torch.float32)),
-        m_indices=_cuda_like(torch.full((768,), -1, dtype=torch.int32)),
+        output_tensor=_cuda_like(torch.zeros((1024, 128), dtype=torch.float8_e4m3fn)),
+        output_tensor_scale=_cuda_like(torch.zeros((1024, 1), dtype=torch.float32)),
+        m_indices=_cuda_like(torch.full((1024,), -1, dtype=torch.int32)),
         output_index=_cuda_like(torch.zeros((2, 2), dtype=torch.int32)),
         align_m=256,
         block_size=128,
@@ -426,9 +490,11 @@ def test_lightop_ep_permute_clones_aligned_counts_and_respects_guards(monkeypatc
 
 
 def test_aiter_topk_softmax_admission_and_padding(monkeypatch):
+    from vllm.model_executor.layers.fused_moe.router import fused_topk_router as ftr
     from hcu_vllm_das import router_topk_softmax as mod
 
-    monkeypatch.setattr(mod, "_PROVIDER", lambda *a: None)
+    provider_calls = []
+    monkeypatch.setattr(mod, "_PROVIDER", lambda *a: provider_calls.append(a))
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     monkeypatch.delenv("HCU_DISABLE_OPS", raising=False)
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
@@ -442,7 +508,29 @@ def test_aiter_topk_softmax_admission_and_padding(monkeypatch):
     assert mod._is_eligible(w, ids, slots, g256) is True
     assert mod._is_eligible(w, ids, slots, g384) is False  # E > 256 must stay Core
 
+    # Static dim-1 width mismatch rejected even during torch.compile tracing.
+    ids_bad_k = _cuda_like(torch.zeros((4, 4), dtype=torch.int32))
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    assert mod._is_eligible(w, ids_bad_k, slots, g256) is False
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+
+    # Empty batch (rows == 0) early-returns cleanly without invoking aiter.
+    mod._hcu_aiter_topk_softmax_impl(
+        torch.empty((0, 8), dtype=torch.float32),
+        torch.empty((0, 8), dtype=torch.int32),
+        torch.empty((0, 8), dtype=torch.int32),
+        torch.empty((0, 64), dtype=torch.float32),
+        True,
+    )
+    assert provider_calls == []
+
+    # install() skips _resolve_provider when master switch is OFF.
+    monkeypatch.setattr(ftr, "vllm_topk_softmax", ftr.vllm_topk_softmax)
+    resolve_calls = []
+    monkeypatch.setattr(mod, "_resolve_provider", lambda: resolve_calls.append(1))
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert mod.install() is True
+    assert resolve_calls == []
     assert mod._is_eligible(w, ids, slots, g256) is False
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS")
 
@@ -467,6 +555,9 @@ def test_triton_quant_activation_and_attention_fusion_guards(monkeypatch):
     from hcu_vllm_das.attention import fused_gated_norm_quant as norm_mod
     from hcu_vllm_das.quantization import triton_quant_activation as qa_mod
 
+    monkeypatch.setattr(
+        TritonFp8LinearKernel, "input_quant_key", TritonFp8LinearKernel.input_quant_key
+    )
     assert qa_mod.install() is True
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     monkeypatch.delenv("HCU_DISABLE_OPS", raising=False)
@@ -479,8 +570,6 @@ def test_triton_quant_activation_and_attention_fusion_guards(monkeypatch):
     fp8_k.config = SimpleNamespace(activation_quant_key=kFp8StaticTensorSym)
     assert fp8_k.input_quant_key() == kFp8StaticTensorSym
 
-    int8_k = object.__new__(TritonInt8LinearKernel)
-    int8_k.config = SimpleNamespace(is_static_input_scheme=False, input_symmetric=True)
     # TritonInt8LinearKernel remains untouched so native INT8 callable anchors stay intact.
     assert not hasattr(TritonInt8LinearKernel.apply_weights, "__wrapped__")
 
@@ -497,6 +586,10 @@ def test_triton_quant_activation_and_attention_fusion_guards(monkeypatch):
     g = _cuda_like(torch.randn((4, 2048), dtype=torch.bfloat16))
     assert gate_mod._is_eligible(y, g, kFp8DynamicTokenSym) is True
     assert gate_mod._is_eligible(y, g, kInt8DynamicTokenSym) is True
+    # 3D [M, H, D] must be rejected so fused_gate_quant never computes per-head scale.
+    y3d = _cuda_like(torch.randn((4, 8, 256), dtype=torch.bfloat16))
+    g3d = _cuda_like(torch.randn((4, 8, 256), dtype=torch.bfloat16))
+    assert gate_mod._is_eligible(y3d, g3d, kFp8DynamicTokenSym) is False
     assert gate_mod._is_eligible(_cuda_like(torch.randn((4, 9000), dtype=torch.bfloat16)), _cuda_like(torch.randn((4, 9000), dtype=torch.bfloat16)), kFp8DynamicTokenSym) is False
 
     x3 = _cuda_like(torch.randn((4, 16, 128), dtype=torch.bfloat16))
@@ -527,10 +620,21 @@ def test_triton_quant_activation_and_attention_fusion_guards(monkeypatch):
 
 
 def test_megamoe_dp_extent_chunk_padding_v4_pcp_and_int8_consumer(monkeypatch):
-    from functools import wraps
+    import torch.distributed as dist
     from hcu_vllm_das.moe import deepgemm_megamoe as mod
     from hcu_vllm_das.quantization import channel_fp8_moe, triton_quant_activation, v41_int8_consumer
+    from vllm.model_executor.kernels.linear.fp8.triton import TritonFp8LinearKernel
     from vllm.model_executor.kernels.linear.int8.triton import TritonInt8LinearKernel
+    from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
+        DecoderReplayCudaGraphManager,
+    )
+
+    monkeypatch.setattr(
+        TritonFp8LinearKernel, "input_quant_key", TritonFp8LinearKernel.input_quant_key
+    )
+    monkeypatch.setattr(
+        DecoderReplayCudaGraphManager, "run", DecoderReplayCudaGraphManager.run
+    )
 
     # 1. Uneven DP+EP: _synchronized_extent MUST prefer dp_metadata over rank-local batch_descriptor.
     moe_dp = _make_moe_config(ep_size=2, dp_size=2, num_experts=16, hidden=512, inter=256, topk=2)
@@ -546,6 +650,46 @@ def test_megamoe_dp_extent_chunk_padding_v4_pcp_and_int8_consumer(monkeypatch):
     monkeypatch.setattr(mod, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(mod, "get_forward_context", lambda: fake_ctx)
     assert mod._synchronized_extent(moe_dp, None, 1024, 4096) == 8192
+
+    # 1b. PCP+EP and TP+SP with dp_size==1 MUST NOT short-circuit to rank-local
+    #     batch_descriptor, and when cpu_group is None MUST use device_group with
+    #     a CUDA tensor (never CPU tensor on RCCL/NCCL group).
+    seen_reduces = []
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(mod, "_is_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    orig_tensor = torch.tensor
+    created_devices = []
+
+    def fake_tensor(data, *, dtype=None, device=None):
+        created_devices.append(str(device))
+        return orig_tensor(data, dtype=dtype, device="cpu")
+
+    def fake_all_reduce(t, op=None, group=None):
+        seen_reduces.append((int(t.item()), group))
+        t.fill_(8192)
+
+    monkeypatch.setattr(mod.torch, "tensor", fake_tensor)
+    monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
+    monkeypatch.setattr(
+        mod,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            batch_descriptor=SimpleNamespace(num_tokens=1024), dp_metadata=None
+        ),
+    )
+    ep_no_cpu = SimpleNamespace(cpu_group=None, device_group="rccl_dev_grp")
+    for moe_uneven in (
+        _make_moe_config(ep_size=4, pcp_size=4, dp_size=1),
+        _make_moe_config(ep_size=4, is_sp=True, dp_size=1),
+    ):
+        assert mod._synchronized_extent(moe_uneven, ep_no_cpu, 1024, 4096) == 8192
+    assert seen_reduces == [(1024, "rccl_dev_grp"), (1024, "rccl_dev_grp")]
+    assert created_devices == ["cuda:0", "cuda:0"]
+    monkeypatch.setattr(mod.torch, "tensor", orig_tensor)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 
     # 2. Multi-chunk run() with VLLM_MOE_SKIP_PADDING=1 MUST slice is_padding at chunk_offset.
     mega, calls, _ = _make_fake_mega(mls_enabled=True)

@@ -332,6 +332,8 @@ class HcuCTContiguousExperts(_Experts):
     ALIGNMENT=256
     def __init__(self,moe,quant,weights,ops):
         super().__init__(moe,quant);self.weights=weights;self.ops=ops
+        from . import lightop_ep_permute
+        lightop_ep_permute.warmup()
         from importlib.metadata import version
         self._fixed_segment_alignment = 256
         if (version("deepgemm").endswith(".g5a7dc6") and self.w1_scale.shape[0] == 104

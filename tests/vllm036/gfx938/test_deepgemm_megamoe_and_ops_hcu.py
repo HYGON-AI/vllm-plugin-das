@@ -19,14 +19,19 @@ def hcu_gfx938():
         pytest.fail("gfx938 HCU device required")
     arch = torch.cuda.get_device_properties(0).gcnArchName.split(":", 1)[0]
     assert arch == "gfx938", f"Expected gfx938, got {arch}"
-    if os.environ.get("VLLM_PLUGINS") == "__disabled__":
+    prev_plugins = os.environ.get("VLLM_PLUGINS")
+    if prev_plugins == "__disabled__":
         os.environ.pop("VLLM_PLUGINS", None)
-    from vllm.platforms import current_platform
-    from vllm.plugins import load_general_plugins
+    try:
+        from vllm.platforms import current_platform
+        from vllm.plugins import load_general_plugins
 
-    _ = current_platform.device_name
-    load_general_plugins()
-    return arch
+        _ = current_platform.device_name
+        load_general_plugins()
+        yield arch
+    finally:
+        if prev_plugins is not None:
+            os.environ["VLLM_PLUGINS"] = prev_plugins
 
 
 def _cos(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -79,6 +84,7 @@ def test_lightop_ep_scatter_and_gather_parity_and_graph_replay(hcu_gfx938, dtype
     out_ref = torch.empty_like(out_lo)
 
     def run_fast():
+        m_lo.fill_(-1)
         ep_scatter_fast(
             recv_x=x, recv_x_scale=xs, recv_topk=topk_ids,
             num_recv_tokens_per_expert=counts, expert_start_loc=starts_lo,
@@ -92,6 +98,7 @@ def test_lightop_ep_scatter_and_gather_parity_and_graph_replay(hcu_gfx938, dtype
         )
 
     def run_core():
+        m_ref.fill_(-1)
         core_scatter(
             recv_x=x, recv_x_scale=xs, recv_topk=topk_ids,
             num_recv_tokens_per_expert=counts, expert_start_loc=starts_ref,
@@ -108,9 +115,11 @@ def test_lightop_ep_scatter_and_gather_parity_and_graph_replay(hcu_gfx938, dtype
     run_core()
     torch.cuda.synchronize()
     assert torch.equal(counts, counts_snap), "caller counts must not be mutated"
+    assert torch.equal(starts_lo, starts_ref), "expert_start_loc must match Core ep_scatter"
+    assert torch.equal(m_lo, m_ref), "m_indices must match Core ep_scatter"
     assert _cos(out_lo, out_ref) > 0.99999
 
-    # Capture HIP Graph, change inputs, replay, and compare!
+    # Capture HIP Graph, mutate inputs + topk_ids + counts, replay, and compare!
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
         run_fast()
@@ -119,9 +128,17 @@ def test_lightop_ep_scatter_and_gather_parity_and_graph_replay(hcu_gfx938, dtype
     else:
         x.copy_(torch.randint(-64, 64, (M, K), dtype=dtype, device="cuda"))
     xs.copy_(torch.rand((M, 1), dtype=torch.float32, device="cuda") * 0.2 + 0.02)
+    new_topk = torch.randint(0, E_global, (M, topk), dtype=torch.int32, device="cuda")
+    new_topk[-1, -1] = -1
+    topk_ids.copy_(new_topk)
+    mapped2 = expert_map[new_topk.clamp(min=0)] if expert_map is not None else new_topk
+    mapped2 = torch.where(new_topk >= 0, mapped2, torch.full_like(mapped2, -1))
+    counts.copy_(torch.bincount(mapped2[mapped2 >= 0], minlength=E_local).to(torch.int32))
     g.replay()
     run_core()
     torch.cuda.synchronize()
+    assert torch.equal(starts_lo, starts_ref)
+    assert torch.equal(m_lo, m_ref)
     assert _cos(out_lo, out_ref) > 0.99999
 
 
@@ -176,11 +193,39 @@ def test_deepgemm_masked_fp8_act_quant_fused_parity_and_graph_replay(hcu_gfx938)
             assert _cos(ref_dq, fus_dq) > 0.999
 
 
-def test_aiter_topk_softmax_parity_and_graph_replay(hcu_gfx938):
+def test_aiter_topk_softmax_parity_and_graph_replay(hcu_gfx938, monkeypatch):
     from vllm.model_executor.layers.fused_moe.router import fused_topk_router as mod
     from hcu_vllm_das import router_topk_softmax as aiter_mod
 
+    monkeypatch.setattr(mod, "vllm_topk_softmax", mod.vllm_topk_softmax)
     assert aiter_mod.install() is True
+
+    # Empty batch (rows == 0) must safely early-return on real HCU.
+    torch.ops.vllm.hcu_aiter_topk_softmax(
+        torch.empty((0, 8), dtype=torch.float32, device="cuda"),
+        torch.empty((0, 8), dtype=torch.int32, device="cuda"),
+        torch.empty((0, 8), dtype=torch.int32, device="cuda"),
+        torch.empty((0, 64), dtype=torch.float32, device="cuda"),
+        True,
+    )
+
+    # Verify both non-power-of-2 (60, 72, 160) and power-of-2 (256) expert counts.
+    for E in (60, 72, 160, 256):
+        M, topk = 16, 8
+        logits = torch.randn((M, E), dtype=torch.float32, device="cuda")
+        w_fast = torch.empty((M, topk), dtype=torch.float32, device="cuda")
+        i_fast = torch.empty((M, topk), dtype=torch.int32, device="cuda")
+        s_fast = torch.empty((M, topk), dtype=torch.int32, device="cuda")
+        w_ref = torch.empty_like(w_fast)
+        i_ref = torch.empty_like(i_fast)
+        s_ref = torch.empty_like(s_fast)
+
+        mod.vllm_topk_softmax(w_fast, i_fast, s_fast, logits, True)
+        mod.vllm_topk_softmax._hcu_original(w_ref, i_ref, s_ref, logits, True)
+        torch.cuda.synchronize()
+        assert torch.equal(i_fast, i_ref), f"topk indices mismatch for E={E}"
+        assert torch.allclose(w_fast, w_ref, atol=1e-5, rtol=1e-5), f"weights mismatch for E={E}"
+
     M, E, topk = 16, 256, 8
     logits = torch.randn((M, E), dtype=torch.float32, device="cuda")
     w_fast = torch.empty((M, topk), dtype=torch.float32, device="cuda")
@@ -205,8 +250,9 @@ def test_aiter_topk_softmax_parity_and_graph_replay(hcu_gfx938):
     assert torch.allclose(w_fast, w_ref, atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.parametrize("in_dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("is_fp8", [True, False])
-def test_fused_gate_and_gated_norm_quant_parity_and_graph_replay(hcu_gfx938, is_fp8):
+def test_fused_gate_and_gated_norm_quant_parity_and_graph_replay(hcu_gfx938, in_dtype, is_fp8):
     from vllm import _custom_ops as ops
     from hcu_vllm_das.attention import fused_gate_quant as gate_mod
     from hcu_vllm_das.attention import fused_gated_norm_quant as norm_mod
@@ -217,8 +263,8 @@ def test_fused_gate_and_gated_norm_quant_parity_and_graph_replay(hcu_gfx938, is_
 
     # 1. Fused sigmoid gate + quant (non-power-of-2 width W=3072 + changed-input graph replay)
     M, W = 16, 3072
-    y = torch.randn((M, W), dtype=torch.bfloat16, device="cuda")
-    gate = torch.randn((M, W), dtype=torch.bfloat16, device="cuda")
+    y = torch.randn((M, W), dtype=in_dtype, device="cuda")
+    gate = torch.randn((M, W), dtype=in_dtype, device="cuda")
     q_out, s_out = torch.ops.vllm.hcu_sigmoid_mul_dynamic_quant(y, gate, is_fp8)
     torch.cuda.synchronize()
 
@@ -239,11 +285,11 @@ def test_fused_gate_and_gated_norm_quant_parity_and_graph_replay(hcu_gfx938, is_
 
     # 2. Fused GDN per-head gated RMSNorm + quant (including strided z slice + graph replay)
     H, D = 16, 128
-    x = torch.randn((M, H, D), dtype=torch.bfloat16, device="cuda")
-    z_parent = torch.randn((M, H * 2, D), dtype=torch.bfloat16, device="cuda")
+    x = torch.randn((M, H, D), dtype=in_dtype, device="cuda")
+    z_parent = torch.randn((M, H * 2, D), dtype=in_dtype, device="cuda")
     z = z_parent[:, H:, :]  # intentionally non-contiguous strided view!
     assert not z.is_contiguous()
-    w = torch.randn((D,), dtype=torch.bfloat16, device="cuda") + 1.0
+    w = torch.randn((D,), dtype=in_dtype, device="cuda") + 1.0
 
     _, _ = torch.ops.vllm.hcu_gated_rmsnorm_dynamic_quant(x, z, w, 1e-6, is_fp8)
     torch.cuda.synchronize()

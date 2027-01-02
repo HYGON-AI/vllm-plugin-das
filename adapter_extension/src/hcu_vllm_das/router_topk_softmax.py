@@ -69,6 +69,8 @@ def _hcu_aiter_topk_softmax_impl(
     gating_output: torch.Tensor,
     renormalize: bool,
 ) -> None:
+    if gating_output.shape[0] == 0:
+        return
     provider = _resolve_provider()
     if provider is None:
         raise RuntimeError("aiter.topk_softmax provider unavailable")
@@ -150,9 +152,19 @@ def _is_eligible(
     topk = topk_weights.shape[1]
     if not isinstance(topk, int) or topk <= 0 or topk > num_experts:
         return False
+    if (
+        topk_indices.shape[1] != topk
+        or token_expert_indices.shape[1] != topk
+    ):
+        return False
     if not (hasattr(torch, "compiler") and torch.compiler.is_compiling()):
         rows = gating_output.shape[0]
-        if rows <= 0 or topk_weights.shape[0] != rows or topk_indices.shape != topk_weights.shape or token_expert_indices.shape != topk_weights.shape:
+        if (
+            rows <= 0
+            or topk_weights.shape[0] != rows
+            or topk_indices.shape[0] != rows
+            or token_expert_indices.shape[0] != rows
+        ):
             return False
     return True
 
@@ -162,8 +174,14 @@ def install() -> bool:
     from vllm.model_executor.layers.fused_moe.router import fused_topk_router as mod
 
     _ensure_op_registered()
-    # Pre-resolve AITER provider outside Dynamo tracing / graph capture.
-    _resolve_provider()
+    # Pre-resolve AITER provider outside Dynamo tracing / graph capture only when
+    # switches allow, avoiding unnecessary aiter imports when disabled.
+    if (
+        optional_custom_ops_allowed()
+        and not envs.VLLM_BATCH_INVARIANT
+        and not _op_disabled()
+    ):
+        _resolve_provider()
 
     original = getattr(mod, "vllm_topk_softmax", None)
     if not callable(original):
