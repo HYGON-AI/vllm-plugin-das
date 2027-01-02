@@ -1,0 +1,57 @@
+--- a/vllm/v1/worker/gpu/stage_timer.py
++++ b/vllm/v1/worker/gpu/stage_timer.py
+@@ -1,10 +1,12 @@
+ """Sample runner stages on existing CUDA/HIP streams without blocking them."""
+ import time
++import os
+ from collections import deque
+ import torch
+ 
+ class StageTimer:
+     def __init__(self):
++        self.enabled = os.environ.get("HY41_D8_STAGE_TIMER", "0") == "1"
+         self.seq=0
+         self.current=None
+         self.last=None
+@@ -12,6 +14,8 @@
+         self.lost=0
+ 
+     def drain(self):
++        if not self.enabled:
++            return
+         if self.queue and self.queue[0][1][-1].query():
+             meta,ev=self.queue.popleft()
+             dt=[round(a.elapsed_time(b),4) for a,b in zip(ev,ev[1:])]
+@@ -19,6 +23,8 @@
+ 
+     def start(self,sched,dummy):
+         self.current=None
++        if not self.enabled:
++            return
+         if self.last is not None:
+             meta,ev=self.last
+             self.last=None
+@@ -34,17 +40,23 @@
+         self.point()
+ 
+     def batch(self,rank,batch,full):
++        if not self.enabled:
++            return
+         if self.current is not None:
+             self.current[0].extend([rank,batch.num_reqs,batch.num_tokens,batch.num_tokens_after_padding,int(full)])
+             self.point()
+ 
+     def point(self):
++        if not self.enabled:
++            return
+         if self.current is not None:
+             e=torch.cuda.Event(enable_timing=True)
+             e.record()
+             self.current[1].append(e)
+ 
+     def finish(self):
++        if not self.enabled:
++            return
+         if self.current is None:return
+         self.point()
+         if len(self.current[0])==7 and len(self.current[1])==8:

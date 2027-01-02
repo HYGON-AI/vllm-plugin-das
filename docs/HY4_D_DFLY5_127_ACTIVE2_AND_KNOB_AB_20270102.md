@@ -91,3 +91,16 @@ C16 的 P99 TPOT 为 7.13/6.94 ms，客户文档的门槛定义是 mean TPOT，�
 ## 1M 单请求长上下文预检补充
 
 在 16 GiB KV 配置下，1M 服务完成加载并通过健康检查。关闭 warmup 后提交 1 条 1M 桶请求，8 张卡持续工作约 26 分钟仍未返回，因此终止该预检，没有生成 TPOT 数据。该结果只说明容量配置可启动，不能说明 1M 性能。服务随后恢复为 256K、8 GiB KV、active2。
+
+## StageTimer 可选开关实验
+
+当前 Core91 的 `StageTimer` 每 12 个 step 记录 GPU event，主要用于诊断。新增可选开关补丁 `patches/vllm_core91_stage_timer_optional.patch`，默认 `HY41_D8_STAGE_TIMER` 不为 `1` 时跳过这些 event，设置为 `1` 仍可恢复诊断。
+
+在 127、DP8+EP8、active2、DFly5、其余配置不变的条件下，关闭 StageTimer 后按客户口径执行 C16 两轮，各 200 条，全部成功：
+
+| 轮次 | mean TPOT | 输出吞吐 | P99 TPOT | PC 命中率 | 实际接受率 |
+|---|---:|---:|---:|---:|---:|
+| 1 | 6.562 ms | 2072.36 tok/s | 7.067 ms | 99.909% | 69.20% |
+| 2 | 6.562 ms | 2074.82 tok/s | 6.881 ms | 99.909% | 69.13% |
+
+相较 StageTimer 开启时的 6.603/6.596 ms，mean TPOT 降低约 0.6%，结果稳定，因此保留该补丁。服务当前使用默认关闭状态，profile 时显式设置 `HY41_D8_STAGE_TIMER=1`。
