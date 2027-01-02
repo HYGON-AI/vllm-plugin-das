@@ -401,7 +401,8 @@ def test_packed_expert_checks_both_shards(case, fused, shards, mixed):
     ("gate_up_proj", "w1", "w3", "down_proj"),
     ("w13", "w1", "w3", "w2"),
 ])
-@pytest.mark.parametrize("ignore", ["none", "gate", "up", "both", "all"])
+@pytest.mark.parametrize("ignore", ["none", "gate", "up", "both", "all",
+                                     "canonical_gate", "canonical_up", "canonical_all", "mixed_all"])
 @pytest.mark.parametrize("mtp", [False, True])
 @pytest.mark.parametrize("scope", ["", "experts."])
 def test_explicit_fused_target_checks_shard_exclusions(
@@ -413,7 +414,11 @@ def test_explicit_fused_target_checks_shard_exclusions(
     if fused == "w13":
         case.layer.ckpt_gate_proj_name, case.layer.ckpt_up_proj_name = gate, up
         case.layer.ckpt_down_proj_name = down
-    ignored = {"none": (), "gate": (gate,), "up": (up,), "both": (gate, up),
+    ignored = {"canonical_gate": (case.layer.ckpt_gate_proj_name,),
+               "canonical_up": (case.layer.ckpt_up_proj_name,),
+               "canonical_all": (case.layer.ckpt_gate_proj_name, case.layer.ckpt_up_proj_name, down),
+               "mixed_all": (gate, case.layer.ckpt_up_proj_name, down),
+               "none": (), "gate": (gate,), "up": (up,), "both": (gate, up),
                "all": (gate, up, down)}[ignore]
     cfg = _expert_config(case, [f"{ckpt}.{fused}", f"{ckpt}.{down}"],
                          ignore=[f"{ckpt}.{name}" for name in ignored],
@@ -426,7 +431,7 @@ def test_explicit_fused_target_checks_shard_exclusions(
     original = deepcopy((cfg.target_scheme_map, cfg.packed_modules_mapping, cfg.ignore))
     if ignore == "none":
         assert type(cfg.get_quant_method(case.layer, prefix)) is fp8.CTChannelFp8Method
-    elif ignore == "all":
+    elif ignore in ("all", "canonical_all", "mixed_all"):
         assert fp8.resolved_expert_config(cfg, case.layer, prefix)[1] is None
         assert cfg.get_quant_method(case.layer, prefix) == "Core"
     else:
@@ -502,8 +507,8 @@ def test_stacked_fused_lookup_shared_only_within_layer(case, monkeypatch, explic
 
     monkeypatch.setattr(CT, "get_scheme_dict", record)
     assert type(quant.get_quant_method(case.layer, PREFIX)) is fp8.CTChannelFp8Method
-    # One direct rule and one packed ignore check, even on a fused miss.
-    assert lookups == [False, True]
+    # A miss needs one further probe to distinguish exclusions from no rule.
+    assert lookups == ([False] if explicit else [False, False])
     quant.ignore = [f"{PREFIX}.up_proj"]
     with pytest.raises(ValueError, match="uniform|shards"):
         quant.get_quant_method(case.layer, PREFIX)
@@ -786,8 +791,9 @@ def _glm_tp8(case):
     moe.experts_per_token = 8
 
 
-@pytest.mark.parametrize("ignored", [[], ["up_proj"], ["gate_proj", "up_proj", "down_proj"]])
-def test_glm_reload_layout_respects_ct_exclusions(native_case, ignored, monkeypatch):
+@pytest.mark.parametrize("parts", [["gate_proj", "up_proj"], ["w1", "w3"]])
+@pytest.mark.parametrize("ignored", [[], ["gate_proj"], ["up_proj"], ["gate_proj", "up_proj", "down_proj"]])
+def test_glm_reload_layout_respects_ct_exclusions(native_case, ignored, parts, monkeypatch):
     from vllm.model_executor.layers.fused_moe import UnquantizedFusedMoEMethod
     from vllm.model_executor.layers.quantization.compressed_tensors import compressed_tensors
 
@@ -799,7 +805,7 @@ def test_glm_reload_layout_respects_ct_exclusions(native_case, ignored, monkeypa
     monkeypatch.setattr(UnquantizedFusedMoEMethod, "dispatch_forward", lambda *a, **kw: None)
     cfg = _expert_config(case, [f"{PREFIX}.gate_up_proj", f"{PREFIX}.down_proj"],
                          ignore=[f"{PREFIX}.{name}" for name in ignored])
-    cfg.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+    cfg.packed_modules_mapping = {"gate_up_proj": parts}
     legacy = glm.Glm53ChannelConfig.for_moe(cfg)
     _glm_tp8(case)
     if not ignored:

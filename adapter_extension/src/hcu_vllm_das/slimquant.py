@@ -377,19 +377,23 @@ class SlimQuantConfig(CompressedTensorsConfig):
             ])
         return mapper
 
-    def apply_vllm_mapper(self, mapper):
-        mapper = mapper.get_rename_mapper()
-        super().apply_vllm_mapper(mapper)
-        self._source_prefixes.update(mapper.orig_to_new_prefix)
+    @staticmethod
+    def _map_targets(names, mapper):
         mapped = []
-        for name in self.expert_modules:
+        for name in names:
             if name.startswith("re:"):
                 pattern = _map_regex_target(name[3:], mapper)
                 if pattern is not None:
                     mapped.append("re:" + pattern)
             elif (target := mapper.map_name(name)) is not None:
                 mapped.append(target)
-        self.expert_modules = mapped
+        return mapped
+
+    def apply_vllm_mapper(self, mapper):
+        mapper = mapper.get_rename_mapper()
+        super().apply_vllm_mapper(mapper)
+        self._source_prefixes.update(mapper.orig_to_new_prefix)
+        self.expert_modules = self._map_targets(self.expert_modules, mapper)
         if self.modules_to_not_convert:
             # These paths can start anywhere in a module name. An empty-prefix
             # namespace insertion must not turn a relative scope into a root.
@@ -398,8 +402,8 @@ class SlimQuantConfig(CompressedTensorsConfig):
                 self.modules_to_not_convert
             )
         self._index_experts()
-        self.dense_modules = mapper.apply_list(self.dense_modules)
-        self.ngram_modules = mapper.apply_list(self.ngram_modules)
+        self.dense_modules = self._map_targets(self.dense_modules, mapper)
+        self.ngram_modules = self._map_targets(self.ngram_modules, mapper)
 
     def _index_experts(self):
         self._declared_experts = _ExpertRules(self.expert_modules)

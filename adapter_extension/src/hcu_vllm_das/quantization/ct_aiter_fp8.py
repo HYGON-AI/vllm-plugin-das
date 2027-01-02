@@ -78,7 +78,7 @@ def _validate_expert_map(moe, expert_map, device, *, check_values=True):
 _MISSING = object()
 
 
-def _expert_rules(config, layer, fused, shards):
+def _expert_rules(config, layer):
     """Keep CT subclass name remapping and ignores in the same lookup."""
     # Core can already have added RoutedExperts on an earlier layer. A real
     # class target takes precedence even if its scheme equals Linear's.
@@ -99,13 +99,9 @@ def _expert_rules(config, layer, fused, shards):
         return None
     if inferred:
         del rules["RoutedExperts"]
-    # A class fallback distinguishes missing targets from exclusions. Keep
-    # Core's packed mapping here so it checks *both* shards, even when the
-    # fused name has a direct scheme. Never select a kernel from this probe.
-    probe = copy(config)
-    if shards:
-        # Core checks exclusions by leaf key, including after MTP remapping.
-        probe.packed_modules_mapping = {**config.packed_modules_mapping, fused: shards}
+    # Check each spelling separately after CT subclass remapping. Core's
+    # packed check would see only one spelling for each logical shard.
+    probe = copy(direct)
     # CT tries paths before class names. Mark the first class match by
     # identity, including when the checkpoint has a class-name regex.
     cls = type(layer).__name__
@@ -113,7 +109,7 @@ def _expert_rules(config, layer, fused, shards):
     probe.target_scheme_map = {cls: fallback}
     probe.target_scheme_map.update((k, v) for k, v in rules.items() if k != cls)
 
-    def lookup(name, *, check_shards=False, alias=None):
+    def lookup(name, *, alias=None):
         if alias is not None:
             primary = probe.get_scheme_dict(layer, name)
             alternate = probe.get_scheme_dict(layer, alias)
@@ -126,14 +122,16 @@ def _expert_rules(config, layer, fused, shards):
             # Neither spelling has a path rule. Keep the real class
             # default, if declared, or proceed to the stacked lookup.
         scheme = direct.get_scheme_dict(layer, name)
-        if scheme is None or check_shards:
+        if scheme is None:
             if probe.get_scheme_dict(layer, name) is None:
                 return None
-            if scheme is None:
-                return _MISSING
+            return _MISSING
         return scheme
 
-    return direct, lookup
+    def ignored(name):
+        return probe.get_scheme_dict(layer, name) is None
+
+    return direct, lookup, ignored
 
 
 def resolved_expert_config(config, layer, prefix):
@@ -141,10 +139,10 @@ def resolved_expert_config(config, layer, prefix):
     names = (layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name)
     projections = tuple(name for name in names if name is not None)
     fused, shards = expert_pair(config.packed_modules_mapping, prefix, *names[:2])
-    query = _expert_rules(config, layer, fused, shards)
+    query = _expert_rules(config, layer)
     if not projections or query is None:
         return None
-    direct, lookup = query
+    direct, lookup, ignored = query
     aliases = dict(zip(names[:2], shards)) if shards and len(shards) == 2 else {}
     stacked = {}
 
@@ -156,10 +154,15 @@ def resolved_expert_config(config, layer, prefix):
 
     def resolve(proj):
         if fused and proj in names[:2]:
-            # Gate and up share the packed check. A miss still needs each shard.
+            # A fused declaration wins over shard targets, never exclusions.
+            # Resolve both spellings once per stacked projection, not per expert.
             if fused not in stacked:
-                stacked[fused] = lookup(f"{prefix}.{fused}", check_shards=bool(shards))
+                stacked[fused] = lookup(f"{prefix}.{fused}")
             if stacked[fused] is not _MISSING:
+                if stacked[fused] is not None and config.ignore and any(
+                    ignored(f"{prefix}.{name}") for name in {proj, aliases.get(proj, proj)}
+                ):
+                    return None
                 return stacked[fused]
         return projection(prefix, proj)
 

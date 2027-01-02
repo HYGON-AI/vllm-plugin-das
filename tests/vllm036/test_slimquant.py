@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import os
+import re
 
 import pytest
 
@@ -1613,8 +1614,17 @@ def kda_split(monkeypatch, request):
     if getattr(request, "param", None) == "dummy":
         runtime = SimpleNamespace(load_config=SimpleNamespace(load_format="dummy"))
         monkeypatch.setattr(slimquant_kda, "get_current_vllm_config_or_none", lambda: runtime)
-    raw = checkpoint_config(legacy=True)
+    form = getattr(request, "param", None)
+    mapped = form in ("literal", "anchored", "pattern")
+    raw = checkpoint_config(legacy=not mapped)
     names = ("q_proj", "k_proj", "v_proj", "g_proj", "f_a_proj", "b_proj")
+    if mapped:
+        targets = ["text.layers.1.self_attn." + n for n in names[:3]]
+        if form == "anchored":
+            targets = ["re:^" + re.escape(t) + "$" for t in targets]
+        elif form == "pattern":
+            targets = [r"re:^text\.layers\.\d+\.self_attn\.[qkv]_proj$"]
+        raw["mixed_precision"]["w8a8_include"]["modules"] = targets
     raw["modules_to_not_convert"] = list(names[3:])
     cfg = SlimQuantConfig(raw)
     rename = WeightsMapper(orig_to_new_prefix={"text.": "text.model."})
@@ -1645,6 +1655,7 @@ def kda_split(monkeypatch, request):
     return layer, tensors, load
 
 
+@pytest.mark.parametrize("kda_split", [None, "literal", "anchored", "pattern"], indirect=True)
 def test_kda_real_shard_loaders_and_precision(kda_split):
     import torch
     from vllm.model_executor.layers.fusion.quant_activation import get_input_quant_key
