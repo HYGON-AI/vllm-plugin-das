@@ -30,3 +30,7 @@ Using the node127 DP8+EP8 service, DFly5, active=2, and the same 256K customer c
 | 256 | 6.900 ms | 1,995 tok/s | rejected |
 
 The alternatives increased TPOT by about 0.36--0.38 ms. The service was restored to grid 128 after the tests. An attempted `DG_HY41_EP8_TAIL=5` startup was rejected by the installed D8 specialization assertion, so the production setting remains tail 8 and no tail result is counted.
+
+## 2027-01-03 combine-cache safety check
+
+`DG_W4A8_MLS_CACHED_COMBINE=1` was tested at service startup. The installed D8 path's real-checkpoint parity gate failed before serving requests (`real checkpoint MegaMoE versus DeepEP error exceeds the numerical gate`), so no performance number was recorded. The option was removed and the service was restored to the default uncached combine path. This candidate is rejected for the current build.
