@@ -991,6 +991,20 @@ def test_fake_quant_outputs_contiguous_for_transposed_inputs_and_gemma_alpha(
     assert mod._match_gemma_weight(make_gemma_add({"alpha": 2.0}), torch.bfloat16) is None
     assert mod._match_gemma_weight(make_gemma_add({"alpha": True}), torch.bfloat16) is None
 
+    # _match_gemma_weight must reject non-contiguous 1-D weight views (e.g. stride-2 slice)
+    g_nc = fx.Graph()
+    rw_nc = g_nc.placeholder("w_nc")
+    rw_nc.meta["val"] = SimpleNamespace(
+        shape=(64,),
+        ndim=1,
+        dtype=torch.bfloat16,
+        device=SimpleNamespace(type="cuda"),
+        is_contiguous=lambda: False,
+    )
+    wf_nc = g_nc.call_function(torch.ops.prims.convert_element_type.default, (rw_nc, torch.float32))
+    add_nc = g_nc.call_function(torch.ops.aten.add.Tensor, (wf_nc, 1.0))
+    assert mod._match_gemma_weight(add_nc, torch.bfloat16) is None
+
 
 def test_decomposed_silu_alpha_and_symbolic_half_width_guards(
     monkeypatch: pytest.MonkeyPatch,

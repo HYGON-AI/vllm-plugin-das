@@ -1228,6 +1228,7 @@ def _match_gemma_weight(weight_node: Any, expected_dtype: torch.dtype) -> tuple[
         or w_val.ndim != 1
         or w_val.device.type != "cuda"
         or w_val.dtype != expected_dtype
+        or not _is_contiguous_meta(w_val)
     ):
         return None
     return raw_w, w_f32
