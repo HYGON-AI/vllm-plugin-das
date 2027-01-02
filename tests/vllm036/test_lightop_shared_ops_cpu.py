@@ -58,24 +58,6 @@ def test_grouped_topk_gates_respect_master_switch_and_batch_invariant(
     torch = pytest.importorskip("torch")
     from hcu_vllm_das import grouped_topk_lightop as mod
 
-    fake_logits = SimpleNamespace(
-        is_cuda=True,
-        device="cuda:0",
-        ndim=2,
-        shape=(4, 256),
-        dtype=torch.float32,
-        is_contiguous=lambda: True,
-    )
-    fake_bias = SimpleNamespace(
-        is_cuda=True,
-        device="cuda:0",
-        ndim=1,
-        shape=(256,),
-        dtype=torch.float32,
-        is_contiguous=lambda: True,
-    )
-
-    # Patch isinstance check for lightweight fake CUDA tensors on CPU
     monkeypatch.setattr(mod, "_get_lightop_moe_fused_gate", lambda: (lambda *a: a))
     monkeypatch.setattr(mod, "_custom_op_disabled", lambda name="grouped_topk": False)
 
@@ -112,7 +94,6 @@ def test_grouped_topk_gates_respect_master_switch_and_batch_invariant(
     assert mod._can_use_lightop_gate(cpu_l, None, 8, True, 8, 4, "sigmoid", 2.5) is False
     assert mod._can_use_lightop_gate(cpu_l, cpu_b, 8, True, 8, 4, "sigmoid", float("nan")) is False
     assert mod._can_use_lightop_gate(cpu_l.t().contiguous().t(), cpu_b, 8, True, 8, 4, "sigmoid", 2.5) is False
-    del fake_logits, fake_bias
 
 
 def test_grouped_topk_wrapper_dispatch_and_padding_mask(
@@ -1116,3 +1097,72 @@ def test_decomposed_silu_alpha_and_symbolic_half_width_guards(
 
     assert mod._match_silu_and_mul(make_placeholder_silu_mul(sym_full), ()) is not None
     assert mod._match_silu_and_mul(make_placeholder_silu_mul(_SymHalf("B", 2)), ()) is None
+
+
+def test_inplace_buffer_rejects_same_dtype_convert_element_type(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch = pytest.importorskip("torch")
+    from torch import fx
+    from hcu_vllm_das import lightop_fusion_pass as mod
+
+    monkeypatch.setattr(mod, "_node_val", lambda n: n.meta.get("val") if isinstance(n, fx.Node) else None)
+
+    g = fx.Graph()
+    ph = g.placeholder("caller_buf")
+    ph.meta["val"] = _fake_meta((8, 64), torch.bfloat16)
+
+    # Same-dtype convert_element_type is a zero-copy alias -> MUST be rejected!
+    same_cast = g.call_function(torch.ops.prims.convert_element_type.default, (ph, torch.bfloat16))
+    same_cast.meta["val"] = _fake_meta((8, 64), torch.bfloat16)
+    g.call_function(torch.ops.aten.abs.default, (same_cast,))
+    assert mod._is_safe_inplace_buffer(same_cast) is False
+
+    # Cross-dtype convert_element_type allocates fresh storage -> allowed for single-use.
+    cross_cast = g.call_function(torch.ops.prims.convert_element_type.default, (ph, torch.float32))
+    cross_cast.meta["val"] = _fake_meta((8, 64), torch.float32)
+    g.call_function(torch.ops.aten.abs.default, (cross_cast,))
+    assert mod._is_safe_inplace_buffer(cross_cast) is True
+
+    # Missing source metadata -> conservative False.
+    ph_nometa = g.placeholder("nometa")
+    unknown_cast = g.call_function(torch.ops.prims.convert_element_type.default, (ph_nometa, torch.float32))
+    unknown_cast.meta["val"] = _fake_meta((8, 64), torch.float32)
+    g.call_function(torch.ops.aten.abs.default, (unknown_cast,))
+    assert mod._is_safe_inplace_buffer(unknown_cast) is False
+
+
+def test_quant_buf_shapes_match_avoids_symint_hint_specialization() -> None:
+    torch = pytest.importorskip("torch")
+    from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
+    from torch._dynamo.source import LocalSource
+    from hcu_vllm_das import lightop_fusion_pass as mod
+
+    shape_env = ShapeEnv()
+    # Trace hint matches num_token_padding = 17 exactly; bare `res.shape[0] == s0`
+    # would evaluate the hint to True AND inject a spurious `s0 == 17` guard!
+    s0 = shape_env.create_symintnode(
+        shape_env.create_symbol(17, source=LocalSource("m")),
+        hint=17,
+        source=LocalSource("m"),
+    )
+    assert len(shape_env.guards) == 0
+
+    res_padded = SimpleNamespace(ndim=2, shape=(17, 64))
+    scale_padded = SimpleNamespace(ndim=2, shape=(17, 1))
+    assert mod._quant_buf_shapes_match(res_padded, scale_padded, s0, 64) is False
+    assert len(shape_env.guards) == 0  # Zero specialization guards injected!
+
+    # Symbolic-vs-symbolic with same symbol returns True without adding guards.
+    res_sym = SimpleNamespace(ndim=2, shape=(s0, 64))
+    scale_sym = SimpleNamespace(ndim=2, shape=(s0, 1))
+    assert mod._quant_buf_shapes_match(res_sym, scale_sym, s0, 64) is True
+    assert len(shape_env.guards) == 0
+
+    # Symbolic Max(17, s0) vs s0 returns False without evaluating hint or adding guards.
+    s_max = torch.sym_max(17, s0)
+    res_sym_pad = SimpleNamespace(ndim=2, shape=(s_max, 64))
+    scale_sym_pad = SimpleNamespace(ndim=2, shape=(s_max, 1))
+    assert mod._quant_buf_shapes_match(res_sym_pad, scale_sym_pad, s0, 64) is False
+    assert len(shape_env.guards) == 0
+    del DimDynamic

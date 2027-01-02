@@ -536,21 +536,43 @@ def _node_val(node: Any) -> torch.Tensor | None:
     return val if isinstance(val, torch.Tensor) else None
 
 
+def _dims_statically_equal(d1: Any, d2: Any) -> bool:
+    """Compare two tensor dims without evaluating SymInt hints or injecting guards."""
+    if d1 is d2:
+        return True
+    c1, c2 = _const_int(d1), _const_int(d2)
+    if c1 is not None or c2 is not None:
+        return c1 is not None and c2 is not None and c1 == c2
+    node1 = getattr(d1, "node", None)
+    node2 = getattr(d2, "node", None)
+    if node1 is not None and node2 is not None:
+        if node1 is node2:
+            return True
+        expr1 = getattr(node1, "expr", None)
+        expr2 = getattr(node2, "expr", None)
+        if expr1 is not None and expr2 is not None:
+            return expr1 == expr2
+        return False
+    if node1 is not None or node2 is not None:
+        return False
+    return type(d1) is type(d2) and str(d1) == str(d2)
+
+
 def _quant_buf_shapes_match(
     res_val: torch.Tensor,
     scale_val: torch.Tensor,
     rows: Any,
     cols: Any,
 ) -> bool:
-    """Reject padded/mismatched quantization buffers (e.g. num_token_padding > M)."""
+    """Reject padded/mismatched quantization buffers without SymInt hint specialization."""
     try:
         return (
             res_val.ndim == 2
             and scale_val.ndim == 2
-            and bool(res_val.shape[0] == rows)
-            and bool(res_val.shape[1] == cols)
-            and bool(scale_val.shape[0] == rows)
-            and bool(scale_val.shape[1] == 1)
+            and _dims_statically_equal(res_val.shape[0], rows)
+            and _dims_statically_equal(res_val.shape[1], cols)
+            and _dims_statically_equal(scale_val.shape[0], rows)
+            and _dims_statically_equal(scale_val.shape[1], 1)
         )
     except Exception:
         return False
@@ -586,17 +608,8 @@ def _exact_same_shape(v_in: Any, v_out: Any) -> bool:
     if len(s_in) != len(s_out):
         return False
     for d1, d2 in zip(s_in, s_out):
-        if d1 is d2:
-            continue
-        c1, c2 = _const_int(d1), _const_int(d2)
-        if c1 is not None and c2 is not None and c1 == c2:
-            continue
-        try:
-            if d1 == d2:
-                continue
-        except Exception:
-            pass
-        return False
+        if not _dims_statically_equal(d1, d2):
+            return False
     return True
 
 
@@ -668,7 +681,7 @@ def _all_users_after(
 
 
 def _const_int(dim: Any) -> int | None:
-    if isinstance(dim, int):
+    if isinstance(dim, int) and not isinstance(dim, bool):
         return dim
     node = getattr(dim, "node", None)
     if node is not None and getattr(node, "is_constant", lambda: False)():
@@ -1326,7 +1339,6 @@ def _fresh_alloc_targets() -> frozenset:
         torch.ops.aten.cat.default,
         torch.ops.aten.silu.default,
         torch.ops.aten.gelu.default,
-        torch.ops.prims.convert_element_type.default,
     }
     for op_name in (
         "hcu_silu_and_mul_lightop",
@@ -1341,6 +1353,7 @@ def _fresh_alloc_targets() -> frozenset:
 
 def _is_safe_inplace_buffer(node: Any) -> bool:
     """True only for freshly allocated single-use intermediates (never placeholders, params, or views)."""
+    import torch
     from torch import fx
 
     if not isinstance(node, fx.Node):
@@ -1349,7 +1362,28 @@ def _is_safe_inplace_buffer(node: Any) -> bool:
         return False
     if len(node.users) != 1:
         return False
-    return node.target in _fresh_alloc_targets()
+    if node.target in _fresh_alloc_targets():
+        return True
+    # Inductor lowers same-dtype prims.convert_element_type(x, x.dtype) as a
+    # zero-copy alias (copy=False). Only allow when src and dst dtypes differ.
+    if (
+        node.target == torch.ops.prims.convert_element_type.default
+        and len(node.args) >= 2
+    ):
+        src_val = _node_val(node.args[0])
+        dst_val = _node_val(node)
+        dst_dtype = (
+            node.args[1]
+            if isinstance(node.args[1], torch.dtype)
+            else (dst_val.dtype if dst_val is not None else None)
+        )
+        if (
+            src_val is not None
+            and dst_dtype is not None
+            and src_val.dtype != dst_dtype
+        ):
+            return True
+    return False
 
 
 def _defunctionalize_safe_hcu_ops(graph: fx.Graph) -> int:
@@ -2385,8 +2419,8 @@ def _bind_pass_manager(module) -> None:
             return
         pass_cls = _build_pass_class()
         self.passes.append(pass_cls(config))
-        orig_fix = self.fix_functionalization
-        if not getattr(orig_fix, "_hcu_fix_wrapped", False):
+        orig_fix = getattr(self, "fix_functionalization", None)
+        if orig_fix is not None and not getattr(orig_fix, "_hcu_fix_wrapped", False):
             def wrapped_fix(graph: fx.Graph) -> None:
                 orig_fix(graph)
                 _defunctionalize_safe_hcu_ops(graph)

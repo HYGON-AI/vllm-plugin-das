@@ -45,12 +45,6 @@ _MULTI_GROUP_SHAPES = frozenset({
     (384, 8),
     (384, 16),
 })
-_SUPPORTED_DTYPE_NAMES = frozenset({
-    ("float32", "float32"),
-    ("bfloat16", "bfloat16"),
-    ("bfloat16", "float32"),
-    ("float16", "float16"),
-})
 
 
 def _logger():
