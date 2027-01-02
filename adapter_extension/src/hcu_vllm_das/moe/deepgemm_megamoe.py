@@ -65,6 +65,7 @@ from ..quantization.ct_w4a8_weights import (
     RawCTParameters,
     convert_ct_int4_to_hipc_bytes_,
 )
+from .packed_reload import require_update_preflight
 
 logger = init_logger(f"vllm.{__name__}")
 _FALLBACK_LOG = logging.getLogger(__name__)
@@ -410,23 +411,39 @@ def _synchronized_extent(
     capacity: int,
 ) -> int:
     """Determine a rank-consistent row extent so all EP ranks launch identical rounds."""
+    parallel = moe.moe_parallel_config
+    dp_size = int(getattr(parallel, "dp_size", 1) or 1)
     if is_forward_context_available():
         ctx = get_forward_context()
-        desc = getattr(ctx, "batch_descriptor", None)
-        if desc is not None and getattr(desc, "num_tokens", None) is not None:
-            return max(int(local_rows), int(desc.num_tokens))
+        # Consult synchronized DP metadata BEFORE any rank-local batch_descriptor,
+        # because batch_descriptor.num_tokens can differ across DP ranks during
+        # uneven DP+EP prefills.
         dp_meta = getattr(ctx, "dp_metadata", None)
         if dp_meta is not None:
-            local_sizes = getattr(dp_meta, "local_sizes", None)
-            if local_sizes:
-                return max(int(local_rows), max(int(s) for s in local_sizes))
+            max_across = getattr(dp_meta, "max_tokens_across_dp_cpu", None)
+            if max_across is not None:
+                val = (
+                    int(max_across.item())
+                    if isinstance(max_across, torch.Tensor)
+                    else int(max_across)
+                )
+                return max(int(local_rows), val)
             across = getattr(dp_meta, "num_tokens_across_dp_cpu", None)
             if across is not None and across.numel() > 0:
                 return max(int(local_rows), int(across.max().item()))
+            local_sizes = getattr(dp_meta, "local_sizes", None)
+            if local_sizes:
+                return max(int(local_rows), max(int(s) for s in local_sizes))
+        desc = getattr(ctx, "batch_descriptor", None)
+        if (
+            dp_size <= 1
+            and desc is not None
+            and getattr(desc, "num_tokens", None) is not None
+        ):
+            return max(int(local_rows), int(desc.num_tokens))
 
-    parallel = moe.moe_parallel_config
     uneven = (
-        int(getattr(parallel, "dp_size", 1) or 1) > 1
+        dp_size > 1
         or int(getattr(parallel, "pcp_size", 1) or 1) > 1
         or bool(getattr(parallel, "is_sequence_parallel", False))
     )
@@ -453,6 +470,7 @@ def _sanitize_routing(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     num_experts: int,
+    chunk_offset: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Ensure padding/negative expert IDs (-1) have zero weight and valid slot IDs.
 
@@ -465,8 +483,9 @@ def _sanitize_routing(
     valid = (ids >= 0) & (ids < num_experts)
     if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
         pad = getattr(get_forward_context(), "is_padding", None)
-        if pad is not None and pad.shape[0] >= ids.shape[0]:
-            valid = valid & (~pad[: ids.shape[0]].unsqueeze(-1))
+        end = chunk_offset + ids.shape[0]
+        if pad is not None and pad.shape[0] >= end:
+            valid = valid & (~pad[chunk_offset:end].unsqueeze(-1))
     safe_ids = torch.where(valid, ids, torch.zeros_like(ids)).contiguous()
     safe_weights = torch.where(valid, weights, torch.zeros_like(weights)).contiguous()
     return safe_ids, safe_weights
@@ -563,6 +582,8 @@ class _UnifiedMegaExperts(mk.FusedMoEExpertsModular):
         x: torch.Tensor,
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
+        *,
+        chunk_offset: int = 0,
     ) -> None:
         rows = int(x.shape[0])
         if rows > self.buffer.num_max_tokens_per_rank:
@@ -581,7 +602,10 @@ class _UnifiedMegaExperts(mk.FusedMoEExpertsModular):
         x_c = x if x.is_contiguous() else x.contiguous()
         if rows > 0:
             safe_ids, safe_weights = _sanitize_routing(
-                topk_ids, topk_weights, self.moe_config.num_experts
+                topk_ids,
+                topk_weights,
+                self.moe_config.num_experts,
+                chunk_offset=chunk_offset,
             )
         else:
             safe_ids = topk_ids.to(torch.int64).contiguous()
@@ -626,7 +650,7 @@ class _UnifiedMegaExperts(mk.FusedMoEExpertsModular):
         cap = int(self.buffer.num_max_tokens_per_rank)
         extent = _synchronized_extent(self.moe_config, self.ep_group, x.shape[0], cap)
         if extent <= cap:
-            self._run_chunk(output, x, topk_ids, topk_weights)
+            self._run_chunk(output, x, topk_ids, topk_weights, chunk_offset=0)
             return
         for start in range(0, max(1, extent), cap):
             end = start + cap
@@ -635,6 +659,7 @@ class _UnifiedMegaExperts(mk.FusedMoEExpertsModular):
                 x[start:end],
                 topk_ids[start:end],
                 topk_weights[start:end],
+                chunk_offset=start,
             )
 
     def apply(
@@ -911,12 +936,50 @@ class HcuDeepGemmMegaMoEMethod(FusedMoEMethodBase):
 
         return (p1, s1), (p2, s2), raw_names
 
+    def validate_weight_update(self, layer: torch.nn.Module, *, operation: str) -> None:
+        del layer
+        raise RuntimeError(
+            f"DeepGEMM MegaMoE cannot update packed weights via {operation}; "
+            "restart the worker"
+        )
+
+    def _source_weight_device(self, layer: torch.nn.Module) -> torch.device:
+        name = (
+            "w13_weight"
+            if (self.quant_mode == "fp8" or self.slimquant_format)
+            else "w13_weight_packed"
+        )
+        weight = getattr(layer, name, None)
+        if not isinstance(weight, torch.Tensor):
+            raise ValueError(
+                f"DeepGEMM MegaMoE layer {self._prefix} missing parameter {name}"
+            )
+        return weight.device
+
+    @staticmethod
+    def _rollback_ep_buffer(ep_group: Any, buf: Any, created_new: bool) -> None:
+        if not created_new or buf is None:
+            return
+        cache = getattr(ep_group, "_hcu_unified_mega_buffers", None)
+        if isinstance(cache, dict):
+            for k, v in list(cache.items()):
+                if v is buf:
+                    del cache[k]
+        try:
+            buf.destroy()
+        except Exception:
+            pass
+
     @torch.inference_mode()
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if self._failure is not None:
             raise RuntimeError(self._failure)
         if self._processed:
-            return
+            self._failure = (
+                "DeepGEMM MegaMoE packed weights cannot be postprocessed twice; "
+                "restart the worker before reloading"
+            )
+            raise RuntimeError(self._failure)
         if not supports_deepgemm_megamoe(
             self.moe,
             quant_mode=self.quant_mode,
@@ -950,7 +1013,58 @@ class HcuDeepGemmMegaMoEMethod(FusedMoEMethodBase):
             self._failure = f"DeepGEMM MegaMoE policy mismatch across EP ranks: {policies}"
             raise RuntimeError(self._failure)
 
-        # Phase 1: local weight packing BEFORE touching any collective IPC buffer.
+        # Pre-check weight-update preflight & parameter presence across all EP
+        # ranks before touching any collective IPC buffer.
+        pre_error: str | None = None
+        pre_exc: BaseException | None = None
+        device: torch.device | None = None
+        try:
+            require_update_preflight()
+            device = self._source_weight_device(layer)
+        except Exception as exc:
+            pre_exc = exc
+            pre_error = f"{type(exc).__name__}: {exc}"
+
+        pre_statuses = _sync_ep_status(ep_group, pre_error)
+        if any(s is not None for s in pre_statuses):
+            self._failure = "DeepGEMM MegaMoE preflight failed"
+            if pre_exc is not None:
+                raise pre_exc
+            first_err = next(s for s in pre_statuses if s is not None)
+            raise RuntimeError(
+                f"DeepGEMM MegaMoE aborted because peer EP rank failed preflight: {first_err}"
+            )
+        assert device is not None
+
+        # Phase 1: acquire the symmetric buffer BEFORE weight transformation so
+        # DeepGEMM builds whose FP8 weight layout depends on buffer capacity
+        # select the exact same layout during packing and launch.
+        buf = None
+        created_new = False
+        p1_error: str | None = None
+        p1_exc: BaseException | None = None
+        try:
+            buf, created_new = _get_or_create_ep_buffer(
+                ep_group, mega, device, self.moe, self._capacity, self.quant_mode
+            )
+        except Exception as exc:
+            p1_exc = exc
+            p1_error = f"{type(exc).__name__}: {exc}"
+
+        p1_statuses = _sync_ep_status(ep_group, p1_error)
+        if any(s is not None for s in p1_statuses):
+            self._rollback_ep_buffer(ep_group, buf, created_new)
+            self._failure = "DeepGEMM MegaMoE Phase-1 SymmBuffer creation failed"
+            if p1_exc is not None:
+                raise p1_exc
+            first_err = next(s for s in p1_statuses if s is not None)
+            raise RuntimeError(
+                f"DeepGEMM MegaMoE aborted because peer EP rank failed buffer init: {first_err}"
+            )
+        assert buf is not None
+
+        # Phase 2: local weight packing with symmetric rollback of any newly
+        # created IPC buffer if any rank fails packing.
         local_error: str | None = None
         local_exc: BaseException | None = None
         packed_result = None
@@ -962,7 +1076,8 @@ class HcuDeepGemmMegaMoEMethod(FusedMoEMethodBase):
 
         statuses = _sync_ep_status(ep_group, local_error)
         if any(s is not None for s in statuses):
-            self._failure = "DeepGEMM MegaMoE Phase-1 local weight packing failed"
+            self._rollback_ep_buffer(ep_group, buf, created_new)
+            self._failure = "DeepGEMM MegaMoE Phase-2 local weight packing failed"
             if local_exc is not None:
                 raise local_exc
             first_err = next(s for s in statuses if s is not None)
@@ -972,42 +1087,7 @@ class HcuDeepGemmMegaMoEMethod(FusedMoEMethodBase):
 
         assert packed_result is not None
         l1, l2, raw_names = packed_result
-        device = l1[0].device
 
-        # Phase 2: collective symmetric buffer acquisition with symmetric rollback.
-        buf = None
-        created_new = False
-        p2_error: str | None = None
-        p2_exc: BaseException | None = None
-        try:
-            buf, created_new = _get_or_create_ep_buffer(
-                ep_group, mega, device, self.moe, self._capacity, self.quant_mode
-            )
-        except Exception as exc:
-            p2_exc = exc
-            p2_error = f"{type(exc).__name__}: {exc}"
-
-        p2_statuses = _sync_ep_status(ep_group, p2_error)
-        if any(s is not None for s in p2_statuses):
-            if created_new and buf is not None:
-                cache = getattr(ep_group, "_hcu_unified_mega_buffers", None)
-                if isinstance(cache, dict):
-                    for k, v in list(cache.items()):
-                        if v is buf:
-                            del cache[k]
-                try:
-                    buf.destroy()
-                except Exception:
-                    pass
-            self._failure = "DeepGEMM MegaMoE Phase-2 SymmBuffer creation failed"
-            if p2_exc is not None:
-                raise p2_exc
-            first_err = next(s for s in p2_statuses if s is not None)
-            raise RuntimeError(
-                f"DeepGEMM MegaMoE aborted because peer EP rank failed buffer init: {first_err}"
-            )
-
-        assert buf is not None
         clamp = _activation_clamp(self.moe, layer)
         quant = self.get_fused_moe_quant_config(layer)
         self.moe_quant_config = quant

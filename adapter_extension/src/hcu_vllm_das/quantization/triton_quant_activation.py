@@ -26,6 +26,20 @@ from ..environment import optional_custom_ops_allowed
 
 logger = logging.getLogger("vllm.hcu_vllm_das.quantization.triton_quant_activation")
 
+_INT8_APPLY_BINDING: tuple[type, object, object] | None = None
+
+
+def native_int8_apply_binding(cls: type):
+    """Return the original TritonInt8LinearKernel.apply_weights when wrapped by us."""
+    binding = _INT8_APPLY_BINDING
+    if (
+        binding is not None
+        and binding[0] is cls
+        and getattr(cls, "apply_weights", None) is binding[1]
+    ):
+        return binding[2]
+    return getattr(cls, "apply_weights", None)
+
 
 def _op_disabled() -> bool:
     try:
@@ -42,6 +56,7 @@ def install() -> bool:
         from vllm.model_executor.kernels.linear.fp8.triton import TritonFp8LinearKernel
         from vllm.model_executor.kernels.linear.int8.triton import TritonInt8LinearKernel
         from vllm.model_executor.layers.fusion.quant_activation import (
+            QuantizedActivation,
             as_quantized_activation,
         )
         from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -85,12 +100,19 @@ def install() -> bool:
                 or _op_disabled()
             ):
                 return orig_int8_key(self)
-            if not self.config.is_static_input_scheme and self.config.input_symmetric:
+            cfg = getattr(self, "config", None)
+            if (
+                cfg is not None
+                and not getattr(cfg, "is_static_input_scheme", True)
+                and getattr(cfg, "input_symmetric", False)
+            ):
                 return kInt8DynamicTokenSym
             return orig_int8_key(self)
 
         @wraps(orig_int8_apply)
         def int8_apply_weights(self, layer, x, bias=None):
+            if not isinstance(x, QuantizedActivation):
+                return orig_int8_apply(self, layer, x, bias=bias)
             qa = as_quantized_activation(x, self.input_quant_key())
             if qa is None:
                 return orig_int8_apply(self, layer, x, bias=bias)
@@ -105,10 +127,12 @@ def install() -> bool:
 
         int8_input_quant_key._hcu_quant_activation = True
         int8_apply_weights._hcu_quant_activation = True
+        global _INT8_APPLY_BINDING
+        _INT8_APPLY_BINDING = (TritonInt8LinearKernel, int8_apply_weights, orig_int8_apply)
         TritonInt8LinearKernel.input_quant_key = int8_input_quant_key
         TritonInt8LinearKernel.apply_weights = int8_apply_weights
 
     return True
 
 
-__all__ = ["install"]
+__all__ = ["install", "native_int8_apply_binding"]

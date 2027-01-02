@@ -132,7 +132,16 @@ def create_channel_fp8_moe_method(weight_quant, input_quant, moe, layer_name=Non
     )
     backend = getattr(moe, "moe_backend", None)
     if backend == "deep_gemm_mega_moe":
-        if ht_target and pcp_size in (4, 8) and ep_size == pcp_size:
+        is_v41_pcp_shape = (
+            getattr(moe, "num_logical_experts", None) == 384
+            and (
+                getattr(moe, "experts_per_token", None),
+                getattr(moe, "hidden_dim", None),
+                getattr(moe, "intermediate_size_per_partition", None),
+            )
+            == (6, 5120, 2304)
+        )
+        if ht_target and pcp_size in (4, 8) and ep_size == pcp_size and is_v41_pcp_shape:
             from ..moe.dsv41_megamoe import HcuDSV41MegaMoEMethod, HcuDSV41PCP4MegaMoEMethod
 
             method = HcuDSV41PCP4MegaMoEMethod if pcp_size == 4 else HcuDSV41MegaMoEMethod
@@ -147,8 +156,8 @@ def create_channel_fp8_moe_method(weight_quant, input_quant, moe, layer_name=Non
                 weight_quant, input_quant, moe, layer_name or "", quant_mode="fp8",
             )
         raise ValueError(
-            "Channel-FP8 MegaMoE requires either DSV4.1 PCP4/8 HT or an eligible "
-            "gfx938 EP topology for unified DeepGEMM MegaMoE"
+            "Channel-FP8 MegaMoE requires TP1/DP1, PCP4/EP4 or PCP8/EP8 with DeepEP HT, "
+            "or an eligible gfx938 EP topology for unified DeepGEMM MegaMoE"
         )
     if backend == "deep_gemm" and ht_target and pcp_size in (4, 8) and ep_size == pcp_size:
         from vllm.config import get_current_vllm_config_or_none

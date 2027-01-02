@@ -199,8 +199,10 @@ def test_deepgemm_megamoe_two_phase_sync_destroy_padding_and_empty_rank(monkeypa
         compilation_config=SimpleNamespace(cudagraph_capture_sizes=[1, 8]),
     )
     monkeypatch.setattr(mod, "get_current_vllm_config_or_none", lambda: cfg)
+    monkeypatch.setattr(mod, "require_update_preflight", lambda: None)
 
-    # 1. Phase-1 peer pack failure -> aborts BEFORE creating any SymmBuffer.
+    # 1. Phase-2 peer pack failure -> configures buffer BEFORE transform, then
+    #    symmetrically destroys and uncaches the newly created SymmBuffer.
     ep_destroyed = []
     ep_fail = SimpleNamespace(
         world_size=2,
@@ -215,18 +217,18 @@ def test_deepgemm_megamoe_two_phase_sync_destroy_padding_and_empty_rank(monkeypa
 
     gather_step = [0]
 
-    def fake_all_gather_p1_fail(out_list, obj, group=None):
+    def fake_all_gather_p2_fail(out_list, obj, group=None):
         gather_step[0] += 1
-        if gather_step[0] == 1:
-            # policy sync matches
+        if gather_step[0] <= 3:
+            # Step 1: policy sync; Step 2: preflight sync; Step 3: Phase-1 buffer sync
             out_list[0] = obj
             out_list[1] = obj
         else:
-            # Phase-1 status sync: rank 1 failed local pack
+            # Step 4: Phase-2 packing sync: rank 1 failed local pack
             out_list[0] = obj
             out_list[1] = "RuntimeError: rank1 pack OOM"
 
-    monkeypatch.setattr(dist, "all_gather_object", fake_all_gather_p1_fail)
+    monkeypatch.setattr(dist, "all_gather_object", fake_all_gather_p2_fail)
 
     moe = _make_moe_config(ep_size=2, num_experts=16, hidden=512, inter=256, topk=2)
     layer = torch.nn.Module()
@@ -243,7 +245,12 @@ def test_deepgemm_megamoe_two_phase_sync_destroy_padding_and_empty_rank(monkeypa
     m_fail = mod.HcuDeepGemmMegaMoEMethod(None, None, moe, "layer.0", quant_mode="fp8")
     with pytest.raises(RuntimeError, match="peer EP rank failed packing"):
         m_fail.process_weights_after_loading(layer)
-    assert not any(c[0] == "symm_buf" for c in calls)
+    # Buffer MUST be acquired before transform AND rolled back on peer failure.
+    symm_idx = next(i for i, c in enumerate(calls) if c[0] == "symm_buf")
+    xform_idx = next(i for i, c in enumerate(calls) if c[0] == "transform")
+    assert symm_idx < xform_idx
+    assert destroyed == [("w8a8", 512)]
+    assert ep_fail._hcu_unified_mega_buffers == {}
 
     # 2. Successful FP8 load -> runs M>0 with -1 padding sanitization AND M==0 without skipping collective -> ep.destroy releases SymmBuffer BEFORE orig_destroy.
     calls.clear()
@@ -260,9 +267,22 @@ def test_deepgemm_megamoe_two_phase_sync_destroy_padding_and_empty_rank(monkeypa
 
     m_ok = mod.HcuDeepGemmMegaMoEMethod(None, None, moe, "layer.1", quant_mode="fp8")
     m_ok.process_weights_after_loading(layer)
+    # Capacity-dependent FP8 buffer MUST be configured before weight transform.
+    assert next(i for i, c in enumerate(calls) if c[0] == "symm_buf") < next(
+        i for i, c in enumerate(calls) if c[0] == "transform"
+    )
     # Packed weight tensors MUST alias installed layer parameters (zero duplicate VRAM).
     assert m_ok.moe_kernel.fused_experts.l1[0].data_ptr() == layer.w13_weight.data_ptr()
     assert m_ok.moe_kernel.fused_experts.l2[0].data_ptr() == layer.w2_weight.data_ptr()
+    # Reload guard: validate_weight_update and double postprocessing MUST raise.
+    with pytest.raises(RuntimeError, match="cannot update packed weights"):
+        m_ok.validate_weight_update(layer, operation="reload_weights")
+    m_reload = mod.HcuDeepGemmMegaMoEMethod(None, None, moe, "layer.reload", quant_mode="fp8")
+    m_reload.process_weights_after_loading(layer)
+    with pytest.raises(RuntimeError, match="postprocessed twice"):
+        m_reload.process_weights_after_loading(layer)
+    with pytest.raises(RuntimeError, match="postprocessed twice"):
+        m_reload.apply(layer, torch.randn((1, 512), dtype=torch.bfloat16), torch.ones((1, 2)), torch.zeros((1, 2), dtype=torch.int32))
 
     # Test M=2 with padded slot (-1) AND vLLM 0.36 SharedExperts (runner-scheduled, never invoked by sync MK)
     class _RunnerOwnedSharedExperts(torch.nn.Module):
@@ -478,3 +498,97 @@ def test_triton_quant_activation_and_attention_fusion_guards(monkeypatch):
     monkeypatch.setenv("HCU_DISABLE_OPS", "vllm_fused_gate_quant")
     id_ks = environment.shared_fused_ops_compile_identity()
     assert id_on != id_off and id_on != id_ks and id_off == "disabled"
+
+
+def test_megamoe_dp_extent_chunk_padding_v4_pcp_and_int8_consumer(monkeypatch):
+    from functools import wraps
+    from hcu_vllm_das.moe import deepgemm_megamoe as mod
+    from hcu_vllm_das.quantization import channel_fp8_moe, triton_quant_activation, v41_int8_consumer
+    from vllm.model_executor.kernels.linear.int8.triton import TritonInt8LinearKernel
+
+    # 1. Uneven DP+EP: _synchronized_extent MUST prefer dp_metadata over rank-local batch_descriptor.
+    moe_dp = _make_moe_config(ep_size=2, dp_size=2, num_experts=16, hidden=512, inter=256, topk=2)
+    fake_ctx = SimpleNamespace(
+        batch_descriptor=SimpleNamespace(num_tokens=1024),
+        dp_metadata=SimpleNamespace(
+            max_tokens_across_dp_cpu=None,
+            num_tokens_across_dp_cpu=torch.tensor([1024, 8192], dtype=torch.int64),
+            local_sizes=[1024, 8192],
+        ),
+        is_padding=torch.tensor([True, False, False, False], dtype=torch.bool),
+    )
+    monkeypatch.setattr(mod, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(mod, "get_forward_context", lambda: fake_ctx)
+    assert mod._synchronized_extent(moe_dp, None, 1024, 4096) == 8192
+
+    # 2. Multi-chunk run() with VLLM_MOE_SKIP_PADDING=1 MUST slice is_padding at chunk_offset.
+    mega, calls, _ = _make_fake_mega(mls_enabled=True)
+    monkeypatch.setattr(envs, "VLLM_MOE_SKIP_PADDING", True)
+    # Chunk size cap=2, 4 total rows: row 0 is padding, row 2 (index 0 of chunk 1) is REAL.
+    fake_ctx_chunk = SimpleNamespace(
+        batch_descriptor=SimpleNamespace(num_tokens=4),
+        dp_metadata=None,
+        is_padding=torch.tensor([True, False, False, True], dtype=torch.bool),
+    )
+    monkeypatch.setattr(mod, "get_forward_context", lambda: fake_ctx_chunk)
+    moe_c = _make_moe_config(ep_size=2, dp_size=1, num_experts=16, hidden=64, inter=32, topk=2)
+    buf_c = SimpleNamespace(num_max_tokens_per_rank=2)
+    exp = mod._UnifiedMegaExperts(
+        moe_c,
+        mod.FusedMoEQuantConfig.make(torch.float8_e4m3fn, per_act_token_quant=True, per_out_ch_quant=True),
+        mega=mega,
+        buffer=buf_c,
+        ep_group=None,
+        l1=(None, None),
+        l2=(None, None),
+        quant_mode="fp8",
+        use_mls=False,
+        use_hang_fix=False,
+        clamp=float("inf"),
+    )
+    x4 = torch.zeros((4, 64), dtype=torch.bfloat16)
+    out4 = torch.empty_like(x4)
+    ids4 = torch.tensor([[1, 2], [3, 4], [5, 6], [7, 8]], dtype=torch.int32)
+    w4 = torch.full((4, 2), 0.5, dtype=torch.float32)
+    exp.run(out4, x4, ids4, w4)
+    prep_calls = [c for c in calls if c[0] == "preprocess"]
+    assert len(prep_calls) == 2
+    # Chunk 0: row 0 masked (weight=0), row 1 preserved (weight=0.5)
+    assert prep_calls[0][4][0].tolist() == [0.0, 0.0]
+    assert prep_calls[0][4][1].tolist() == [0.5, 0.5]
+    # Chunk 1: row 2 (local idx 0) MUST stay preserved (weight=0.5), row 3 masked (weight=0)
+    assert prep_calls[1][4][0].tolist() == [0.5, 0.5]
+    assert prep_calls[1][4][1].tolist() == [0.0, 0.0]
+
+    # 3. DeepSeek V4 PCP4/EP4 HT routes to unified HcuDeepGemmMegaMoEMethod (not V4.1 384-expert method).
+    monkeypatch.setattr(mod, "_device_architecture", lambda: "gfx938")
+    monkeypatch.setattr(mod, "_load_mega_provider", lambda: mega)
+    monkeypatch.setattr(mod, "get_current_vllm_config_or_none", lambda: SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=True),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=2048),
+        compilation_config=SimpleNamespace(cudagraph_capture_sizes=[]),
+    ))
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    moe_v4_pcp = _make_moe_config(
+        ep_size=4, pcp_size=4, tp_size=1, dp_size=1, ht=True,
+        num_experts=256, num_logical_experts=256, num_local_experts=64,
+        topk=6, hidden=4096, inter=2048, moe_backend="deep_gemm_mega_moe",
+    )
+    v4_method = channel_fp8_moe.create_channel_fp8_moe_method(None, None, moe_v4_pcp, "layers.0.ffn.experts")
+    assert isinstance(v4_method, mod.HcuDeepGemmMegaMoEMethod)
+
+    # 4. triton_quant_activation.install() preserves v41_int8_consumer admission while rejecting foreign wraps.
+    assert triton_quant_activation.install() is True
+    kernel = object.__new__(TritonInt8LinearKernel)
+    assert v41_int8_consumer._native_kernel_apply(kernel) is True
+    cur_apply = TritonInt8LinearKernel.apply_weights
+
+    @wraps(cur_apply)
+    def foreign_wrap(self, layer, x, bias=None):
+        return cur_apply(self, layer, x, bias=bias)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(TritonInt8LinearKernel, "apply_weights", foreign_wrap)
+        assert v41_int8_consumer._native_kernel_apply(kernel) is False
+    assert v41_int8_consumer._native_kernel_apply(kernel) is True
