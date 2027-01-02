@@ -493,13 +493,26 @@ def install(
         originals = _validate_core_targets(qwen, importer)
         custom_op, oot_cls, register_target = _prepare_decode_attention_oot(qwen, importer)
         effective_aiter_importer = importer if aiter_importer is None else aiter_importer
+        preflighted_aiter_mods: list[object] = []
+
+        def _tracking_aiter_importer(name: str):
+            mod = effective_aiter_importer(name)
+            if name == "aiter.ops.fla":
+                preflighted_aiter_mods.append(mod)
+            return mod
+
         resolvers = preflight_vendor_abis(
             _DECODE_OPS, backend=backend,
-            aiter_importer=effective_aiter_importer,
+            aiter_importer=_tracking_aiter_importer,
             boltops_importer=importer if boltops_importer is None else boltops_importer,
         )
+        mtp_aiter_importer = (
+            (lambda name: preflighted_aiter_mods[-1] if name == "aiter.ops.fla" else effective_aiter_importer(name))
+            if preflighted_aiter_mods
+            else effective_aiter_importer
+        )
         fused_mtp = (
-            gdn_mtp_fused.resolve_kernel(effective_aiter_importer)
+            gdn_mtp_fused.resolve_kernel(mtp_aiter_importer)
             if backend == AITER
             else None
         )

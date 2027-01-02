@@ -217,31 +217,41 @@ def test_rms_int8_fuse_mhc_available_and_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import types
-    from hcu_vllm_das import rms_int8
+    from vllm.model_executor import custom_op as custom_op_mod
 
-    # Newer Adapter exporting hcu_adapter.bridges.vllm_mhc.fuse_mhc_available
-    fake_bridge = types.ModuleType("hcu_adapter.bridges.vllm_mhc")
-    fake_bridge.fuse_mhc_available = lambda: True
-    monkeypatch.setitem(sys.modules, "hcu_adapter.bridges.vllm_mhc", fake_bridge)
-    assert rms_int8._fuse_mhc_available(torch.device("cpu")) is True
+    # Importing rms_int8 transitively imports rms_norm, which registers HcuRMSNorm
+    # into custom_op.op_registry_oot; restore the registry afterwards so later tests
+    # in the same process keep the unmodified Core RMSNorm OOT mapping.
+    prev_oot = dict(custom_op_mod.op_registry_oot)
+    try:
+        from hcu_vllm_das import rms_int8
 
-    fake_bridge.fuse_mhc_available = lambda: False
-    assert rms_int8._fuse_mhc_available(torch.device("cpu")) is False
+        # Newer Adapter exporting hcu_adapter.bridges.vllm_mhc.fuse_mhc_available
+        fake_bridge = types.ModuleType("hcu_adapter.bridges.vllm_mhc")
+        fake_bridge.fuse_mhc_available = lambda: True
+        monkeypatch.setitem(sys.modules, "hcu_adapter.bridges.vllm_mhc", fake_bridge)
+        assert rms_int8._fuse_mhc_available(torch.device("cpu")) is True
 
-    # Runtime error from fuse_mhc_available degrades safely to False
-    def boom():
-        raise RuntimeError("missing projection")
+        fake_bridge.fuse_mhc_available = lambda: False
+        assert rms_int8._fuse_mhc_available(torch.device("cpu")) is False
 
-    fake_bridge.fuse_mhc_available = boom
-    assert rms_int8._fuse_mhc_available(torch.device("cpu")) is False
+        # Runtime error from fuse_mhc_available degrades safely to False
+        def boom():
+            raise RuntimeError("missing projection")
 
-    # Older Adapter without fuse_mhc_available falls back to _load_mhc_stage2
-    empty_bridge = types.ModuleType("hcu_adapter.bridges.vllm_mhc")
-    monkeypatch.setitem(sys.modules, "hcu_adapter.bridges.vllm_mhc", empty_bridge)
-    monkeypatch.setattr(rms_int8, "_load_mhc_stage2", lambda dev: object())
-    assert rms_int8._fuse_mhc_available(torch.device("cpu")) is True
-    monkeypatch.setattr(rms_int8, "_load_mhc_stage2", lambda dev: None)
-    assert rms_int8._fuse_mhc_available(torch.device("cpu")) is False
+        fake_bridge.fuse_mhc_available = boom
+        assert rms_int8._fuse_mhc_available(torch.device("cpu")) is False
+
+        # Older Adapter without fuse_mhc_available falls back to _load_mhc_stage2
+        empty_bridge = types.ModuleType("hcu_adapter.bridges.vllm_mhc")
+        monkeypatch.setitem(sys.modules, "hcu_adapter.bridges.vllm_mhc", empty_bridge)
+        monkeypatch.setattr(rms_int8, "_load_mhc_stage2", lambda dev: object())
+        assert rms_int8._fuse_mhc_available(torch.device("cpu")) is True
+        monkeypatch.setattr(rms_int8, "_load_mhc_stage2", lambda dev: None)
+        assert rms_int8._fuse_mhc_available(torch.device("cpu")) is False
+    finally:
+        custom_op_mod.op_registry_oot.clear()
+        custom_op_mod.op_registry_oot.update(prev_oot)
 
 
 # ---------------------------------------------------------------------------
@@ -426,6 +436,9 @@ def test_skinny_lm_head_argmax_vocab_cutoff_added_vocab_and_tp_uniform(
     from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
     from hcu_vllm_das import skinny_lm_head as mod
 
+    # Restore LogitsProcessor methods on teardown so later tests see unmodified Core methods.
+    monkeypatch.setattr(lp_mod.LogitsProcessor, "_apply_head", lp_mod.LogitsProcessor._apply_head)
+    monkeypatch.setattr(lp_mod.LogitsProcessor, "get_top_tokens", lp_mod.LogitsProcessor.get_top_tokens)
     assert mod.install() is True
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
     monkeypatch.setattr(mod, "_arch_for", lambda d: "gfx938")

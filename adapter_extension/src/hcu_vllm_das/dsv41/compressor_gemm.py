@@ -290,9 +290,21 @@ def _try_mmac(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
     # Pre-warm JIT compilation outside capture even when profile_run only
     # exercises large M > 64, so subsequent small-M decode graph captures hit.
     arch = bf16_fp32_mmac._device_arch(x.device.index or 0)
+    if arch not in bf16_fp32_mmac._MAX_M_BY_ARCH:
+        return None
+    can_run = bf16_fp32_mmac.supported(x, weight)
+    needs_warmup = (
+        not can_run
+        and not bf16_fp32_mmac._is_compiled(arch)
+        and weight.shape[0] in (1024, 2048)
+        and x.shape[1] >= 64
+        and x.shape[1] % 64 == 0
+    )
+    if not can_run and not needs_warmup:
+        return None
     with torch.cuda.device(x.device):
         capturing = torch.cuda.is_current_stream_capturing()
-    if not capturing and not bf16_fp32_mmac._is_compiled(arch) and arch in bf16_fp32_mmac._MAX_M_BY_ARCH:
+    if not capturing and not bf16_fp32_mmac._is_compiled(arch):
         try:
             bf16_fp32_mmac.warmup(x.device)
         except Exception as exc:
@@ -302,7 +314,7 @@ def _try_mmac(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
                 exc,
             )
             return None
-    if not bf16_fp32_mmac.supported(x, weight):
+    if not can_run:
         return None
     if capturing and not bf16_fp32_mmac._is_compiled(arch):
         return None
